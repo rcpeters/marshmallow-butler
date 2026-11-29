@@ -366,10 +366,21 @@ def test_toy_mode_heights_roll_window_and_gatekeeper_switch() -> None:
 
 def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
     from scripts.generate_workspace_print import (
+        CANVAS_H_MM,
         DEFAULT_PRINT_MARKERS,
+        SO101_BASE_FOOTPRINT_MM,
+        X_MIN_MM,
         compute_x_pos_reach_polygon,
         generate_workspace_pdf,
     )
+
+    xs_foot = [p[0] for p in SO101_BASE_FOOTPRINT_MM]
+    ys_foot = [p[1] for p in SO101_BASE_FOOTPRINT_MM]
+    assert min(xs_foot) >= X_MIN_MM + 5.0
+    assert max(xs_foot) == pytest.approx(25.8, abs=0.5)
+    assert min(xs_foot) == pytest.approx(-61.2, abs=0.5)
+    assert max(ys_foot) == pytest.approx(-min(ys_foot), abs=1e-6)
+    assert max(p[0] * 1000.0 for p in DEFAULT_PRINT_MARKERS.values()) <= X_MIN_MM + CANVAS_H_MM - 10.0
 
     kin = {
         **_sample_kin_cfg(),

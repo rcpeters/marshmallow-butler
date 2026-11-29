@@ -26,7 +26,30 @@ GRID_COLS = 3
 GRID_ROWS = 2
 CANVAS_W_MM = GRID_COLS * TILE_W_MM  # 762.0 mm (y in [-381, +381] mm)
 CANVAS_H_MM = GRID_ROWS * TILE_H_MM  # 381.0 mm
-X_MIN_MM = -40.0                      # +X extends to +341.0 mm
+X_MIN_MM = -75.0                      # +X extends to +306.0 mm (covers back of SO-101 base foot)
+
+# Exact 1:1 CAD outer foot silhouette (base_so101_v2.stl) in mm relative to shoulder_pan (0, 0)
+_FOOT_HALF_MM: tuple[tuple[float, float], ...] = (
+    (-61.2, 41.4),
+    (-60.0, 43.0),
+    (-45.5, 43.3),
+    (-24.4, 55.5),
+    (-14.4, 55.5),
+    (24.8, 33.0),
+    (25.8, 31.3),
+    (25.8, 24.3),
+    (24.9, 22.8),
+    (3.8, 10.5),
+    (-17.2, 10.5),
+    (-19.2, 9.1),
+    (-25.2, 9.1),
+    (-32.1, 13.9),
+    (-34.6, 13.5),
+    (-36.4, 10.8),
+)
+SO101_BASE_FOOTPRINT_MM: tuple[tuple[float, float], ...] = _FOOT_HALF_MM + tuple(
+    (x, -y) for x, y in reversed(_FOOT_HALF_MM)
+)
 
 DEFAULT_PRINT_MARKERS: dict[int, tuple[float, float]] = {
     1: (0.04, 0.30),    # Near-left, just outside x~0 edge of reachable zone
@@ -262,17 +285,28 @@ def generate_workspace_pdf(
 
             # Subtle 5 cm metric background grid across workspace
             cmds.append("0.91 0.91 0.91 RG 0.4 w [] 0 d")
-            for xm_mm in range(0, 350, 50):
+            for xm_mm in range(-50, 350, 50):
                 p1 = pt(xm_mm / 1000.0, 0.40)
                 p2 = pt(xm_mm / 1000.0, -0.40)
                 cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
             for ym_mm in range(-350, 400, 50):
-                p1 = pt(-0.05, ym_mm / 1000.0)
+                p1 = pt(-0.08, ym_mm / 1000.0)
                 p2 = pt(0.35, ym_mm / 1000.0)
                 cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
 
-            # X = 0 baseline across table (broken around the 20 mm Motor 1 origin rings)
-            gap_y_m = 0.013
+            # SO-101 base foot 1:1 CAD silhouette around Motor 1 pan horn (0, 0)
+            cmds.append("0.94 0.96 0.99 rg 0.20 0.32 0.52 RG 1.3 w [] 0 d")
+            fp0 = pt(SO101_BASE_FOOTPRINT_MM[0][0] / 1000.0, SO101_BASE_FOOTPRINT_MM[0][1] / 1000.0)
+            cmds.append(f"{fp0[0]:.2f} {fp0[1]:.2f} m")
+            for fx_mm, fy_mm in SO101_BASE_FOOTPRINT_MM[1:]:
+                fpx, fpy = pt(fx_mm / 1000.0, fy_mm / 1000.0)
+                cmds.append(f"{fpx:.2f} {fpy:.2f} l")
+            cmds.append("h B")
+            flx, fly = pt(-0.068, 0.044)
+            draw_text(flx, fly, "SO-101 ARM FOOT OUTLINE (1:1 CAD)", font="F2", size=7.5, rgb=(0.20, 0.32, 0.52))
+
+            # X = 0 baseline across table (broken around the SO-101 base foot)
+            gap_y_m = 0.058
             x0_ll, x0_lr = pt(0.0, 0.40), pt(0.0, gap_y_m)
             x0_rl, x0_rr = pt(0.0, -gap_y_m), pt(0.0, -0.40)
             cmds.append(f"0.45 0.45 0.45 RG 0.9 w [4 3] 0 d {x0_ll[0]:.2f} {x0_ll[1]:.2f} m {x0_lr[0]:.2f} {x0_lr[1]:.2f} l S")
@@ -306,8 +340,10 @@ def generate_workspace_pdf(
             cmds.append(f"{ox:.2f} {oy - cross_r_pt:.2f} m {ox:.2f} {oy + cross_r_pt:.2f} l S")
             for diam_mm, width, gray in ((20.0, 1.2, 0.10), (15.0, 0.8, 0.20), (10.0, 0.7, 0.25), (5.0, 0.6, 0.30)):
                 draw_circle(ox, oy, diam_mm, width=width, gray=gray)
-            draw_text(ox + 34, oy + 5, "MOTOR 1 PAN HORN (0, 0)", font="F2", size=8.5, rgb=(0.1, 0.1, 0.1))
-            draw_text(ox + 34, oy - 10, "Rings: 20, 15, 10, 5 mm dia", font="F1", size=7.0, rgb=(0.3, 0.3, 0.3))
+            lbl_x, lbl_y = pt(0.0, -0.060)
+            cmds.append(f"0.45 0.45 0.45 RG 0.5 w [2 2] 0 d {ox + cross_r_pt + 2:.2f} {oy:.2f} m {lbl_x - 3:.2f} {lbl_y:.2f} l S [] 0 d")
+            draw_text(lbl_x, lbl_y + 5, "MOTOR 1 PAN HORN (0, 0)", font="F2", size=8.0, rgb=(0.1, 0.1, 0.1))
+            draw_text(lbl_x, lbl_y - 10, "Rings: 20, 15, 10, 5 mm dia", font="F1", size=7.0, rgb=(0.3, 0.3, 0.3))
 
             # +X forward arrow starts cleanly outside the 20 mm circle (x = +13 mm) to eliminate crosshair illusion
             ax_start, ay_start = pt(0.013, 0.0)
@@ -337,7 +373,7 @@ def generate_workspace_pdf(
 
             # 10.0 cm calibration check ruler on bottom-center sheet (row=1, col=1)
             if row == 1 and col == 1:
-                rx0, ry0 = pt(-0.028, 0.050)
+                rx0, ry0 = pt(0.088, 0.050)
                 rw_pt = 100.0 * PT_PER_MM
                 cmds.append(f"0.1 0.1 0.1 RG 1.2 w {rx0:.2f} {ry0:.2f} m {rx0 + rw_pt:.2f} {ry0:.2f} l S")
                 for cm in range(11):
