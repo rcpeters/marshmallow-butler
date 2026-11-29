@@ -167,6 +167,16 @@ class DrinkAssistantOrchestrator:
                 joke_thread.join(timeout=20.0)
         return True
 
+    def _encode_brain_jpeg(self, frame: Any, kind: Literal["plan", "verify"]) -> bytes:
+        brain_cfg = self.cfg.get("brain", {})
+        if kind == "verify":
+            q = int(brain_cfg.get("verify_jpeg_quality", 72))
+            w = brain_cfg.get("verify_image_max_width", 640)
+        else:
+            q = int(brain_cfg.get("plan_jpeg_quality", 78))
+            w = brain_cfg.get("plan_image_max_width", 800)
+        return self.cameras.encode_jpeg(frame, quality=q, max_width=int(w) if w else None)
+
     def handle_request(self, request_text: str, pre_speak: str = "") -> bool:
         """Run one complete on-demand plan -> execute -> verify cycle for a request."""
         pre_thread: threading.Thread | None = None
@@ -183,7 +193,7 @@ class DrinkAssistantOrchestrator:
                 pre_thread.start()
                 try:
                     frame = self.cameras.capture_overhead()
-                    overhead_jpeg = self.cameras.encode_jpeg(frame)
+                    overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
                     plan = self.brain.plan_task(overhead_jpeg, request_text, mode=self.mode)
                 except Exception as exc:
                     pre_thread.join(timeout=15.0)
@@ -196,7 +206,7 @@ class DrinkAssistantOrchestrator:
                 self._speak(pre_speak)
             try:
                 frame = self.cameras.capture_overhead()
-                overhead_jpeg = self.cameras.encode_jpeg(frame)
+                overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
                 plan = self.brain.plan_task(overhead_jpeg, request_text, mode=self.mode)
             except Exception as exc:
                 logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
@@ -227,7 +237,7 @@ class DrinkAssistantOrchestrator:
 
             try:
                 verify_frame = self.cameras.capture_overhead()
-                verify = self.brain.verify_drop(self.cameras.encode_jpeg(verify_frame), request_text)
+                verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), request_text)
             except Exception as exc:
                 logger.warning("Verification check failed: %s", exc)
                 self._speak(plan.spoken_reply or "There you are, enjoy!")
@@ -241,7 +251,7 @@ class DrinkAssistantOrchestrator:
             if attempt < max_retries:
                 try:
                     replan = self.brain.plan_task(
-                        self.cameras.encode_jpeg(verify_frame), request_text, mode=self.mode
+                        self._encode_brain_jpeg(verify_frame, "plan"), request_text, mode=self.mode
                     )
                     if replan.feasible and replan.actions:
                         plan = replan
@@ -394,9 +404,13 @@ def main() -> None:
 
     cfg = load_hardware_config(args.config)
     calibration = MatCalibration.load(args.calibration)
+    brain_cfg = cfg["brain"]
     brain = GeminiHydrogenBrain(
-        model=cfg["brain"]["model"],
-        thinking_level=cfg["brain"]["thinking_level"],
+        model=brain_cfg["model"],
+        thinking_level=brain_cfg["thinking_level"],
+        verify_thinking_level=brain_cfg.get("verify_thinking_level", "low"),
+        media_resolution=brain_cfg.get("media_resolution", "medium"),
+        verify_media_resolution=brain_cfg.get("verify_media_resolution", "low"),
     )
     cameras = DualCameraRig(cfg["cameras"])
     gatekeeper = VoiceGatekeeper(cfg["voice"]) if args.mode == "voice" else None

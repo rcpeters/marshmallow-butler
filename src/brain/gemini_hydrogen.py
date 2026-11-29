@@ -158,9 +158,19 @@ class GeminiHydrogenBrain:
         model: str = "gemini-4-hydrogen",
         thinking_level: str = "low",
         api_key: str | None = None,
+        verify_thinking_level: str | None = "low",
+        media_resolution: str | None = "medium",
+        verify_media_resolution: str | None = "low",
     ) -> None:
         self.model = model
         self.thinking_level = self._resolve_thinking_level(thinking_level)
+        self.verify_thinking_level = (
+            self._resolve_thinking_level(verify_thinking_level)
+            if verify_thinking_level is not None
+            else self.thinking_level
+        )
+        self.media_resolution = self._resolve_media_resolution(media_resolution)
+        self.verify_media_resolution = self._resolve_media_resolution(verify_media_resolution)
         self.client = genai.Client(api_key=api_key) if api_key else genai.Client()
 
     @staticmethod
@@ -176,6 +186,53 @@ class GeminiHydrogenBrain:
             raise ValueError(f"Unsupported thinking_level '{level}'. Expected one of {list(mapping)}.")
         return mapping[key]
 
+    @staticmethod
+    def _resolve_media_resolution(level: str | None) -> types.MediaResolution | None:
+        if level is None:
+            return None
+        key = level.strip().lower()
+        if key in ("", "default", "unspecified"):
+            return None
+        mapping = {
+            "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
+            "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+            "high": types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+        }
+        if key not in mapping:
+            raise ValueError(f"Unsupported media_resolution '{level}'. Expected one of {list(mapping)}.")
+        return mapping[key]
+
+    def _generate_structured(
+        self,
+        overhead_jpeg: bytes,
+        user_prompt: str,
+        system_prompt: str,
+        response_schema: type[PlanResponse] | type[VerificationResponse],
+        thinking_level: types.ThinkingLevel,
+        media_resolution: types.MediaResolution | None,
+    ):
+        cfg_kwargs: dict[str, object] = {
+            "system_instruction": system_prompt,
+            "thinking_config": types.ThinkingConfig(thinking_level=thinking_level),
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+        }
+        if media_resolution is not None:
+            cfg_kwargs["media_resolution"] = media_resolution
+
+        response = self.client.models.generate_content(
+            model=self.model,
+            contents=[
+                types.Part.from_bytes(data=overhead_jpeg, mime_type="image/jpeg"),
+                user_prompt,
+            ],
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        if response.parsed is None:
+            raise RuntimeError(f"Gemini returned unparsed response: {response.text}")
+        return response.parsed
+
     def plan_task(
         self,
         overhead_jpeg: bytes,
@@ -184,38 +241,22 @@ class GeminiHydrogenBrain:
     ) -> PlanResponse:
         """Analyze one stationary overhead frame + text request and return a structured plan."""
         system_prompt = _PLAN_PROMPT_TOY if mode == "toy" else _PLAN_PROMPT_COCOA
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=[
-                types.Part.from_bytes(data=overhead_jpeg, mime_type="image/jpeg"),
-                f"User request: {request_text}",
-            ],
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                thinking_config=types.ThinkingConfig(thinking_level=self.thinking_level),
-                response_mime_type="application/json",
-                response_schema=PlanResponse,
-            ),
+        return self._generate_structured(
+            overhead_jpeg=overhead_jpeg,
+            user_prompt=f"User request: {request_text}",
+            system_prompt=system_prompt,
+            response_schema=PlanResponse,
+            thinking_level=self.thinking_level,
+            media_resolution=self.media_resolution,
         )
-        if response.parsed is None:
-            raise RuntimeError(f"Gemini returned unparsed response: {response.text}")
-        return response.parsed
 
     def verify_drop(self, overhead_jpeg: bytes, request_text: str) -> VerificationResponse:
         """Verify post-drop workspace state from a fresh stationary overhead frame."""
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=[
-                types.Part.from_bytes(data=overhead_jpeg, mime_type="image/jpeg"),
-                f"Verify completion of request: {request_text}",
-            ],
-            config=types.GenerateContentConfig(
-                system_instruction=_VERIFY_SYSTEM_PROMPT,
-                thinking_config=types.ThinkingConfig(thinking_level=self.thinking_level),
-                response_mime_type="application/json",
-                response_schema=VerificationResponse,
-            ),
+        return self._generate_structured(
+            overhead_jpeg=overhead_jpeg,
+            user_prompt=f"Verify completion of request: {request_text}",
+            system_prompt=_VERIFY_SYSTEM_PROMPT,
+            response_schema=VerificationResponse,
+            thinking_level=self.verify_thinking_level,
+            media_resolution=self.verify_media_resolution,
         )
-        if response.parsed is None:
-            raise RuntimeError(f"Gemini verification returned unparsed response: {response.text}")
-        return response.parsed

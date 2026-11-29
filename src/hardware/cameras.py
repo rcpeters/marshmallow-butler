@@ -81,9 +81,14 @@ class DualCameraRig:
         return self._capture_spec(self.wrist)
 
     @staticmethod
-    def encode_jpeg(frame_bgr: np.ndarray, quality: int = 90) -> bytes:
-        """Encode BGR image to JPEG bytes for Gemini API requests."""
-        ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    def encode_jpeg(frame_bgr: np.ndarray, quality: int = 90, max_width: int | None = None) -> bytes:
+        """Encode BGR image to JPEG bytes, optionally downscaling to `max_width`."""
+        img = frame_bgr
+        if max_width is not None and max_width > 0 and frame_bgr.shape[1] > max_width:
+            scale = float(max_width) / float(frame_bgr.shape[1])
+            new_h = max(1, int(round(frame_bgr.shape[0] * scale)))
+            img = cv2.resize(frame_bgr, (int(max_width), new_h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
         if not ok:
             raise RuntimeError("Failed to JPEG-encode camera frame.")
         return buf.tobytes()

@@ -251,8 +251,8 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
      ```
    - **Mr. S More Gatekeeping & Anti-Loop Muting:** `should_evaluate_transcript` + local Gemma ignore room small talk unless addressed as **Mr. S More** or requesting an item/mode switch; `fast_match_transcript` bypasses Gemma for common triggers; `suppress_listening()` uses re-entrant depth tracking so mic intake stays muted during speech and servo motion.
 3. **Structured Gemini 4 Hydrogen (`gemini-4-hydrogen`) On-Demand Spatial Plan Contract (Called Only on Dispatch):**
-   - **Call 1 (Plan & Locate):** Capture one stationary overhead frame + `request_text` while confirmation TTS (*"Right away!"*) runs concurrently.
-   - Set `thinking_level` to `"low"` and use structured JSON output (`PlanResponse`):
+   - **Call 1 (Plan & Locate):** Capture one stationary overhead frame (downscaled `max_width=800` JPEG for Gemini; full `1280×720` kept for calibration/debug) + `request_text` while confirmation TTS (*"Right away!"*) runs concurrently.
+   - Set `thinking_level` to `"low"`, `media_resolution` to `"medium"` (and `"low"` / `max_width=640` for verification), disable unused `automatic_function_calling`, and use structured JSON output (`PlanResponse`):
      ```json
      {
        "feasible": true,
@@ -299,7 +299,7 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
-├── WORKSPACE_PRINT.pdf       # Printable 6-sheet 8.5x11 +X safe workspace mat & ArUco markers
+├── WORKSPACE_PRINT.pdf       # Printable 6-sheet 8.5x11 mat (Red/Pink +X zones, 1:1 foot, horn rings & 4 markers)
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
 ├── UTILITIES.md              # Servo, gripper, camera & audio diagnostics guide
@@ -319,13 +319,13 @@ so101-ventuno-q/
 │   ├── voice/
 │   │   ├── audio_pipeline.py # ALSA capture (`arecord`), Whisper WebSocket client & optional KWS
 │   │   ├── prompts.py        # Mr. S More prompts, small-talk guard, fast-path & joke helpers
-│   │   └── gatekeeper.py     # Gemma NPU client, Kokoro TTS playback & re-entrant mic mute lock
+│   │   └── gatekeeper.py     # Gemma NPU client, Kokoro TTS + ALSA unmute guard & re-entrant mic mute lock
 │   ├── hardware/
 │   │   ├── feetech_bus.py    # Pure-Python Feetech STS3215 serial bus driver (load/current/torque)
 │   │   ├── arm.py            # Safety-clamped SO-101 controller + close_gripper_until_contact()
-│   │   └── cameras.py        # Dual USB webcam MJPEG reader (overhead + wrist)
+│   │   └── cameras.py        # Dual USB webcam MJPEG reader + resized JPEG encoder (overhead + wrist)
 │   ├── brain/
-│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa & Toy Mode planning + verification)
+│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa/Toy planning, media_resolution & verify)
 │   ├── skills/
 │   │   ├── calibration.py    # ArUco homography, height-parallax 2D->3D, box & height helpers
 │   │   ├── ik_controller.py  # SO-101 6-DOF IK/FK, wrist_roll, jaw width & cup-safe trajectories
@@ -336,8 +336,8 @@ so101-ventuno-q/
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
 │   ├── calibrate_mat.py      # Interactive ArUco & arm-aligned mat calibration helper
-│   ├── generate_workspace_print.py # Generate 6-sheet WORKSPACE_PRINT.pdf (+X red zone + 4 markers)
-│   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --calibrate-gripper, --test-grip
+│   ├── generate_workspace_print.py # Generate 6-sheet WORKSPACE_PRINT.pdf (Red/Pink zones, 1:1 foot, rings & 4 markers)
+│   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --measure-base-height, --calibrate-gripper, --test-grip
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/
     ├── test_calibration_ik.py # ArUco calibration, parallax math, box/height & IK/FK tests

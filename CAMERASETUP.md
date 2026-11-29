@@ -10,7 +10,7 @@ Good camera geometry is the single biggest factor in millimeter-accurate picks, 
 | :--- | :--- | :--- |
 | **Mounting Position (`X_cam, Y_cam`)** | **Directly above the arm base (`X_cam ≈ 0.00 m, Y_cam ≈ 0.00 m`)** | Easy rigid pole/stand mount behind the workspace; keeps the camera out of the arm's vertical sweep |
 | **Forward Tilt Angle** | **`~15°` forward tilt** (`75°` down from horizontal) toward `+X` | Aiming `15°` forward from `X = 0.00 m` at `0.55–0.75 m` height centers the view onto `x ≈ 0.15–0.20 m` (middle of the red `+X` zone), shows object side height for `estimated_height_mm`, and still sees inside the cup |
-| **Height (`Z_cam`)** | **`0.55 – 0.75 m` (`55 – 75 cm`)** above the mat | Frames all 4 `WORKSPACE_PRINT.pdf` markers (`~66 × 33 cm` total span including quiet borders) with margin, keeps cup-rim parallax gentle (`z_cup / Z_cam ≈ 12–16%`), and clears the arm at rest/transit |
+| **Height (`Z_cam`)** | **`0.55 – 0.75 m` (`55 – 75 cm`)** above the mat | Frames all 4 `WORKSPACE_PRINT.pdf` markers (`~66 × 28 cm` total span including quiet borders) with margin, keeps cup-rim parallax gentle (`z_cup / Z_cam ≈ 12–16%`), and clears the arm at rest/transit |
 | **Rigidity** | **Rigid clamp/arm fixed to the table** | Any camera bump shifts the homography; never mount on a wobbly monitor stand or loose tripod arm |
 | **Mat Clearance** | **Unobstructed view of ArUco `ID 1–4`** | Ensure `arm.home_pose_deg`, USB cables, and the cup never shadow or cover the 4 corner markers |
 
@@ -32,7 +32,7 @@ Our height-parallax math in [src/skills/calibration.py](file:///c:/Users/info/Do
   - MJPG avoids saturating USB 2.0 hub bandwidth while keeping `4.5 cm` `DICT_4X4_50` markers and `15 mm` mini marshmallows sharp (`~1.5–2 px/mm`).
 - **Diffuse, glare-free lighting:**
   - Avoid harsh overhead spotlights that create glossy white reflections on printed ink, cups, or plastic toys.
-  - Matte paper (`WORKSPACE_PRINT.pdf`) + even room lighting preserves sharp contrast between white marshmallows, the red `+X` safe zone, and black ArUco borders.
+  - Matte paper (`WORKSPACE_PRINT.pdf`) + even room lighting preserves sharp contrast between white marshmallows, the red / pink `+X` safe zones, and black ArUco borders.
 - **Keep marker borders clean:**
   - Never crop away the `0.6 cm` white quiet zone printed around `ID 1–4` — OpenCV's ArUco detector requires a solid white border around each black square.
 - **Lock focus / exposure if supported:**

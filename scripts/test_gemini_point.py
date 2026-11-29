@@ -52,11 +52,20 @@ def main() -> None:
         else:
             frame = cameras.capture_overhead()
 
+        brain_cfg = cfg["brain"]
         brain = GeminiHydrogenBrain(
-            model=cfg["brain"]["model"],
-            thinking_level=cfg["brain"]["thinking_level"],
+            model=brain_cfg["model"],
+            thinking_level=brain_cfg["thinking_level"],
+            verify_thinking_level=brain_cfg.get("verify_thinking_level", "low"),
+            media_resolution=brain_cfg.get("media_resolution", "medium"),
+            verify_media_resolution=brain_cfg.get("verify_media_resolution", "low"),
         )
-        plan = brain.plan_task(cameras.encode_jpeg(frame), args.prompt, mode=planner_mode)
+        plan_jpeg = cameras.encode_jpeg(
+            frame,
+            quality=int(brain_cfg.get("plan_jpeg_quality", 78)),
+            max_width=brain_cfg.get("plan_image_max_width", 800),
+        )
+        plan = brain.plan_task(plan_jpeg, args.prompt, mode=planner_mode)
         print(f"[{planner_mode}] Feasible: {plan.feasible} | Reply: {plan.spoken_reply}")
 
         h, w = frame.shape[:2]

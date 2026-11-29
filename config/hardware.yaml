@@ -145,6 +145,13 @@ aruco:
 brain:
   model: "gemini-4-hydrogen"
   thinking_level: "low"
+  verify_thinking_level: "low"
+  media_resolution: "medium"
+  verify_media_resolution: "low"
+  plan_image_max_width: 800
+  plan_jpeg_quality: 78
+  verify_image_max_width: 640
+  verify_jpeg_quality: 72
   max_retries: 1
 
 voice:

@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from src.brain.gemini_hydrogen import PlanResponse
+from src.brain.gemini_hydrogen import GeminiHydrogenBrain, PlanResponse, VerificationResponse
+from src.hardware.cameras import DualCameraRig
 from src.main import DrinkAssistantOrchestrator, handle_voice_transcript
 from src.skills.calibration import MatCalibration
 from src.voice.audio_pipeline import (
@@ -258,3 +259,51 @@ def test_ensure_playback_unmuted_only_unmutes_when_off_or_zero(monkeypatch) -> N
     monkeypatch.setattr("src.voice.gatekeeper.subprocess.run", fake_run_on)
     assert ensure_playback_unmuted("plughw:CARD=Device,DEV=0") is False
     assert calls == [["amixer", "-c", "Device", "sget", "PCM"]]
+
+
+def test_gemini_minimal_thinking_media_resolution_and_jpeg_downscale(monkeypatch) -> None:
+    import cv2
+    from google.genai import types
+
+    captured_calls: list[dict] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured_calls.append({"model": model, "contents": contents, "config": config})
+            schema = config.response_schema
+            parsed = (
+                PlanResponse(feasible=True, spoken_reply="ok", actions=[])
+                if schema is PlanResponse
+                else VerificationResponse(success=True, reason="clear", spoken_reply="done")
+            )
+            return MagicMock(parsed=parsed)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setattr("src.brain.gemini_hydrogen.genai.Client", FakeClient)
+    brain = GeminiHydrogenBrain(
+        thinking_level="low",
+        verify_thinking_level="low",
+        media_resolution="medium",
+        verify_media_resolution="low",
+        api_key="test-key",
+    )
+    brain.plan_task(b"jpg", "grab block", mode="toy")
+    brain.verify_drop(b"jpg", "grab block")
+
+    assert len(captured_calls) == 2
+    plan_cfg = captured_calls[0]["config"]
+    verify_cfg = captured_calls[1]["config"]
+    assert plan_cfg.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert plan_cfg.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+    assert verify_cfg.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert verify_cfg.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_LOW
+    assert plan_cfg.automatic_function_calling.disable is True
+
+    raw = np.zeros((720, 1280, 3), dtype=np.uint8)
+    encoded = DualCameraRig.encode_jpeg(raw, quality=75, max_width=640)
+    decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape[:2] == (360, 640)
