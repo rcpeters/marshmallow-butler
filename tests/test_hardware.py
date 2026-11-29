@@ -211,3 +211,23 @@ def test_update_yaml_numeric_keys_preserves_comments(tmp_path: Path) -> None:
     assert "shoulder_pan: -10.5  # keep comment" in text
     assert "gripper: 25.0" in text
     assert "gripper: 99.0" in text
+
+
+def test_measure_base_height_from_pose(tmp_path: Path) -> None:
+    from scripts.check_joints import measure_base_height_from_pose
+
+    true_kin = {**_sample_kin_cfg(), "base_height_m": 0.1625, "min_z_m": -0.003}
+    ik_true = SO101Kinematics(true_kin)
+    pose_at_mat = ik_true.solve_topdown_ik(0.18, 0.0, 0.0, gripper_pct=0.0)
+
+    # Even when config still holds an older base_height_m, FK difference recovers 0.1625m
+    ik_guess = SO101Kinematics({**_sample_kin_cfg(), "base_height_m": 0.125})
+    measured, (fk_x, fk_y, _) = measure_base_height_from_pose(ik_guess, pose_at_mat, z_ref_m=0.0)
+    assert measured == pytest.approx(0.1625, abs=1e-4)
+    assert fk_x == pytest.approx(0.18, abs=1e-3)
+    assert fk_y == pytest.approx(0.0, abs=1e-3)
+
+    cfg_file = tmp_path / "hardware.yaml"
+    cfg_file.write_text("kinematics:\n  base_height_m: 0.125\nworkspace:\n  cup_rim_z_m: 0.088\n", encoding="utf-8")
+    assert update_yaml_numeric_keys(cfg_file, {"base_height_m": measured}, decimals=4, section_header="kinematics")
+    assert "base_height_m: 0.1625" in cfg_file.read_text(encoding="utf-8")

@@ -19,7 +19,7 @@ from src.hardware.feetech_bus import (
     JointCalibration,
     ticks_to_joints,
 )
-from src.skills.ik_controller import ARM_JOINTS
+from src.skills.ik_controller import ARM_JOINTS, SO101Kinematics
 
 # Positive direction prompts matching SO101Kinematics conventions
 _SIGN_PROMPTS: list[tuple[str, str]] = [
@@ -227,6 +227,76 @@ def _run_test_grip(cfg: dict, threshold_override: int | None = None, delta_overr
         arm.move_to_joints(pose, duration_s=0.5)
 
 
+def measure_base_height_from_pose(
+    ik: SO101Kinematics,
+    pose_deg: dict[str, float],
+    z_ref_m: float = 0.0,
+) -> tuple[float, tuple[float, float, float]]:
+    """Infer kinematics.base_height_m from a torque-OFF pose touching known height `z_ref_m`."""
+    fk_x, fk_y, fk_z = ik.solve_fk(pose_deg)
+    measured = ik.base_height_m + (float(z_ref_m) - fk_z)
+    return round(measured, 4), (fk_x, fk_y, fk_z)
+
+
+def _run_measure_base_height(
+    bus: FeetechArmBus,
+    cal: ArmCalibration,
+    cfg: dict,
+    config_path: str,
+    z_ref_m: float = 0.0,
+    once: bool = False,
+) -> None:
+    motor_ids = {j: cal.joints[j].motor_id for j in ARM_JOINTS}
+    ik = SO101Kinematics(cfg["kinematics"])
+    old_h = ik.base_height_m
+    samples: list[float] = []
+
+    print(f"\n=== Measure Base Height (`base_height_m`, Torque OFF, z_ref={z_ref_m * 100:.1f} cm) ===")
+    print(f"Current config kinematics.base_height_m: {old_h:.4f} m ({old_h * 100:.2f} cm)")
+
+    if once:
+        poses = ticks_to_joints(bus.read_all_positions(motor_ids), cal)
+        measured, (fk_x, fk_y, _) = measure_base_height_from_pose(ik, poses, z_ref_m=z_ref_m)
+        delta_cm = (measured - old_h) * 100.0
+        print(
+            f"  Sample (xy=({fk_x:+.3f}, {fk_y:+.3f})m): base_height_m={measured:.4f} m "
+            f"({measured * 100:.2f} cm, delta={delta_cm:+.2f} cm)"
+        )
+        return
+
+    print("Close the gripper tips together and rest them lightly on the reference surface pointing down.")
+    while True:
+        prompt = (
+            "Press Enter to sample #1..."
+            if not samples
+            else f"Move tip to another spot on the mat & press Enter for sample #{len(samples) + 1} (or type 'done'): "
+        )
+        resp = input(prompt).strip().lower()
+        if samples and resp in ("d", "done", "q", "quit"):
+            break
+        poses = ticks_to_joints(bus.read_all_positions(motor_ids), cal)
+        measured, (fk_x, fk_y, _) = measure_base_height_from_pose(ik, poses, z_ref_m=z_ref_m)
+        samples.append(measured)
+        print(
+            f"  Sample #{len(samples)} (xy=({fk_x:+.3f}, {fk_y:+.3f})m, "
+            f"lift={poses['shoulder_lift']:.1f}°, elbow={poses['elbow_flex']:.1f}°, wrist={poses['wrist_flex']:.1f}°): "
+            f"base_height_m={measured:.4f} m ({measured * 100:.2f} cm)"
+        )
+
+    mean_h = round(sum(samples) / len(samples), 4)
+    spread_mm = (max(samples) - min(samples)) * 1000.0
+    delta_cm = (mean_h - old_h) * 100.0
+    print(f"\n  Mean base_height_m: {mean_h:.4f} m ({mean_h * 100:.2f} cm | delta={delta_cm:+.2f} cm | spread={spread_mm:.1f} mm)")
+
+    ans = input(f"Update kinematics.base_height_m in {config_path}? [y/N]: ").strip().lower()
+    if ans in ("y", "yes"):
+        if update_yaml_numeric_keys(config_path, {"base_height_m": mean_h}, decimals=4, section_header="kinematics"):
+            print(f"Updated base_height_m={mean_h:.4f} in {config_path}.")
+            print("Reminder: re-run generate_workspace_print.py if you want updated Pink/Red reach zones, and check --capture-home.")
+        else:
+            print(f"Could not update {config_path} in-place; set `base_height_m: {mean_h:.4f}` manually.")
+
+
 def _run_sign_wizard(bus: FeetechArmBus, motor_ids: dict[str, int]) -> None:
     print("\n=== Interactive Servo Direction / Polarity Wizard (Torque OFF) ===")
     print("First, hold the arm STRAIGHT UPRIGHT (flagpole pose, gripper half-open).")
@@ -310,6 +380,22 @@ def main() -> None:
         default=None,
         help="Override baseline load_delta rise (0..1000) for --test-grip.",
     )
+    parser.add_argument(
+        "--measure-base-height",
+        action="store_true",
+        help="Measure kinematics.base_height_m from torque-OFF FK with tip touching z_ref (default z=0 mat).",
+    )
+    parser.add_argument(
+        "--z-ref",
+        type=float,
+        default=0.0,
+        help="Reference surface height in meters for --measure-base-height (default: 0.0).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Read one sample immediately without prompts (for --measure-base-height).",
+    )
     args = parser.parse_args()
 
     cfg = load_hardware_config(args.config)
@@ -343,6 +429,9 @@ def main() -> None:
         elif args.capture_home:
             assert cal is not None
             _run_capture_home(bus, cal, args.config)
+        elif args.measure_base_height:
+            assert cal is not None
+            _run_measure_base_height(bus, cal, cfg, args.config, z_ref_m=args.z_ref, once=args.once)
         elif args.calibrate_gripper:
             assert cal is not None
             _run_calibrate_gripper(bus, cal, args.config, low_cm=args.low_cm, high_cm=args.high_cm)

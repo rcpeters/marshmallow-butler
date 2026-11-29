@@ -32,11 +32,43 @@ __all__ = [
     "VoiceGatekeeper",
     "addresses_mr_smore",
     "build_tts_payload",
+    "ensure_playback_unmuted",
     "extract_joke_subject",
     "fast_match_transcript",
     "parse_gatekeeper_json",
     "should_evaluate_transcript",
 ]
+
+
+def ensure_playback_unmuted(playback_device: str, default_volume_pct: int = 85) -> bool:
+    """Unmute ALSA PCM playback if the configured card starts muted or at 0% volume."""
+    match = re.search(r"CARD=([^,:]+)", playback_device or "")
+    if not match:
+        return False
+    card = match.group(1).strip()
+    try:
+        probe = subprocess.run(
+            ["amixer", "-c", card, "sget", "PCM"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            return False
+        if "[off]" not in probe.stdout and "[0%]" not in probe.stdout:
+            return False
+        res = subprocess.run(
+            ["amixer", "-q", "-c", card, "sset", "PCM", f"{int(default_volume_pct)}%", "unmute"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            logger.info("Unmuted ALSA card '%s' PCM to %d%%", card, int(default_volume_pct))
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def build_tts_payload(
@@ -73,6 +105,7 @@ class VoiceGatekeeper:
         self._mute_lock = threading.Lock()
         self._mute_depth = 0
         self._joke_idx = 0
+        self._audio_unmute_checked = False
 
     @property
     def is_muted(self) -> bool:
@@ -183,7 +216,10 @@ class VoiceGatekeeper:
             logger.debug("Gemma warmup skipped (%s)", exc)
 
     def warmup_tts(self, timeout_s: float = 10.0) -> None:
-        """Best-effort warmup call for Kokoro TTS so the first spoken reply is fast."""
+        """Best-effort warmup call for Kokoro TTS and speaker unmute guard."""
+        if not self._audio_unmute_checked:
+            self._audio_unmute_checked = True
+            ensure_playback_unmuted(self.playback_device)
         if not self.tts_api_url.rstrip("/").endswith("/speak"):
             return
         warmup_url = f"{self.tts_api_url.rstrip('/')[:-len('/speak')]}/warmup"
@@ -198,6 +234,9 @@ class VoiceGatekeeper:
         message = text.strip()
         if not message:
             return
+        if not self._audio_unmute_checked:
+            self._audio_unmute_checked = True
+            ensure_playback_unmuted(self.playback_device)
 
         payload = build_tts_payload(
             self.tts_api_url,
@@ -222,7 +261,14 @@ class VoiceGatekeeper:
                     tmp_path = Path(tmp.name)
 
                 try:
-                    subprocess.run([*aplay_cmd, str(tmp_path)], check=False)
+                    proc = subprocess.run([*aplay_cmd, str(tmp_path)], check=False, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        logger.warning(
+                            "aplay failed (code=%s) on %s: %s",
+                            proc.returncode,
+                            self.playback_device or "default",
+                            (proc.stderr or "").strip(),
+                        )
                 finally:
                     tmp_path.unlink(missing_ok=True)
             except Exception as exc:

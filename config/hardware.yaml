@@ -17,9 +17,9 @@ arm:
   # Folded rest pose in degrees (tucked back & left behind Marker 1 so camera view of cup is clear)
   home_pose_deg:
     shoulder_pan: -5.4
-    shoulder_lift: -106.1
-    elbow_flex: 181.9
-    wrist_flex: -100.4
+    shoulder_lift: -95.0
+    elbow_flex: 181.0
+    wrist_flex: -100.0
     wrist_roll: 0.4
     gripper: 19.9
   # Conservative joint software limits (degrees)
@@ -34,8 +34,8 @@ arm:
 kinematics:
   # Effective link lengths (meters) for the pure-NumPy SO-101 fallback solver
   # Calibrated against physical SO-101 hand-hover measurements
-  base_height_m: 0.125
-  shoulder_offset_x_m: 0.0375
+  base_height_m: 0.1199       # Loaded-hover calibrated (-1.2cm sag vs 0.1319m torque-OFF)
+  shoulder_offset_x_m: 0.0405 # Tuned +3mm (from 0.0375) to pull reach -3mm back in X
   upper_arm_m: 0.116
   forearm_m: 0.135
   wrist_to_tip_m: 0.170
@@ -60,7 +60,7 @@ workspace:
   pre_grasp_offset_m: 0.065
   item_pick_z_m:
     sugar_cube: 0.012
-    marshmallow: 0.000        # Dropped 1cm for TPU jaw pinch zone around mini marshmallow
+    marshmallow: 0.005        # Raised to 5mm to clear tabletop mat cleanly around mini marshmallow
     rigid_object: 0.012       # For testing with Legos, wooden blocks, etc.
   # Visual point height on the item for camera parallax (falls back to item_pick_z_m if omitted)
   item_point_z_m:
@@ -135,12 +135,12 @@ aruco:
   # Measured (x, y) in meters in SO-101 base frame (+x forward, +y left)
   # Measure your taped mat corners before running scripts/calibrate_mat.py
   corner_markers:
-    1: [0.205,  0.108]   # Near-left
-    2: [0.205, -0.108]   # Near-right
-    3: [0.49,  0.108]   # Far-left
-    4: [0.49, -0.108]   # Far-right
+    1: [0.040,  0.300]   # Near-left (just outside x~0 edge)
+    2: [0.040, -0.300]   # Near-right (just outside x~0 edge)
+    3: [0.260,  0.220]   # Far-left (outside pink/red reach)
+    4: [0.260, -0.220]   # Far-right (outside pink/red reach)
     
-  camera_position_m: [0.0, 0.115, 0.45]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
+  camera_position_m: [0.0, 0.0, 0.56]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
 
 brain:
   model: "gemini-4-hydrogen"

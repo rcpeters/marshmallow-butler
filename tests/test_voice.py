@@ -23,6 +23,7 @@ from src.voice.gatekeeper import (
     VoiceGatekeeper,
     addresses_mr_smore,
     build_tts_payload,
+    ensure_playback_unmuted,
     extract_joke_subject,
     fast_match_transcript,
     parse_gatekeeper_json,
@@ -230,3 +231,30 @@ def test_butler_nested_mute_joke_and_missing_item_speech() -> None:
     )
     assert orch.handle_request("put a marshmallow in the cup") is False
     mock_gk.speak.assert_called_once_with("I cannot see any marshmallow on the mat right now.")
+
+
+def test_ensure_playback_unmuted_only_unmutes_when_off_or_zero(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_muted(cmd, **_kwargs):
+        calls.append(cmd)
+        if "sget" in cmd:
+            return MagicMock(returncode=0, stdout="  Front Left: Playback 0 [0%] [-28.37dB] [off]")
+        return MagicMock(returncode=0, stdout="")
+
+    monkeypatch.setattr("src.voice.gatekeeper.subprocess.run", fake_run_muted)
+    assert ensure_playback_unmuted("plughw:CARD=Device,DEV=0") is True
+    assert calls == [
+        ["amixer", "-c", "Device", "sget", "PCM"],
+        ["amixer", "-q", "-c", "Device", "sset", "PCM", "85%", "unmute"],
+    ]
+
+    calls.clear()
+
+    def fake_run_on(cmd, **_kwargs):
+        calls.append(cmd)
+        return MagicMock(returncode=0, stdout="  Front Left: Playback 125 [85%] [-5.05dB] [on]")
+
+    monkeypatch.setattr("src.voice.gatekeeper.subprocess.run", fake_run_on)
+    assert ensure_playback_unmuted("plughw:CARD=Device,DEV=0") is False
+    assert calls == [["amixer", "-c", "Device", "sget", "PCM"]]
