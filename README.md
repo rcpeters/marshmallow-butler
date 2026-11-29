@@ -42,6 +42,7 @@ Use `--toy-mode` to start in Toy Mode, `--no-verify` to skip the post-drop check
 ## Deep Docs & Guides
 
 - **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, schemas, and phased setup
+- **[CAMERASETUP.md](CAMERASETUP.md):** Practical overhead/wrist camera placement, `15°` tilt height/FOV guidelines, lighting, and `by-id` pinning
 - **[UTILITIES.md](UTILITIES.md):** Servo/arm calibration, gripper tactile tuning, ArUco mat alignment, and device pinning
 - **[config/hardware.yaml](config/hardware.yaml):** Link geometry, home pose, gripper profiles, and voice/ALSA settings
 - **[requirements.txt](requirements.txt):** Python runtime and test dependencies

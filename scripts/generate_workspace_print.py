@@ -1,0 +1,415 @@
+"""Generate WORKSPACE_PRINT.pdf: true-scale 6-sheet (2x3 Landscape 8.5x11) calibration mat."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import re
+import zlib
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from src.config import load_hardware_config
+from src.skills.calibration import MatCalibration, solve_homography_from_points
+from src.skills.ik_controller import SO101Kinematics
+
+PT_PER_MM = 72.0 / 25.4
+PAGE_W_PT = 11.0 * 72.0   # 792.0 pt (US Letter Landscape)
+PAGE_H_PT = 8.5 * 72.0    # 612.0 pt
+MARGIN_PT = 0.5 * 72.0    # 36.0 pt (0.5 in)
+TILE_W_MM = 10.0 * 25.4   # 254.0 mm
+TILE_H_MM = 7.5 * 25.4    # 190.5 mm
+GRID_COLS = 3
+GRID_ROWS = 2
+CANVAS_W_MM = GRID_COLS * TILE_W_MM  # 762.0 mm (y in [-381, +381] mm)
+CANVAS_H_MM = GRID_ROWS * TILE_H_MM  # 381.0 mm
+X_MIN_MM = -40.0                      # +X extends to +341.0 mm
+
+DEFAULT_PRINT_MARKERS: dict[int, tuple[float, float]] = {
+    1: (0.04, 0.30),    # Near-left, just outside x~0 edge of reachable zone
+    2: (0.04, -0.30),   # Near-right, just outside x~0 edge of reachable zone
+    3: (0.26, 0.22),    # Far-left, outside pink/red reachable zone (unsplit by tile seam)
+    4: (0.26, -0.22),   # Far-right, outside pink/red reachable zone (unsplit by tile seam)
+}
+
+
+def compute_x_pos_reach_polygon(
+    kin_cfg: dict[str, Any],
+    z_m: float,
+    num_angles: int = 181,
+) -> list[tuple[float, float]]:
+    """Compute the x >= 0 closed boundary polygon [(x_m, y_m), ...] reachable at height `z_m`."""
+    ik = SO101Kinematics(kin_cfg)
+    dz = z_m + ik.wrist_to_tip_m - ik.base_height_m
+    span_max = ik.upper_arm_m + ik.forearm_m - 1e-4
+    span_min = abs(ik.upper_arm_m - ik.forearm_m) + 1e-4
+    if abs(dz) >= span_max:
+        return []
+
+    r_wrist_max = math.sqrt(span_max * span_max - dz * dz)
+    r_max = min(ik.r_max, ik.shoulder_offset_x_m + r_wrist_max)
+
+    if abs(dz) < span_min:
+        r_wrist_min = math.sqrt(span_min * span_min - dz * dz)
+        r_min = max(ik.r_min, ik.shoulder_offset_x_m + r_wrist_min)
+    else:
+        r_min = ik.r_min
+
+    if r_max <= r_min:
+        return []
+
+    pan_lo, pan_hi = -90.0, 90.0
+    angles = np.linspace(math.radians(pan_lo), math.radians(pan_hi), num_angles)
+    outer = [(r_max * math.cos(a), r_max * math.sin(a)) for a in angles]
+    inner = [(r_min * math.cos(a), r_min * math.sin(a)) for a in reversed(angles)]
+    return outer + inner
+
+
+def _canvas_mm(x_m: float, y_m: float) -> tuple[float, float]:
+    """Map SO-101 base (x_m forward, y_m left) to canvas (right_mm, up_mm)."""
+    return (CANVAS_W_MM * 0.5 - y_m * 1000.0, x_m * 1000.0 - X_MIN_MM)
+
+
+def _tile_pt(x_m: float, y_m: float, tile_x0_mm: float, tile_y0_mm: float) -> tuple[float, float]:
+    cx, cy = _canvas_mm(x_m, y_m)
+    return (
+        MARGIN_PT + (cx - tile_x0_mm) * PT_PER_MM,
+        MARGIN_PT + (cy - tile_y0_mm) * PT_PER_MM,
+    )
+
+
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _make_aruco_gray_bytes(dict_name: str, marker_id: int, size_px: int = 240) -> bytes:
+    dict_id = getattr(cv2.aruco, dict_name)
+    dictionary = cv2.aruco.getPredefinedDictionary(dict_id)
+    img = cv2.aruco.generateImageMarker(dictionary, marker_id, size_px)
+    return np.ascontiguousarray(img, dtype=np.uint8).tobytes()
+
+
+def _update_aruco_markers_in_yaml(config_path: str | Path, markers: dict[int, tuple[float, float]]) -> bool:
+    """Update `aruco.corner_markers` entries in `config/hardware.yaml` in-place."""
+    path = Path(config_path)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    comments = {
+        1: "   # Near-left (just outside x~0 edge)",
+        2: "   # Near-right (just outside x~0 edge)",
+        3: "   # Far-left (outside pink/red reach)",
+        4: "   # Far-right (outside pink/red reach)",
+    }
+    in_corners = False
+    updated = 0
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            if stripped == "corner_markers:":
+                in_corners = True
+            elif in_corners:
+                m = re.match(r"^(\s+)([1-4]):\s*\[[^\]]*\].*$", line.rstrip("\r\n"))
+                if m:
+                    mid = int(m.group(2))
+                    indent = m.group(1)
+                    mx, my = markers[mid]
+                    eol = "\r\n" if line.endswith("\r\n") else "\n"
+                    line = f"{indent}{mid}: [{mx:.3f}, {my: .3f}]{comments[mid]}{eol}"
+                    updated += 1
+                elif stripped and not stripped.startswith("#"):
+                    in_corners = False
+        out.append(line)
+    if updated != 4:
+        return False
+    path.write_text("".join(out), encoding="utf-8")
+    return True
+
+
+def _build_pdf_document(pages_streams: list[bytes], marker_images: dict[int, tuple[int, bytes]]) -> bytes:
+    """Assemble a clean self-contained PDF 1.4 document with FlateDecode streams & XObjects."""
+    objects: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    catalog_id = add_obj(b"")  # placeholder 1
+    pages_id = add_obj(b"")    # placeholder 2
+    font_reg_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    font_bold_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+
+    xobj_ids: dict[int, int] = {}
+    for mid, (side_px, raw_gray) in sorted(marker_images.items()):
+        comp = zlib.compress(raw_gray, level=9)
+        header = (
+            f"<< /Type /XObject /Subtype /Image /Width {side_px} /Height {side_px} "
+            f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate false "
+            f"/Filter /FlateDecode /Length {len(comp)} >>\nstream\n"
+        ).encode("ascii")
+        xobj_ids[mid] = add_obj(header + comp + b"\nendstream")
+
+    xobj_dict = " ".join(f"/M{mid} {obj_id} 0 R" for mid, obj_id in sorted(xobj_ids.items()))
+    res_str = (
+        f"<< /Font << /F1 {font_reg_id} 0 R /F2 {font_bold_id} 0 R >> "
+        f"/XObject << {xobj_dict} >> >>"
+    )
+
+    page_ids: list[int] = []
+    for raw_stream in pages_streams:
+        comp = zlib.compress(raw_stream, level=9)
+        c_id = add_obj(
+            f"<< /Filter /FlateDecode /Length {len(comp)} >>\nstream\n".encode("ascii")
+            + comp
+            + b"\nendstream"
+        )
+        p_id = add_obj(
+            (
+                f"<< /Type /Page /Parent {pages_id} 0 R "
+                f"/MediaBox [0 0 {PAGE_W_PT:.2f} {PAGE_H_PT:.2f}] "
+                f"/Resources {res_str} /Contents {c_id} 0 R >>"
+            ).encode("ascii")
+        )
+        page_ids.append(p_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for idx, obj_body in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(obj_body)
+        buf.extend(b"\nendobj\n")
+
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(buf)
+
+
+def generate_workspace_pdf(
+    cfg: dict[str, Any],
+    out_path: str | Path = "WORKSPACE_PRINT.pdf",
+    markers: dict[int, tuple[float, float]] | None = None,
+    marker_size_cm: float = 4.5,
+    quiet_border_cm: float = 0.6,
+) -> Path:
+    """Render the 6-sheet 8.5x11 Landscape workspace mat PDF and return its path."""
+    kin = cfg["kinematics"]
+    ws = cfg["workspace"]
+    dict_name = str(cfg.get("aruco", {}).get("dictionary", "DICT_4X4_50"))
+    marker_map = markers or dict(DEFAULT_PRINT_MARKERS)
+
+    pick_poly = compute_x_pos_reach_polygon(kin, z_m=0.0)
+    cup_poly = compute_x_pos_reach_polygon(kin, z_m=float(ws["transit_z_m"]))
+    shoulder_offset_x = float(kin.get("shoulder_offset_x_m", 0.0375))
+    transit_z_cm = float(ws["transit_z_m"]) * 100.0
+
+    side_px = 240
+    marker_images = {
+        mid: (side_px, _make_aruco_gray_bytes(dict_name, mid, size_px=side_px))
+        for mid in sorted(marker_map)
+    }
+
+    tile_w_pt = TILE_W_MM * PT_PER_MM
+    tile_h_pt = TILE_H_MM * PT_PER_MM
+    marker_pt = marker_size_cm * 10.0 * PT_PER_MM
+    quiet_pt = quiet_border_cm * 10.0 * PT_PER_MM
+    box_pt = marker_pt + 2.0 * quiet_pt
+
+    pages_streams: list[bytes] = []
+    for row in range(GRID_ROWS):
+        for col in range(GRID_COLS):
+            tile_x0_mm = col * TILE_W_MM
+            tile_y0_mm = (GRID_ROWS - 1 - row) * TILE_H_MM
+            cmds: list[str] = []
+
+            def pt(x_m: float, y_m: float) -> tuple[float, float]:
+                return _tile_pt(x_m, y_m, tile_x0_mm, tile_y0_mm)
+
+            def draw_text(px: float, py: float, text: str, font: str = "F1", size: float = 9.0, rgb: tuple[float, float, float] = (0.15, 0.15, 0.15)) -> None:
+                r, g, b = rgb
+                cmds.append(f"BT /{font} {size:.1f} Tf {r:.3f} {g:.3f} {b:.3f} rg 1 0 0 1 {px:.2f} {py:.2f} Tm ({_pdf_escape(text)}) Tj ET")
+
+            def draw_circle(cx: float, cy: float, diameter_mm: float, width: float, gray: float) -> None:
+                r_pt = (diameter_mm * 0.5) * PT_PER_MM
+                k = 0.55228475 * r_pt
+                cmds.append(
+                    f"{gray:.2f} {gray:.2f} {gray:.2f} RG {width:.2f} w "
+                    f"{cx + r_pt:.2f} {cy:.2f} m "
+                    f"{cx + r_pt:.2f} {cy + k:.2f} {cx + k:.2f} {cy + r_pt:.2f} {cx:.2f} {cy + r_pt:.2f} c "
+                    f"{cx - k:.2f} {cy + r_pt:.2f} {cx - r_pt:.2f} {cy + k:.2f} {cx - r_pt:.2f} {cy:.2f} c "
+                    f"{cx - r_pt:.2f} {cy - k:.2f} {cx - k:.2f} {cy - r_pt:.2f} {cx:.2f} {cy - r_pt:.2f} c "
+                    f"{cx + k:.2f} {cy - r_pt:.2f} {cx + r_pt:.2f} {cy - k:.2f} {cx + r_pt:.2f} {cy:.2f} c S"
+                )
+
+            # Clip workspace drawing cleanly inside the 0.5" inner tile box
+            cmds.append("q")
+            cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re W n")
+
+            # Subtle 5 cm metric background grid across workspace
+            cmds.append("0.91 0.91 0.91 RG 0.4 w [] 0 d")
+            for xm_mm in range(0, 350, 50):
+                p1 = pt(xm_mm / 1000.0, 0.40)
+                p2 = pt(xm_mm / 1000.0, -0.40)
+                cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
+            for ym_mm in range(-350, 400, 50):
+                p1 = pt(-0.05, ym_mm / 1000.0)
+                p2 = pt(0.35, ym_mm / 1000.0)
+                cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
+
+            # X = 0 baseline across table (broken around the 20 mm Motor 1 origin rings)
+            gap_y_m = 0.013
+            x0_ll, x0_lr = pt(0.0, 0.40), pt(0.0, gap_y_m)
+            x0_rl, x0_rr = pt(0.0, -gap_y_m), pt(0.0, -0.40)
+            cmds.append(f"0.45 0.45 0.45 RG 0.9 w [4 3] 0 d {x0_ll[0]:.2f} {x0_ll[1]:.2f} m {x0_lr[0]:.2f} {x0_lr[1]:.2f} l S")
+            cmds.append(f"{x0_rl[0]:.2f} {x0_rl[1]:.2f} m {x0_rr[0]:.2f} {x0_rr[1]:.2f} l S [] 0 d")
+
+            # Pink filled +X tabletop picking area (works at z = 0.0 m; outer ring is z = 0 only)
+            if pick_poly:
+                cmds.append("1.00 0.78 0.87 rg 0.85 0.30 0.55 RG 1.8 w")
+                p0 = pt(*pick_poly[0])
+                cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m")
+                for vx, vy in pick_poly[1:]:
+                    px, py = pt(vx, vy)
+                    cmds.append(f"{px:.2f} {py:.2f} l")
+                cmds.append("h B")
+
+            # Red filled inner zone (cup-safe transit height z = transit_z_m AND z = 0.0 m)
+            if cup_poly:
+                cmds.append("0.94 0.44 0.44 rg 0.58 0.05 0.05 RG 1.6 w [6 4] 0 d")
+                p0 = pt(*cup_poly[0])
+                cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m")
+                for vx, vy in cup_poly[1:]:
+                    px, py = pt(vx, vy)
+                    cmds.append(f"{px:.2f} {py:.2f} l")
+                cmds.append("h B [] 0 d")
+
+            # Concentric Motor 1 (shoulder_pan) horn circles (20, 15, 10, 5 mm) + symmetric inner crosshair
+            ox, oy = pt(0.0, 0.0)
+            cross_r_pt = 10.0 * PT_PER_MM
+            cmds.append("0.10 0.10 0.10 RG 0.75 w")
+            cmds.append(f"{ox - cross_r_pt:.2f} {oy:.2f} m {ox + cross_r_pt:.2f} {oy:.2f} l S")
+            cmds.append(f"{ox:.2f} {oy - cross_r_pt:.2f} m {ox:.2f} {oy + cross_r_pt:.2f} l S")
+            for diam_mm, width, gray in ((20.0, 1.2, 0.10), (15.0, 0.8, 0.20), (10.0, 0.7, 0.25), (5.0, 0.6, 0.30)):
+                draw_circle(ox, oy, diam_mm, width=width, gray=gray)
+            draw_text(ox + 34, oy + 5, "MOTOR 1 PAN HORN (0, 0)", font="F2", size=8.5, rgb=(0.1, 0.1, 0.1))
+            draw_text(ox + 34, oy - 10, "Rings: 20, 15, 10, 5 mm dia", font="F1", size=7.0, rgb=(0.3, 0.3, 0.3))
+
+            # +X forward arrow starts cleanly outside the 20 mm circle (x = +13 mm) to eliminate crosshair illusion
+            ax_start, ay_start = pt(0.013, 0.0)
+            ax, ay = pt(shoulder_offset_x, 0.0)
+            ax_tip, ay_tip = pt(shoulder_offset_x + 0.035, 0.0)
+            cmds.append(f"0.10 0.10 0.10 RG 1.4 w {ax_start:.2f} {ay_start:.2f} m {ax_tip:.2f} {ay_tip:.2f} l S")
+            cmds.append(f"{ax - 7:.2f} {ay:.2f} m {ax + 7:.2f} {ay:.2f} l S")
+            cmds.append(f"{ax_tip - 4:.2f} {ay_tip - 6:.2f} m {ax_tip:.2f} {ay_tip:.2f} l {ax_tip + 4:.2f} {ay_tip - 6:.2f} l S")
+            draw_text(ax + 12, ay - 3, f"SHOULDER LIFT AXLE (+{shoulder_offset_x * 100:.2f} cm, +X)", font="F1", size=7.5, rgb=(0.1, 0.1, 0.1))
+
+            # Zone labels
+            zx, zy = pt(0.252, 0.095)
+            draw_text(zx, zy, "PINK ZONE: Z = 0 PICK ONLY (no cup transit)", font="F2", size=8.5, rgb=(0.55, 0.08, 0.30))
+            cx_lbl, cy_lbl = pt(0.175, 0.095)
+            draw_text(cx_lbl, cy_lbl, f"RED ZONE: FULL +X SAFE AREA (z = 0 & transit {transit_z_cm:.1f} cm)", font="F2", size=8.0, rgb=(0.35, 0.0, 0.0))
+
+            # 4 ArUco markers with crisp white quiet borders on top of red zone
+            for mid, (mx, my) in sorted(marker_map.items()):
+                mcx, mcy = pt(mx, my)
+                bx, by = mcx - box_pt * 0.5, mcy - box_pt * 0.5
+                ix, iy = mcx - marker_pt * 0.5, mcy - marker_pt * 0.5
+                # White quiet zone box
+                cmds.append(f"1 1 1 rg 0.55 0.55 0.55 RG 0.6 w {bx:.2f} {by:.2f} {box_pt:.2f} {box_pt:.2f} re B")
+                # Marker bitmap
+                cmds.append(f"q {marker_pt:.2f} 0 0 {marker_pt:.2f} {ix:.2f} {iy:.2f} cm /M{mid} Do Q")
+                draw_text(bx, by - 10, f"ID {mid} ({mx:.2f}, {my:+.2f} m)", font="F2", size=7.5, rgb=(0.1, 0.1, 0.1))
+
+            # 10.0 cm calibration check ruler on bottom-center sheet (row=1, col=1)
+            if row == 1 and col == 1:
+                rx0, ry0 = pt(-0.028, 0.050)
+                rw_pt = 100.0 * PT_PER_MM
+                cmds.append(f"0.1 0.1 0.1 RG 1.2 w {rx0:.2f} {ry0:.2f} m {rx0 + rw_pt:.2f} {ry0:.2f} l S")
+                for cm in range(11):
+                    tx = rx0 + cm * 10.0 * PT_PER_MM
+                    tick_h = 8.0 if cm % 5 == 0 else 4.5
+                    cmds.append(f"{tx:.2f} {ry0:.2f} m {tx:.2f} {ry0 + tick_h:.2f} l S")
+                draw_text(rx0, ry0 + 11, "10.0 cm SCALE CHECK (must match ruler at 100% print)", font="F2", size=7.5, rgb=(0.1, 0.1, 0.1))
+
+            cmds.append("Q")
+
+            # Tile trim box + seam alignment crosshairs outside clip
+            cmds.append("0.40 0.40 0.40 RG 0.7 w [4 4] 0 d")
+            cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re S [] 0 d")
+            for sx in (MARGIN_PT, MARGIN_PT + tile_w_pt * 0.5, MARGIN_PT + tile_w_pt):
+                for sy in (MARGIN_PT, MARGIN_PT + tile_h_pt * 0.5, MARGIN_PT + tile_h_pt):
+                    if sx == MARGIN_PT + tile_w_pt * 0.5 and sy == MARGIN_PT + tile_h_pt * 0.5:
+                        continue
+                    cmds.append(f"0.2 0.2 0.2 RG 0.8 w {sx - 6:.2f} {sy:.2f} m {sx + 6:.2f} {sy:.2f} l S")
+                    cmds.append(f"{sx:.2f} {sy - 6:.2f} m {sx:.2f} {sy + 6:.2f} l S")
+
+            draw_text(
+                MARGIN_PT,
+                PAGE_H_PT - 22.0,
+                f"SO-101 WORKSPACE MAT  |  Sheet R{row + 1}C{col + 1} (2x3 Landscape Letter 8.5x11)  |  Print at 100% Actual Size, trim/overlap along dashed border",
+                font="F2",
+                size=8.5,
+                rgb=(0.15, 0.15, 0.15),
+            )
+            pages_streams.append("\n".join(cmds).encode("ascii"))
+
+    out = Path(out_path)
+    out.write_bytes(_build_pdf_document(pages_streams, marker_images))
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate WORKSPACE_PRINT.pdf tiled across 8.5x11 sheets.")
+    parser.add_argument("--config", default="config/hardware.yaml")
+    parser.add_argument("--out", default="WORKSPACE_PRINT.pdf")
+    parser.add_argument("--marker-cm", type=float, default=4.5, help="ArUco black square width in cm.")
+    parser.add_argument("--quiet-cm", type=float, default=0.6, help="White quiet margin around each marker in cm.")
+    parser.add_argument(
+        "--update-config",
+        action="store_true",
+        help="Write the 4 printed ArUco corner coordinates into aruco.corner_markers in config/hardware.yaml.",
+    )
+    args = parser.parse_args()
+
+    cfg = load_hardware_config(args.config)
+    markers = dict(DEFAULT_PRINT_MARKERS)
+    out = generate_workspace_pdf(
+        cfg,
+        out_path=args.out,
+        markers=markers,
+        marker_size_cm=args.marker_cm,
+        quiet_border_cm=args.quiet_cm,
+    )
+    print(f"Generated {out} ({GRID_ROWS}x{GRID_COLS} = {GRID_ROWS * GRID_COLS} Landscape 8.5x11 sheets).")
+    for mid, (mx, my) in sorted(markers.items()):
+        print(f"  ArUco ID {mid}: ({mx:.3f}, {my:+.3f}) m (r={math.hypot(mx, my):.3f} m)")
+
+    # Sanity-check homography convexity
+    dummy_px = {mid: (500.0 - my * 1000.0, 500.0 - mx * 1000.0) for mid, (mx, my) in markers.items()}
+    cal = solve_homography_from_points(dummy_px, {k: list(v) for k, v in markers.items()}, (0.2, 0.0, 0.45), 1280, 720)
+    assert isinstance(cal, MatCalibration)
+
+    if args.update_config:
+        if _update_aruco_markers_in_yaml(args.config, markers):
+            print(f"Updated aruco.corner_markers in {args.config}.")
+        else:
+            print(f"Warning: could not update corner_markers in {args.config}.")
+
+
+if __name__ == "__main__":
+    main()

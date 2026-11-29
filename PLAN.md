@@ -299,6 +299,8 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
+├── WORKSPACE_PRINT.pdf       # Printable 6-sheet 8.5x11 +X safe workspace mat & ArUco markers
+├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
 ├── UTILITIES.md              # Servo, gripper, camera & audio diagnostics guide
 ├── docker-compose.yml        # Local voice NPU containers + robot-controller + robot-tools
@@ -334,6 +336,7 @@ so101-ventuno-q/
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
 │   ├── calibrate_mat.py      # Interactive ArUco & arm-aligned mat calibration helper
+│   ├── generate_workspace_print.py # Generate 6-sheet WORKSPACE_PRINT.pdf (+X red zone + 4 markers)
 │   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --calibrate-gripper, --test-grip
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/

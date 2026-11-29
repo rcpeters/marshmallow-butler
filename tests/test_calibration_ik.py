@@ -362,3 +362,43 @@ def test_toy_mode_heights_roll_window_and_gatekeeper_switch() -> None:
     assert switch_decision.dispatch is False
     assert switch_decision.mode_switch == "toy"
     assert switch_decision.reply == "Toy mode ready!"
+
+
+def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
+    from scripts.generate_workspace_print import (
+        DEFAULT_PRINT_MARKERS,
+        compute_x_pos_reach_polygon,
+        generate_workspace_pdf,
+    )
+
+    kin = {
+        **_sample_kin_cfg(),
+        "base_height_m": 0.125,
+        "shoulder_offset_x_m": 0.0375,
+        "wrist_to_tip_m": 0.170,
+        "min_z_m": -0.003,
+    }
+    pick_poly = compute_x_pos_reach_polygon(kin, z_m=0.0)
+    cup_poly = compute_x_pos_reach_polygon(kin, z_m=0.110)
+    assert len(pick_poly) > 20
+    assert all(px >= -1e-6 for px, _ in pick_poly)
+    max_pick_x = max(px for px, _ in pick_poly)
+    max_cup_x = max(cx for cx, _ in cup_poly)
+    assert max_pick_x == pytest.approx(0.2844, abs=0.005)
+    assert max_cup_x < max_pick_x
+
+    # All 4 markers sit outside the z=0 reachable zone and form a convex quad
+    ik = SO101Kinematics(kin)
+    for mid in (1, 2, 3, 4):
+        with pytest.raises(ValueError, match="out of link reach|outside safe workspace"):
+            ik.solve_topdown_ik(*DEFAULT_PRINT_MARKERS[mid], 0.0, gripper_pct=50.0)
+
+    out_pdf = tmp_path / "WORKSPACE_PRINT.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin, "workspace": {**_sample_workspace_cfg(), "transit_z_m": 0.110}, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=out_pdf,
+    )
+    pdf_bytes = out_pdf.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4")
+    assert b"/Count 6" in pdf_bytes
+    assert b"/M1 " in pdf_bytes and b"/M4 " in pdf_bytes
