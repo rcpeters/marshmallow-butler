@@ -74,7 +74,7 @@ workspace:
     open_pct: 75.0
     max_jaw_width_m: 0.1416    # Calibrated via scripts/check_joints.py --calibrate-gripper (gap at 100%)
     min_jaw_width_m: 0.0007    # Calibrated gap at 0% closed
-    open_clearance_m: 0.018   # Snug extra clearance above estimated item width (when use_width_estimate=true)
+    open_clearance_m: 0.024   # Extra jaw opening clearance above estimated item width (when use_width_estimate=true)
     squeeze_margin_m: 0.006   # Default squeeze margin for compliant TPU jaws
     use_width_estimate: true  # Estimate width from Gemini pick_box/grasp_p1..p2 to adapt open_pct & close_pct
     enforce_max_width: true   # Refuse items wider than current open jaw gap instead of jamming
@@ -114,6 +114,24 @@ workspace:
     tip_grab_offset_m: 0.002  # Extra 2mm deep margin for compliant TPU pad flex
     max_pick_z_m: 0.035
 
+  # Local OpenCV wrist-camera visual centering & closed-jaw grip check
+  wrist_servo:
+    enabled: true             # Enabled from `calibrate_mat.py --calibrate-wrist` (dot=-0.09)
+    pinch_uv: [290, 122]      # Closed-tip [270,126] shifted +4.4mm (+20,-4 px) toward moving jaw so fixed jaw clears
+    pocket_uv: [262, 315]     # Tight closed jaw-tip pinch center in 640x480 wrist view
+    pocket_half_size_px: [28, 28]
+    roi_radius_px: [110, 95]
+    mm_per_px: 0.2523         # Updated by `calibrate_mat.py --calibrate-wrist`
+    u_axis_to_grip: [-0.218, -0.792]
+    v_axis_to_grip: [-1.103, 0.416]
+    max_nudge_passes: 2       # Closed-loop confirmation trim after initial PRE_GRASP nudge
+    min_correction_m: 0.001
+    max_correction_m: 0.022
+    verify_pocket: true
+    pocket_fill_threshold: 0.14
+    max_regrab_attempts: 1
+    debug_dir: "data"
+
 cameras:
   overhead:
     device: "${CAM_OVERHEAD_DEVICE:-/dev/video0}"
@@ -128,7 +146,7 @@ cameras:
     height: 480
     fps: 30
     fourcc: "MJPG"
-    warmup_frames: 3
+    warmup_frames: 5
 
 aruco:
   dictionary: "DICT_4X4_50"
@@ -152,6 +170,7 @@ brain:
   plan_jpeg_quality: 78
   verify_image_max_width: 640
   verify_jpeg_quality: 72
+  verify_drops: false         # Skip post-drop overhead cup check (faster servings; set true or omit --no-verify to re-enable)
   max_retries: 1
 
 voice:

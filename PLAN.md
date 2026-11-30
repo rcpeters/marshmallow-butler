@@ -22,7 +22,7 @@
    - Using 4-marker ArUco homography + camera parallax, the VENTUNO Q computes cup-safe waypoints (including `APPROACH_CLEAR` + `LIFT_VERTICAL` + `LIFT_CLEAR` for far reaches, narrow-axis `wrist_roll`, and `3/4` height bite depth for `< 6 cm` objects).
    - While the arm moves, a background thread generates and speaks a kid-friendly **item-specific joke** (e.g., a fox joke when grabbing a toy fox, a marshmallow joke for marshmallows).
    - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and Toy Mode plushies (`toy_soft_profile`) use STS3215 load/current/stall tactile contact sensing; Cocoa Mode marshmallows use proportional width-based `close_pct`.
-5. **Verification & Spoken Wrap-Up:** A post-drop camera check lets Gemini 4 Hydrogen confirm success (unless `--no-verify` is passed), and Kokoro TTS delivers the final wrap-up.
+5. **Verification & Spoken Wrap-Up:** An optional post-drop camera check (`brain.verify_drops: true`, skipped when `brain.verify_drops: false` or `--no-verify`) lets Gemini 4 Hydrogen confirm success, and Kokoro TTS delivers the final wrap-up.
 
 ### Physical & Workspace Design Tips (Important for Sugar Cubes & Marshmallows!)
 - **Workspace Reach Sweet Spot:** Keep the sugar cubes, marshmallows, and cup zone within a **15–28 cm radius** directly in front of the SO-101 Follower base (SO-101 max reach is ~500 mm; staying well inside ~300 mm keeps 6-DOF IK smooth and well within joint/torque limits).
@@ -273,7 +273,7 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
      *(If `feasible` is `false` or target coordinates fall outside safe IK reach, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
 4. **Cup-Safe Pick-and-Drop Sequence (per action, with concurrent item joke):**
    - `(APPROACH_CLEAR if far)` -> `PRE_GRASP` -> `DESCEND_TO_ITEM` (`wrist_roll` aligned in Toy Mode, `3/4` height bite for `< 6 cm` objects) -> `GRASP` (width-based `close_pct` for Cocoa marshmallows; STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and Toy Mode plushies via `toy_soft_profile`) -> `(LIFT_VERTICAL if far)` -> `LIFT_CLEAR` -> `TRANSIT_OVER_CUP` -> `DESCEND_TO_CUP_DROP` -> `RELEASE` -> `RETRACT_FROM_CUP` -> `RETURN_HOME`.
-5. **Visual Verification & Spoken Wrap-Up:** Capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (skip with `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
+5. **Visual Verification & Spoken Wrap-Up:** Optionally capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (disabled via `brain.verify_drops: false` in `config/hardware.yaml` or `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
 
 ---
 

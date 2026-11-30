@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,6 +66,16 @@ class DualCameraRig:
                 ok, candidate = cap.read()
                 if ok and candidate is not None:
                     frame = candidate
+
+            # Some UVC webcams (e.g. Innomaker) need brief spin-up on cold open
+            if frame is None:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    ok, candidate = cap.read()
+                    if ok and candidate is not None:
+                        frame = candidate
+                        break
+                    time.sleep(0.03)
 
             if frame is None:
                 raise RuntimeError(f"Camera {spec.name} ({spec.device!r}) returned no frames.")

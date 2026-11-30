@@ -1,0 +1,249 @@
+"""Local OpenCV wrist-camera visual fine-centering and pre-lift grip verification."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+
+@dataclass(frozen=True)
+class WristTargetDetection:
+    """Result of local OpenCV target localization between open gripper jaws."""
+
+    found: bool
+    centroid_uv: tuple[float, float] | None
+    offset_grip_m: tuple[float, float]
+    area_px: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class WristGripCheck:
+    """Result of local OpenCV closed-jaw pocket occupancy check."""
+
+    occupied: bool
+    fill_ratio: float
+    mean_diff: float
+    reason: str
+
+
+def _cfg_dict(cfg_or_ws: dict[str, Any]) -> dict[str, Any]:
+    if "wrist_servo" in cfg_or_ws:
+        return dict(cfg_or_ws.get("wrist_servo") or {})
+    ws = cfg_or_ws.get("workspace")
+    if isinstance(ws, dict) and "wrist_servo" in ws:
+        return dict(ws.get("wrist_servo") or {})
+    return dict(cfg_or_ws)
+
+
+def _suppress_jaw_corners(mask: np.ndarray, pinch_u_rel: float, h: int, w: int) -> None:
+    """Zero out bottom-left and bottom-right dark TPU jaw regions inside an ROI."""
+    jaw_y0 = int(h * 0.58)
+    left_x1 = max(0, int(pinch_u_rel - w * 0.25))
+    right_x0 = min(w, int(pinch_u_rel + w * 0.25))
+    mask[jaw_y0:, :left_x1] = 0
+    mask[jaw_y0:, right_x0:] = 0
+
+
+def pixel_offset_to_grip_m(
+    du_px: float,
+    dv_px: float,
+    servo_cfg: dict[str, Any],
+) -> tuple[float, float]:
+    """Convert wrist-image pixel offset `(u - pinch_u, v - pinch_v)` to gripper `(dx, dy)` meters."""
+    mm_per_px = float(servo_cfg.get("mm_per_px", 0.25))
+    u_vec = servo_cfg.get("u_axis_to_grip", [0.0, -1.0])
+    v_vec = servo_cfg.get("v_axis_to_grip", [-1.0, 0.0])
+    dx_mm = (du_px * float(u_vec[0]) + dv_px * float(v_vec[0])) * mm_per_px
+    dy_mm = (du_px * float(u_vec[1]) + dv_px * float(v_vec[1])) * mm_per_px
+    return dx_mm / 1000.0, dy_mm / 1000.0
+
+
+def grip_delta_to_base_xy(
+    dx_grip_m: float,
+    dy_grip_m: float,
+    pan_rad: float,
+    wrist_roll_deg: float,
+    kin_cfg: dict[str, Any] | None = None,
+    toy_cfg: dict[str, Any] | None = None,
+) -> tuple[float, float]:
+    """Rotate a local gripper-frame XY correction into SO-101 base-frame `(dx, dy)` meters.
+
+    `wrist_roll_deg` uses `SO101Kinematics` raw CW convention (`+roll_deg` rotates CW when
+    viewed from above), so physical CCW rotation relative to the forearm is `-wrist_roll_deg`.
+    """
+    _ = (kin_cfg, toy_cfg)
+    world_angle = pan_rad - math.radians(wrist_roll_deg)
+    ca, sa = math.cos(world_angle), math.sin(world_angle)
+    dx_base = dx_grip_m * ca - dy_grip_m * sa
+    dy_base = dx_grip_m * sa + dy_grip_m * ca
+    return float(dx_base), float(dy_base)
+
+
+def detect_target_in_wrist_frame(
+    frame_bgr: np.ndarray,
+    cfg_or_ws: dict[str, Any],
+) -> tuple[WristTargetDetection, np.ndarray]:
+    """Locate the target blob near the open jaw pinch center using local Lab color contrast."""
+    scfg = _cfg_dict(cfg_or_ws)
+    h_img, w_img = frame_bgr.shape[:2]
+    pinch_u, pinch_v = [float(x) for x in scfg.get("pinch_uv", [w_img * 0.53, h_img * 0.66])]
+    rx, ry = [int(x) for x in scfg.get("roi_radius_px", [130, 115])]
+
+    x0 = max(0, int(round(pinch_u - rx)))
+    x1 = min(w_img, int(round(pinch_u + rx)))
+    y0 = max(0, int(round(pinch_v - ry)))
+    y1 = min(h_img, int(round(pinch_v + ry)))
+
+    vis = frame_bgr.copy()
+    cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 200, 0), 1)
+    cv2.drawMarker(vis, (int(round(pinch_u)), int(round(pinch_v))), (0, 255, 255), cv2.MARKER_CROSS, 18, 2)
+
+    roi = frame_bgr[y0:y1, x0:x1]
+    if roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
+        return WristTargetDetection(False, None, (0.0, 0.0), 0.0, "empty_roi"), vis
+
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # Full-ROI median tracks dominant tabletop mat color even if one corner grazes a mat edge
+    bg_lab = np.median(lab.reshape(-1, 3), axis=0)
+    diff = lab - bg_lab
+    chroma_dist = np.sqrt(diff[..., 1] ** 2 + diff[..., 2] ** 2)
+    dist = np.sqrt(diff[..., 0] ** 2 + 1.4 * (diff[..., 1] ** 2 + diff[..., 2] ** 2))
+    # Reject cast shadows on the mat (noticeably darker L with minimal chroma change)
+    shadow_l_max = float(scfg.get("shadow_dark_l_min", 55.0))
+    is_shadow = (diff[..., 0] < -8.0) & (chroma_dist < 14.0) & (lab[..., 0] > shadow_l_max)
+    dist = np.where(is_shadow, 0.0, dist)
+
+    # Suppress dark TPU jaw tips unless the object itself is dark in the central channel
+    min_thresh = float(scfg.get("lab_contrast_min", 18.0))
+    norm_u8 = np.clip(dist * 3.0, 0, 255).astype(np.uint8)
+    otsu_val, mask = cv2.threshold(norm_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    effective = max(min_thresh * 3.0, float(otsu_val))
+    mask = np.where(norm_u8 >= effective, 255, 0).astype(np.uint8)
+
+    rh, rw = mask.shape
+    _suppress_jaw_corners(mask, pinch_u - x0, rh, rw)
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = float(scfg.get("min_blob_area_px", 160.0))
+    max_area = float(scfg.get("max_blob_area_px", (rw * rh) * 0.45))
+
+    best: tuple[float, float, float, float, Any] | None = None
+    pu_rel, pv_rel = pinch_u - x0, pinch_v - y0
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_area or area > max_area:
+            continue
+        _, _, bw, bh = cv2.boundingRect(cnt)
+        aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
+        if aspect > 4.5:  # Reject thin mat borders/rulers rather than compact tabletop objects
+            continue
+        m = cv2.moments(cnt)
+        if m["m00"] <= 1e-6:
+            continue
+        cu = m["m10"] / m["m00"]
+        cv_ = m["m01"] / m["m00"]
+        # Favor compact foreground blobs close to the expected pinch center
+        d = math.hypot(cu - pu_rel, cv_ - pv_rel)
+        score = d - 0.02 * math.sqrt(area)
+        if best is None or score < best[0]:
+            best = (score, cu, cv_, area, cnt)
+
+    if best is None:
+        return WristTargetDetection(False, None, (0.0, 0.0), 0.0, "no_target_blob"), vis
+
+    _, cu_rel, cv_rel, area, cnt = best
+    cu_abs = float(x0 + cu_rel)
+    cv_abs = float(y0 + cv_rel)
+    dx_grip_m, dy_grip_m = pixel_offset_to_grip_m(cu_abs - pinch_u, cv_abs - pinch_v, scfg)
+
+    shifted = cnt + np.array([[[x0, y0]]], dtype=np.int32)
+    cv2.drawContours(vis, [shifted], -1, (0, 255, 0), 2)
+    cv2.circle(vis, (int(round(cu_abs)), int(round(cv_abs))), 5, (0, 0, 255), -1)
+    cv2.arrowedLine(
+        vis,
+        (int(round(pinch_u)), int(round(pinch_v))),
+        (int(round(cu_abs)), int(round(cv_abs))),
+        (0, 255, 0),
+        2,
+    )
+    return (
+        WristTargetDetection(
+            found=True,
+            centroid_uv=(cu_abs, cv_abs),
+            offset_grip_m=(dx_grip_m, dy_grip_m),
+            area_px=area,
+            reason="ok",
+        ),
+        vis,
+    )
+
+
+def check_pocket_occupied(
+    closed_bgr: np.ndarray,
+    cfg_or_ws: dict[str, Any],
+    reference_open_bgr: np.ndarray | None = None,
+) -> tuple[WristGripCheck, np.ndarray]:
+    """Check locally whether an object fills the central jaw-tip pocket after grasping."""
+    scfg = _cfg_dict(cfg_or_ws)
+    h_img, w_img = closed_bgr.shape[:2]
+    pinch_u, pinch_v = [float(x) for x in scfg.get("pocket_uv", scfg.get("pinch_uv", [w_img * 0.53, h_img * 0.66]))]
+    pw, ph = [int(x) for x in scfg.get("pocket_half_size_px", [36, 42])]
+
+    x0 = max(0, int(round(pinch_u - pw)))
+    x1 = min(w_img, int(round(pinch_u + pw)))
+    y0 = max(0, int(round(pinch_v - ph)))
+    y1 = min(h_img, int(round(pinch_v + ph)))
+
+    vis = closed_bgr.copy()
+    pocket = closed_bgr[y0:y1, x0:x1]
+    if pocket.size == 0:
+        return WristGripCheck(True, 1.0, 0.0, "empty_roi_skip"), vis
+
+    # Compare central pocket against outer tabletop background strip (and optional open-jaw baseline)
+    pocket_lab = cv2.cvtColor(pocket, cv2.COLOR_BGR2LAB).astype(np.float32)
+    full_lab = cv2.cvtColor(closed_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    bg_strip = full_lab[max(0, y0 - 45) : max(10, y0 - 15), x0:x1, :]
+    if bg_strip.size >= 30:
+        bg_lab = np.median(bg_strip.reshape(-1, 3), axis=0)
+    else:
+        bg_lab = np.median(pocket_lab.reshape(-1, 3), axis=0)
+
+    diff_bg = np.sqrt(np.sum((pocket_lab - bg_lab) ** 2, axis=2))
+    fg_mask = diff_bg >= float(scfg.get("pocket_contrast_min", 20.0))
+
+    mean_ref_diff = 0.0
+    if reference_open_bgr is not None and reference_open_bgr.shape == closed_bgr.shape:
+        ref_lab = cv2.cvtColor(reference_open_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2LAB).astype(np.float32)
+        mean_ref_diff = float(np.mean(np.sqrt(np.sum((pocket_lab - ref_lab) ** 2, axis=2))))
+
+    # Exclude dark TPU outer edge strips while keeping central object fill
+    l_chan = pocket_lab[..., 0]
+    center_w = max(8, int(pocket.shape[1] * 0.55))
+    cx0 = (pocket.shape[1] - center_w) // 2
+    center_fg = fg_mask[:, cx0 : cx0 + center_w]
+    center_non_jaw = l_chan[:, cx0 : cx0 + center_w] > float(scfg.get("jaw_dark_l_max", 45.0))
+    fill_ratio = float(np.mean(center_fg & center_non_jaw))
+
+    thresh = float(scfg.get("pocket_fill_threshold", 0.14))
+    occupied = fill_ratio >= thresh
+    color = (0, 220, 0) if occupied else (0, 0, 255)
+    cv2.rectangle(vis, (x0, y0), (x1, y1), color, 2)
+    cv2.putText(
+        vis,
+        f"{'HOLD' if occupied else 'EMPTY'} fill={fill_ratio:.2f}",
+        (x0, max(18, y0 - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        color,
+        2,
+    )
+    return WristGripCheck(occupied, fill_ratio, mean_ref_diff, "ok"), vis
