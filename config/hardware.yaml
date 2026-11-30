@@ -51,9 +51,9 @@ kinematics:
     wrist_flex: 1.0
     wrist_roll: -1.0
     gripper: 1.0
-  # Trim neutral pan offset (-9.1 deg shifts ~+0.75cm toward +y left from -6.8)
+  # Trim neutral pan offset (-2.2 deg after arm recalibration zero_tick=2108)
   joint_offsets_deg:
-    shoulder_pan: -9.1
+    shoulder_pan: -2.2
 
 workspace:
   # Auto-pitch fallback when targets lie outside vertical (-90 deg) top-down reach
@@ -76,8 +76,10 @@ workspace:
     marshmallow: 0.012
   use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
   cup_rim_z_m: 0.078          # Fallback cup rim height above mat (meters)
-  transit_z_m: 0.110          # Minimum transit height (auto-raised to cup_rim_z + 0.022 for taller cups)
-  cup_drop_z_m: 0.092         # Fallback drop height (1.4cm above 7.8cm rim center)
+  transit_z_m: 0.115          # Minimum transit height (auto-raised to cup_rim_z + cup_transit_clearance_m)
+  cup_drop_z_m: 0.106         # Fallback drop height (2.8cm above 7.8cm rim center)
+  cup_drop_clearance_m: 0.028 # Drop 2.8cm above rim so jaws release cleanly above the rim
+  cup_transit_clearance_m: 0.035 # Transit 3.5cm above rim
 
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:
@@ -165,8 +167,8 @@ aruco:
   corner_markers:
     1: [0.040,  0.300]   # Near-left (just outside x~0 edge)
     2: [0.040, -0.300]   # Near-right (just outside x~0 edge)
-    3: [0.260,  0.220]   # Far-left (outside pink/red reach)
-    4: [0.260, -0.220]   # Far-right (outside pink/red reach)
+    3: [0.400,  0.220]   # Far-left (outside pink/red reach)
+    4: [0.400, -0.220]   # Far-right (outside pink/red reach)
     5: [0.260,  0.340]   # Mid-left outer border
     6: [0.260, -0.340]   # Mid-right outer border
     
