@@ -45,6 +45,30 @@ class ResolvedActionTargets:
     too_wide: bool
     pick_pitch_deg: float = -90.0
     cup_pitch_deg: float = -90.0
+    cup_drop_z_m: float = 0.092
+    transit_z_m: float = 0.110
+
+
+def resolve_cup_heights(
+    cup_height_mm: int | None,
+    workspace_cfg: dict[str, Any],
+) -> tuple[float, float, float]:
+    """Resolve (cup_rim_z_m, cup_drop_z_m, transit_z_m) from Gemini estimate or config fallback."""
+    default_rim_z = float(workspace_cfg["cup_rim_z_m"])
+    default_drop_z = float(workspace_cfg["cup_drop_z_m"])
+    default_transit_z = float(workspace_cfg["transit_z_m"])
+
+    if not bool(workspace_cfg.get("use_estimated_cup_height", True)) or cup_height_mm is None:
+        return default_rim_z, default_drop_z, default_transit_z
+
+    rim_z = max(0.030, min(0.160, float(cup_height_mm) / 1000.0))
+    drop_clearance = float(
+        workspace_cfg.get("cup_drop_clearance_m", max(0.010, default_drop_z - default_rim_z))
+    )
+    transit_clearance = float(workspace_cfg.get("cup_transit_clearance_m", 0.022))
+    drop_z = rim_z + max(0.010, drop_clearance)
+    transit_z = max(default_transit_z, rim_z + max(0.022, transit_clearance))
+    return rim_z, drop_z, transit_z
 
 
 def compute_action_targets(
@@ -75,7 +99,8 @@ def compute_action_targets(
     gx_p, gy_p, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=0.0)
     gx_c, gy_c, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=0.0)
     px, py, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=z_visual)
-    cup_xyz = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=float(ws["cup_rim_z_m"]))
+    cup_rim_z, cup_drop_z, transit_z = resolve_cup_heights(action.cup_height_mm, ws)
+    cup_xyz = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=cup_rim_z)
 
     pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
         calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
@@ -115,12 +140,18 @@ def compute_action_targets(
     if bool((ws.get("pitched_reach") or {}).get("enabled", False)):
         try:
             home_default = {j: 0.0 for j in ARM_JOINTS}
+            effective_ws = {
+                **ws,
+                "cup_rim_z_m": cup_rim_z,
+                "cup_drop_z_m": cup_drop_z,
+                "transit_z_m": transit_z,
+            }
             plan_res = resolve_cup_safe_plan(
                 ik=SO101Kinematics(kin_cfg),
                 pick_xyz=(px, py, z_pick),
                 cup_xyz=cup_xyz,
                 item_type=action.item_type,
-                workspace_cfg=ws,
+                workspace_cfg=effective_ws,
                 home_pose_deg=(cfg.get("arm") or {}).get("home_pose_deg") or home_default,
                 close_pct_override=close_pct,
                 open_pct_override=open_pct,
@@ -149,6 +180,8 @@ def compute_action_targets(
         too_wide=too_wide,
         pick_pitch_deg=pick_pitch_deg,
         cup_pitch_deg=cup_pitch_deg,
+        cup_drop_z_m=cup_drop_z,
+        transit_z_m=transit_z,
     )
 
 

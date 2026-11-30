@@ -60,12 +60,16 @@ DEFAULT_PRINT_MARKERS: dict[int, tuple[float, float]] = {
     2: (0.04, -0.30),   # Near-right, just outside x~0 edge of reachable zone
     3: (0.26, 0.22),    # Far-left, outside pink/red reachable zone (unsplit by tile seam)
     4: (0.26, -0.22),   # Far-right, outside pink/red reachable zone (unsplit by tile seam)
+    5: (0.26, 0.34),    # Mid-left outer border (extra distortion/occlusion anchor)
+    6: (0.26, -0.34),   # Mid-right outer border (extra distortion/occlusion anchor)
 }
 EXTENDED_PRINT_MARKERS: dict[int, tuple[float, float]] = {
     1: (0.04, 0.30),    # Near-left
     2: (0.04, -0.30),   # Near-right
     3: (0.40, 0.22),    # Extended far-left for 3-row (~42cm pitched reach) mat
     4: (0.40, -0.22),   # Extended far-right for 3-row (~42cm pitched reach) mat
+    5: (0.26, 0.34),    # Mid-left outer border (outside 42cm zone, unsplit by tile seam)
+    6: (0.26, -0.34),   # Mid-right outer border (outside 42cm zone, unsplit by tile seam)
 }
 
 
@@ -183,28 +187,49 @@ def _update_aruco_markers_in_yaml(config_path: str | Path, markers: dict[int, tu
         2: "   # Near-right (just outside x~0 edge)",
         3: "   # Far-left (outside pink/red reach)",
         4: "   # Far-right (outside pink/red reach)",
+        5: "   # Mid-left outer border",
+        6: "   # Mid-right outer border",
     }
     in_corners = False
-    updated = 0
+    replaced_block = False
+    marker_indent = "    "
     out: list[str] = []
+    eol_default = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
+
+    def _emit_markers(indent: str, eol: str) -> list[str]:
+        return [
+            f"{indent}{mid}: [{mx:.3f}, {my: .3f}]{comments.get(mid, '')}{eol}"
+            for mid, (mx, my) in sorted(markers.items())
+        ]
+
     for line in lines:
         stripped = line.strip()
         if not stripped.startswith("#"):
             if stripped == "corner_markers:":
                 in_corners = True
+                out.append(line)
+                continue
             elif in_corners:
-                m = re.match(r"^(\s+)([1-4]):\s*\[[^\]]*\].*$", line.rstrip("\r\n"))
+                m = re.match(r"^(\s+)(\d+):\s*\[[^\]]*\].*$", line.rstrip("\r\n"))
                 if m:
-                    mid = int(m.group(2))
-                    indent = m.group(1)
-                    mx, my = markers[mid]
-                    eol = "\r\n" if line.endswith("\r\n") else "\n"
-                    line = f"{indent}{mid}: [{mx:.3f}, {my: .3f}]{comments[mid]}{eol}"
-                    updated += 1
-                elif stripped and not stripped.startswith("#"):
+                    marker_indent = m.group(1)
+                    if not replaced_block:
+                        eol = "\r\n" if line.endswith("\r\n") else eol_default
+                        out.extend(_emit_markers(marker_indent, eol))
+                        replaced_block = True
+                    continue
+                elif stripped:
+                    if not replaced_block:
+                        out.extend(_emit_markers(marker_indent, eol_default))
+                        replaced_block = True
                     in_corners = False
         out.append(line)
-    if updated != 4:
+
+    if in_corners and not replaced_block:
+        out.extend(_emit_markers(marker_indent, eol_default))
+        replaced_block = True
+
+    if not replaced_block:
         return False
     path.write_text("".join(out), encoding="utf-8")
     return True

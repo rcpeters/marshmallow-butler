@@ -372,8 +372,9 @@ def run_arm_calibrate(
     frame, centers = _capture_visible_markers(
         cfg, image_path=args.image, debug_out=args.debug_out, require_ids=expected_ids
     )
-    missing = [mid for mid in expected_ids if mid not in centers]
-    if missing:
+    visible_ids = [mid for mid in expected_ids if mid in centers]
+    if (len(expected_ids) <= 4 and len(visible_ids) < len(expected_ids)) or len(visible_ids) < 4:
+        missing = [mid for mid in expected_ids if mid not in centers]
         raise RuntimeError(f"Missing required ArUco markers {missing} in overhead frame; cannot solve homography.")
 
     ik = SO101Kinematics(cfg["kinematics"])

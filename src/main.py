@@ -287,7 +287,7 @@ class DrinkAssistantOrchestrator:
 
             logger.info(
                 "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
-                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s",
+                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_h=%smm drop_z=%.3f",
                 idx,
                 len(plan.actions),
                 self.mode,
@@ -307,6 +307,8 @@ class DrinkAssistantOrchestrator:
                 t.gnd_cup_xy[0],
                 t.gnd_cup_xy[1],
                 tuple(round(v, 3) for v in t.cup_xyz),
+                action.cup_height_mm if action.cup_height_mm is not None else "cfg",
+                t.cup_drop_z_m,
             )
             if t.too_wide:
                 if annotated is not None:
@@ -327,12 +329,18 @@ class DrinkAssistantOrchestrator:
         planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
         for action, t in resolved_list:
             try:
+                effective_ws = {
+                    **ws,
+                    "cup_rim_z_m": t.cup_xyz[2],
+                    "cup_drop_z_m": t.cup_drop_z_m,
+                    "transit_z_m": t.transit_z_m,
+                }
                 plan_res = resolve_cup_safe_plan(
                     ik=self.kinematics,
                     pick_xyz=t.pick_xyz,
                     cup_xyz=t.cup_xyz,
                     item_type=action.item_type,
-                    workspace_cfg=ws,
+                    workspace_cfg=effective_ws,
                     home_pose_deg=self.arm.home_pose_deg,
                     close_pct_override=t.close_pct,
                     open_pct_override=t.open_pct,

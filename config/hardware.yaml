@@ -74,9 +74,10 @@ workspace:
   # Visual point height on the item for camera parallax (falls back to item_pick_z_m if omitted)
   item_point_z_m:
     marshmallow: 0.012
-  cup_rim_z_m: 0.088
-  transit_z_m: 0.110          # Clears 8.8cm cup rim by 2.2cm within wrist_flex <= 109.5 deg
-  cup_drop_z_m: 0.102         # Drop 1.4cm above 8.8cm rim center
+  use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
+  cup_rim_z_m: 0.078          # Fallback cup rim height above mat (meters)
+  transit_z_m: 0.110          # Minimum transit height (auto-raised to cup_rim_z + 0.022 for taller cups)
+  cup_drop_z_m: 0.092         # Fallback drop height (1.4cm above 7.8cm rim center)
 
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:
@@ -166,6 +167,8 @@ aruco:
     2: [0.040, -0.300]   # Near-right (just outside x~0 edge)
     3: [0.260,  0.220]   # Far-left (outside pink/red reach)
     4: [0.260, -0.220]   # Far-right (outside pink/red reach)
+    5: [0.260,  0.340]   # Mid-left outer border
+    6: [0.260, -0.340]   # Mid-right outer border
     
   camera_position_m: [0.0, 0.0, 0.56]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
 

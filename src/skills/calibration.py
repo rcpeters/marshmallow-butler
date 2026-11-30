@@ -235,14 +235,21 @@ def solve_homography_from_points(
 ) -> MatCalibration:
     """Solve pixel -> tabletop homography from detected marker pixels and base (x, y) coords."""
     expected_ids = [int(k) for k in corner_markers_m.keys()]
-    missing = [mid for mid in expected_ids if mid not in detected_centers]
-    if missing:
-        raise RuntimeError(f"Missing expected ArUco marker IDs: {missing}. Found: {sorted(detected_centers)}")
+    visible_ids = [mid for mid in expected_ids if mid in detected_centers]
+    if len(expected_ids) <= 4:
+        missing = [mid for mid in expected_ids if mid not in detected_centers]
+        if missing:
+            raise RuntimeError(f"Missing expected ArUco marker IDs: {missing}. Found: {sorted(detected_centers)}")
+    elif len(visible_ids) < 4:
+        raise RuntimeError(
+            f"Need at least 4 visible ArUco markers from {expected_ids}; found {sorted(detected_centers)}"
+        )
 
-    _check_convex_quad(detected_centers, corner_markers_m)
+    active_markers_m = {mid: corner_markers_m[mid] for mid in visible_ids}
+    _check_convex_quad(detected_centers, active_markers_m)
 
-    src_pixels = np.array([detected_centers[mid] for mid in expected_ids], dtype=np.float64)
-    dst_world = np.array([list(corner_markers_m[mid])[:2] for mid in expected_ids], dtype=np.float64)
+    src_pixels = np.array([detected_centers[mid] for mid in visible_ids], dtype=np.float64)
+    dst_world = np.array([list(corner_markers_m[mid])[:2] for mid in visible_ids], dtype=np.float64)
 
     homography, _ = cv2.findHomography(src_pixels, dst_world, method=0)
     if homography is None:

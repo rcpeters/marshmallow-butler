@@ -48,6 +48,15 @@ class PickDropAction(BaseModel):
         max_length=2,
         description="Normalized [y, x] (0-1000) center of the cup opening.",
     )
+    cup_height_mm: int | None = Field(
+        default=None,
+        ge=30,
+        le=160,
+        description=(
+            "Estimated physical height of the target cup from the tabletop mat to its open top rim "
+            "in millimeters (e.g. 78 for short mug/paper cup, 95 for standard mug, 120 for tall tumbler)."
+        ),
+    )
 
     @field_validator("pick_point", "grasp_p1", "grasp_p2", "cup_point")
     @classmethod
@@ -110,6 +119,7 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis.
    - estimated_height_mm: approximate physical height in millimeters above the mat.
    - cup_point: center of the open top rim of the target cup.
+   - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
@@ -127,6 +137,7 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the object's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
    - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 25 for tall block).
    - cup_point: center of the open top rim of the target cup.
+   - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.

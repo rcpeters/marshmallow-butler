@@ -492,3 +492,79 @@ def test_solve_ik_pitched_fk_roundtrip_and_auto_pitch_fallback(tmp_path) -> None
     )
     assert pdf_pitched.read_bytes().startswith(b"%PDF-1.4")
     assert b"/Count 9" in pdf_pitched.read_bytes()
+
+
+def test_dynamic_cup_height_parallax_and_clearances() -> None:
+    from src.skills.pick_planner import compute_action_targets, resolve_cup_heights
+
+    ws = {
+        **_sample_workspace_cfg(),
+        "use_estimated_cup_height": True,
+        "cup_rim_z_m": 0.078,
+        "cup_drop_z_m": 0.092,
+        "transit_z_m": 0.110,
+    }
+    assert resolve_cup_heights(None, ws) == pytest.approx((0.078, 0.092, 0.110))
+
+    rim_tall, drop_tall, transit_tall = resolve_cup_heights(125, ws)
+    assert rim_tall == pytest.approx(0.125)
+    assert drop_tall == pytest.approx(0.139)
+    assert transit_tall == pytest.approx(0.147)
+
+    cal = MatCalibration(
+        homography=np.array([[0.0005, 0.0, 0.0], [0.0, -0.0005, 0.3], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+    cfg = {"kinematics": _sample_kin_cfg(), "workspace": ws}
+
+    base_kwargs = dict(
+        item_type="marshmallow",
+        pick_point=[500, 400],
+        pick_box=[480, 380, 520, 420],
+        grasp_p1=[500, 380],
+        grasp_p2=[500, 420],
+        estimated_height_mm=15,
+        cup_point=[300, 700],
+    )
+    t_short = compute_action_targets(cfg, cal, PickDropAction(**base_kwargs, cup_height_mm=60))
+    t_tall = compute_action_targets(cfg, cal, PickDropAction(**base_kwargs, cup_height_mm=120))
+
+    assert t_short.cup_xyz[2] == pytest.approx(0.060)
+    assert t_short.cup_drop_z_m == pytest.approx(0.074)
+    assert t_short.transit_z_m == pytest.approx(0.110)
+
+    assert t_tall.cup_xyz[2] == pytest.approx(0.120)
+    assert t_tall.cup_drop_z_m == pytest.approx(0.134)
+    assert t_tall.transit_z_m == pytest.approx(0.142)
+
+    # Taller cup pulls cup_xyz radially closer to camera nadir (0, 0)
+    assert math.hypot(t_tall.cup_xyz[0], t_tall.cup_xyz[1]) < math.hypot(
+        t_short.cup_xyz[0], t_short.cup_xyz[1]
+    )
+
+
+def test_six_aruco_markers_and_occlusion_fallback() -> None:
+    markers = {
+        1: [0.04, 0.30],
+        2: [0.04, -0.30],
+        3: [0.40, 0.22],
+        4: [0.40, -0.22],
+        5: [0.26, 0.34],
+        6: [0.26, -0.34],
+    }
+    px = {mid: (640.0 - my * 1000.0, 500.0 - mx * 1000.0) for mid, (mx, my) in markers.items()}
+    cal6 = solve_homography_from_points(px, markers, (0.0, 0.0, 0.56), 1280, 720)
+    assert cal6.reprojection_error_m < 1e-6
+
+    # Occluding 1 of 6 markers (5 visible) still succeeds cleanly
+    px_occluded = {k: v for k, v in px.items() if k != 6}
+    cal5 = solve_homography_from_points(px_occluded, markers, (0.0, 0.0, 0.56), 1280, 720)
+    assert cal5.reprojection_error_m < 1e-6
+
+    # Less than 4 visible raises RuntimeError
+    px_too_few = {k: px[k] for k in (1, 2, 3)}
+    with pytest.raises(RuntimeError, match="at least 4 visible"):
+        solve_homography_from_points(px_too_few, markers, (0.0, 0.0, 0.56), 1280, 720)
