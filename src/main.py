@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import logging
 import math
 import threading
@@ -16,7 +17,13 @@ from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig
 from src.skills.calibration import MatCalibration
-from src.skills.ik_controller import SO101Kinematics, Waypoint, build_cup_safe_waypoints
+from src.skills.ik_controller import (
+    SO101Kinematics,
+    Waypoint,
+    build_cup_safe_waypoints,
+    parse_joint_limits,
+    resolve_cup_safe_plan,
+)
 from src.skills.pick_planner import (
     ResolvedActionTargets,
     annotate_action_overlay,
@@ -154,6 +161,7 @@ class DrinkAssistantOrchestrator:
                     close_pct_override=t_cur.close_pct,
                     open_pct_override=t_cur.open_pct,
                     wrist_roll_deg=t_cur.wrist_roll_deg,
+                    joint_limits_deg=parse_joint_limits(self.cfg.get("arm")),
                 )
             except ValueError as exc:
                 logger.warning(
@@ -177,21 +185,7 @@ class DrinkAssistantOrchestrator:
                 )
                 self.arm.move_to_joints(nudge_wp.joints_deg, duration_s=0.45 if pass_idx == 0 else 0.35)
 
-            t_cur = ResolvedActionTargets(
-                pick_xyz=(nx, ny, pz),
-                cup_xyz=t_cur.cup_xyz,
-                gnd_pick_xy=t_cur.gnd_pick_xy,
-                gnd_cup_xy=t_cur.gnd_cup_xy,
-                pick_px=t_cur.pick_px,
-                cup_px=t_cur.cup_px,
-                width_m=t_cur.width_m,
-                length_m=t_cur.length_m,
-                open_pct=t_cur.open_pct,
-                close_pct=t_cur.close_pct,
-                wrist_roll_deg=t_cur.wrist_roll_deg,
-                open_jaw_limit_m=t_cur.open_jaw_limit_m,
-                too_wide=t_cur.too_wide,
-            )
+            t_cur = replace(t_cur, pick_xyz=(nx, ny, pz))
 
         return t_cur, rebuilt, open_frame
 
@@ -215,8 +209,18 @@ class DrinkAssistantOrchestrator:
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
             return
 
+        run_nudge = t.pick_pitch_deg <= -89.9
         self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
-        t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
+        if run_nudge:
+            t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
+        else:
+            logger.info(
+                "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): skipping top-down wrist nudge; checking pocket at upright LIFT_CLEAR.",
+                t.pick_pitch_deg,
+                t.cup_pitch_deg,
+            )
+            t_cur, rebuilt, open_frame = t, waypoints, None
+
         _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
         grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
 
@@ -239,7 +243,7 @@ class DrinkAssistantOrchestrator:
                     break
 
                 logger.warning(
-                    "Wrist check: jaws appear empty (fill=%.2f, retry %d/%d); opening & re-centering.",
+                    "Wrist check: jaws appear empty (fill=%.2f, retry %d/%d); opening & re-trying pick.",
                     chk.fill_ratio,
                     attempt + 1,
                     max_regrabs,
@@ -248,7 +252,8 @@ class DrinkAssistantOrchestrator:
                 if pre_wp is None:
                     break
                 self.arm.move_to_joints(pre_wp.joints_deg, duration_s=0.7)
-                t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
+                if run_nudge:
+                    t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
                 _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
                 grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
 
@@ -318,10 +323,11 @@ class DrinkAssistantOrchestrator:
             save_debug_overlay(annotated)
 
         contact_cfg = ws.get("gripper_profiles", {}).get("contact_detection") or {}
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
         planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
         for action, t in resolved_list:
             try:
-                waypoints = build_cup_safe_waypoints(
+                plan_res = resolve_cup_safe_plan(
                     ik=self.kinematics,
                     pick_xyz=t.pick_xyz,
                     cup_xyz=t.cup_xyz,
@@ -331,6 +337,7 @@ class DrinkAssistantOrchestrator:
                     close_pct_override=t.close_pct,
                     open_pct_override=t.open_pct,
                     wrist_roll_deg=t.wrist_roll_deg,
+                    joint_limits_deg=joint_limits,
                 )
             except ValueError as exc:
                 logger.warning("Target out of safe IK reach: %s", exc)
@@ -339,7 +346,20 @@ class DrinkAssistantOrchestrator:
                     "Could you nudge it a touch closer?"
                 )
                 return False
-            planned_trajectories.append((action, t, waypoints))
+            t_planned = replace(
+                t,
+                wrist_roll_deg=plan_res.wrist_roll_deg,
+                pick_pitch_deg=plan_res.pick_pitch_deg,
+                cup_pitch_deg=plan_res.cup_pitch_deg,
+            )
+            if plan_res.pick_pitch_deg > -89.9 or plan_res.cup_pitch_deg > -89.9:
+                logger.info(
+                    "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
+                    plan_res.pick_pitch_deg,
+                    plan_res.cup_pitch_deg,
+                    plan_res.wrist_roll_deg,
+                )
+            planned_trajectories.append((action, t_planned, plan_res.waypoints))
 
         joke_thread: threading.Thread | None = None
         if self.gatekeeper is not None and planned_trajectories:
@@ -432,7 +452,10 @@ class DrinkAssistantOrchestrator:
                 return False
 
             if not self.verify_drops:
-                self._speak(plan.spoken_reply)
+                reply = (plan.spoken_reply or "").strip()
+                if not reply or reply.lower().startswith(("i'll ", "i will ", "let me ", "i'm going to ")):
+                    reply = "There you are, all done!"
+                self._speak(reply)
                 return True
 
             try:
@@ -504,7 +527,11 @@ def handle_voice_transcript(
     if decision is not None:
         logger.info("Fast-matched command -> %s", decision)
     else:
-        decision = gatekeeper.evaluate_transcript(text, mode=orchestrator.mode)
+        try:
+            decision = gatekeeper.evaluate_transcript(text, mode=orchestrator.mode)
+        except Exception as exc:
+            logger.warning("Local Gemma gatekeeper request failed (%s); ignoring transcript.", exc)
+            return False
     if decision.mode_switch in ("cocoa", "toy"):
         orchestrator.mode = decision.mode_switch
         logger.info("Switched assistant mode -> %s", orchestrator.mode)

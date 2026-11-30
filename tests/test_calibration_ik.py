@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -17,10 +19,12 @@ from src.skills.calibration import (
     solve_homography_from_points,
 )
 from src.skills.ik_controller import (
+    DEFAULT_JOINT_LIMITS_DEG,
     SO101Kinematics,
     build_cup_safe_waypoints,
     compute_close_pct_for_width,
     compute_wrist_roll_deg,
+    resolve_cup_safe_plan,
 )
 from src.voice.gatekeeper import parse_gatekeeper_json
 
@@ -413,3 +417,78 @@ def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
     assert pdf_bytes.startswith(b"%PDF-1.4")
     assert b"/Count 6" in pdf_bytes
     assert b"/M1 " in pdf_bytes and b"/M4 " in pdf_bytes
+
+
+def test_solve_ik_pitched_fk_roundtrip_and_auto_pitch_fallback(tmp_path) -> None:
+    from scripts.generate_workspace_print import compute_pitched_reach_polygon, generate_workspace_pdf
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "base_height_m": 0.1199,
+        "shoulder_offset_x_m": 0.0405,
+        "wrist_to_tip_m": 0.170,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.003,
+        "joint_signs": {"shoulder_pan": -1.0, "wrist_roll": -1.0},
+        "joint_offsets_deg": {"shoulder_pan": -9.1},
+    }
+    ik = SO101Kinematics(kin_cfg)
+    for target, pitch in (
+        ((0.20, 0.04, 0.015), -90.0),
+        ((0.36, 0.04, 0.015), -45.0),
+        ((0.36, 0.04, 0.015), -30.0),
+    ):
+        j = ik.solve_ik(*target, gripper_pct=25.0, pitch_deg=pitch)
+        assert ik.solve_fk(j) == pytest.approx(target, abs=1e-6)
+
+    ws_cfg = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "pitched_reach": {
+            "enabled": True,
+            "min_pitch_deg": -25.0,
+            "cup_min_pitch_deg": -35.0,
+            "min_wrist_z_m": 0.055,
+            "approach_back_m": 0.045,
+            "approach_up_m": 0.025,
+        },
+    }
+    home = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+
+    # Inside top-down reach: stays at -90 deg and honors requested wrist_roll
+    plan_near = resolve_cup_safe_plan(
+        ik, (0.20, 0.02, 0.005), (0.14, -0.12, 0.088), "marshmallow", ws_cfg, home, wrist_roll_deg=35.0
+    )
+    assert plan_near.pick_pitch_deg == pytest.approx(-90.0)
+    assert plan_near.cup_pitch_deg == pytest.approx(-90.0)
+    assert plan_near.wrist_roll_deg == pytest.approx(35.0)
+
+    # Far pick (r=0.362m) AND far cup (r=0.295m): both fall back to valid pitched reach with wrist_roll=0
+    plan_far = resolve_cup_safe_plan(
+        ik, (0.36, 0.04, 0.005), (0.26, -0.14, 0.088), "rigid_object", ws_cfg, home, wrist_roll_deg=42.0
+    )
+    assert -85.0 <= plan_far.pick_pitch_deg <= -25.0
+    assert -85.0 <= plan_far.cup_pitch_deg <= -35.0
+    assert plan_far.wrist_roll_deg == pytest.approx(0.0)
+    for wp in plan_far.waypoints:
+        for joint, (lo, hi) in DEFAULT_JOINT_LIMITS_DEG.items():
+            assert lo - 1e-6 <= wp.joints_deg[joint] <= hi + 1e-6
+
+    pre_wp = next(w for w in plan_far.waypoints if w.label == "PRE_GRASP")
+    px_pre, py_pre, pz_pre = ik.solve_fk(pre_wp.joints_deg)
+    assert math.hypot(px_pre, py_pre) < math.hypot(0.36, 0.04)
+    assert pz_pre > 0.005
+
+    pitched_poly = compute_pitched_reach_polygon(kin_cfg, ws_cfg, z_m=0.0)
+    assert max(p[0] for p in pitched_poly) > 0.39
+    pdf_pitched = tmp_path / "WORKSPACE_PITCHED_9.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin_cfg, "workspace": ws_cfg, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=pdf_pitched,
+        grid_rows=3,
+    )
+    assert pdf_pitched.read_bytes().startswith(b"%PDF-1.4")
+    assert b"/Count 9" in pdf_pitched.read_bytes()

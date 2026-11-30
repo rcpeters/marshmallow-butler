@@ -16,15 +16,19 @@ from src.skills.calibration import (
     resolve_toy_pick_heights,
 )
 from src.skills.ik_controller import (
+    ARM_JOINTS,
+    SO101Kinematics,
     compute_close_pct_for_width,
     compute_open_pct_for_width,
     compute_wrist_roll_deg,
+    parse_joint_limits,
+    resolve_cup_safe_plan,
 )
 
 
 @dataclass(frozen=True)
 class ResolvedActionTargets:
-    """Resolved 3D pick/cup coordinates, jaw sizing, and roll for one PickDropAction."""
+    """Resolved 3D pick/cup coordinates, jaw sizing, roll, and pitch angles for one action."""
 
     pick_xyz: tuple[float, float, float]
     cup_xyz: tuple[float, float, float]
@@ -39,6 +43,8 @@ class ResolvedActionTargets:
     wrist_roll_deg: float
     open_jaw_limit_m: float
     too_wide: bool
+    pick_pitch_deg: float = -90.0
+    cup_pitch_deg: float = -90.0
 
 
 def compute_action_targets(
@@ -104,6 +110,29 @@ def compute_action_targets(
         else 0.0
     )
 
+    pick_pitch_deg = -90.0
+    cup_pitch_deg = -90.0
+    if bool((ws.get("pitched_reach") or {}).get("enabled", False)):
+        try:
+            home_default = {j: 0.0 for j in ARM_JOINTS}
+            plan_res = resolve_cup_safe_plan(
+                ik=SO101Kinematics(kin_cfg),
+                pick_xyz=(px, py, z_pick),
+                cup_xyz=cup_xyz,
+                item_type=action.item_type,
+                workspace_cfg=ws,
+                home_pose_deg=(cfg.get("arm") or {}).get("home_pose_deg") or home_default,
+                close_pct_override=close_pct,
+                open_pct_override=open_pct,
+                wrist_roll_deg=wrist_roll_deg,
+                joint_limits_deg=parse_joint_limits(cfg.get("arm")),
+            )
+            pick_pitch_deg = plan_res.pick_pitch_deg
+            cup_pitch_deg = plan_res.cup_pitch_deg
+            wrist_roll_deg = plan_res.wrist_roll_deg
+        except ValueError:
+            pass
+
     return ResolvedActionTargets(
         pick_xyz=(px, py, z_pick),
         cup_xyz=cup_xyz,
@@ -118,6 +147,8 @@ def compute_action_targets(
         wrist_roll_deg=wrist_roll_deg,
         open_jaw_limit_m=open_jaw_limit_m,
         too_wide=too_wide,
+        pick_pitch_deg=pick_pitch_deg,
+        cup_pitch_deg=cup_pitch_deg,
     )
 
 

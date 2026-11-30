@@ -93,10 +93,10 @@ def main() -> None:
                     f"  [{idx}] {act.item_type}: "
                     f"pick_px=({t.pick_px[0]:.0f},{t.pick_px[1]:.0f}) gnd=({t.gnd_pick_xy[0]:.3f},{t.gnd_pick_xy[1]:.3f}) "
                     f"-> {tuple(round(v, 3) for v in t.pick_xyz)}m "
-                    f"w={width_mm:.0f}mm h_est={act.estimated_height_mm}mm roll={t.wrist_roll_deg:.1f}deg "
+                    f"w={width_mm:.0f}mm h_est={act.estimated_height_mm}mm roll={t.wrist_roll_deg:.1f}deg pitch={t.pick_pitch_deg:.0f}deg "
                     f"grip={t.open_pct:.0f}->{t.close_pct:.1f}% too_wide={t.too_wide} | "
                     f"cup_px=({t.cup_px[0]:.0f},{t.cup_px[1]:.0f}) gnd=({t.gnd_cup_xy[0]:.3f},{t.gnd_cup_xy[1]:.3f}) "
-                    f"-> {tuple(round(v, 3) for v in t.cup_xyz)}m"
+                    f"-> {tuple(round(v, 3) for v in t.cup_xyz)}m (cup_pitch={t.cup_pitch_deg:.0f}deg)"
                 )
             annotate_action_overlay(annotated, idx, act, width_mm, w, h)
 
@@ -117,13 +117,30 @@ def main() -> None:
 
             ik = SO101Kinematics(cfg["kinematics"])
             px, py, pz = first_targets.pick_xyz
-            pre_joints = ik.solve_topdown_ik(
-                px,
-                py,
-                pz + 0.05,
-                gripper_pct=first_targets.open_pct,
-                wrist_roll_deg=first_targets.wrist_roll_deg,
-            )
+            if first_targets.pick_pitch_deg > -89.9:
+                from src.skills.ik_controller import parse_joint_limits, resolve_cup_safe_plan
+
+                safe_plan = resolve_cup_safe_plan(
+                    ik=ik,
+                    pick_xyz=first_targets.pick_xyz,
+                    cup_xyz=first_targets.cup_xyz,
+                    item_type=plan.actions[0].item_type,
+                    workspace_cfg=cfg["workspace"],
+                    home_pose_deg=arm.home_pose_deg,
+                    close_pct_override=first_targets.close_pct,
+                    open_pct_override=first_targets.open_pct,
+                    wrist_roll_deg=first_targets.wrist_roll_deg,
+                    joint_limits_deg=parse_joint_limits(cfg.get("arm")),
+                )
+                pre_joints = next(w.joints_deg for w in safe_plan.waypoints if w.label == "PRE_GRASP")
+            else:
+                pre_joints = ik.solve_topdown_ik(
+                    px,
+                    py,
+                    pz + 0.05,
+                    gripper_pct=first_targets.open_pct,
+                    wrist_roll_deg=first_targets.wrist_roll_deg,
+                )
             print("Computed pre_joints (deg):", {k: round(v, 1) for k, v in pre_joints.items()})
 
             arm.move_to_joints(pre_joints)

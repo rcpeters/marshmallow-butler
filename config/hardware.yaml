@@ -41,7 +41,7 @@ kinematics:
   wrist_to_tip_m: 0.170
   upper_arm_dogleg_deg: 14.0  # Built-in SO-101 upper-arm forward offset (atan2(28mm, 112.6mm))
   workspace_radius_min_m: 0.12
-  workspace_radius_max_m: 0.32
+  workspace_radius_max_m: 0.42  # Extended outer reach via pitched auto-fallback (top-down pick <= ~0.285m)
   min_z_m: -0.003
   # Verified via scripts/check_joints.py --check-signs
   joint_signs:
@@ -56,6 +56,15 @@ kinematics:
     shoulder_pan: -9.1
 
 workspace:
+  # Auto-pitch fallback when targets lie outside vertical (-90 deg) top-down reach
+  pitched_reach:
+    enabled: true
+    min_pitch_deg: -25.0      # Shallowest pick angle (deg from horizontal; keeps underside wrist cam >= ~7cm off table)
+    cup_min_pitch_deg: -35.0  # Shallowest cup drop pitch for far cups beyond ~23.5cm
+    min_wrist_z_m: 0.055      # Minimum wrist axle Z height above tabletop mat (meters)
+    approach_back_m: 0.045    # Radial pullback for pitched axial PRE_GRASP (meters)
+    approach_up_m: 0.025      # Vertical lift above pick_z for pitched PRE_GRASP (meters)
+
   # Height targets in SO-101 base frame (meters, z=0 is tabletop mat surface)
   pre_grasp_offset_m: 0.065
   item_pick_z_m:

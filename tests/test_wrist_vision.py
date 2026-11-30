@@ -178,3 +178,90 @@ def test_orchestrator_wrist_nudge_and_regrab_on_empty_pocket(tmp_path) -> None:
     assert (tmp_path / "wrist_servo_debug.jpg").exists()
     assert (tmp_path / "wrist_servo_trim_debug.jpg").exists()
     assert (tmp_path / "wrist_pocket_debug.jpg").exists()
+
+
+def test_orchestrator_pitched_pick_skips_nudge_and_checks_pocket_upright(tmp_path) -> None:
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg_ws["wrist_servo"]["max_regrab_attempts"] = 2
+    kin = {
+        "base_height_m": 0.1199,
+        "shoulder_offset_x_m": 0.0405,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.170,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.003,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.065,
+        "item_pick_z_m": {"sugar_cube": 0.012, "marshmallow": 0.005, "rigid_object": 0.012},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "pitched_reach": {
+            "enabled": True,
+            "min_pitch_deg": -25.0,
+            "cup_min_pitch_deg": -35.0,
+            "min_wrist_z_m": 0.055,
+            "approach_back_m": 0.045,
+            "approach_up_m": 0.025,
+        },
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+
+    empty = _synth_wrist_frame(blob_uv=None)
+    held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams = MagicMock()
+    # Pocket check only runs upright after LIFT_CLEAR (no open PRE_GRASP wrist nudge calls!)
+    cams.capture_wrist.side_effect = [empty, held]
+
+    arm = MagicMock()
+    arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    arm.execute_waypoints.return_value = None
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+    plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="rigid_object",
+                pick_point=[370, 0],
+                pick_box=[360, 0, 380, 20],
+                grasp_p1=[370, 0],
+                grasp_p2=[370, 20],
+                estimated_height_mm=15,
+                cup_point=[160, 120],
+            )
+        ],
+    )
+    assert orch._execute_plan(plan, frame=None, request_text="block") is True
+    assert cams.capture_wrist.call_count == 2  # empty on attempt 1 -> held on attempt 2 (no open nudge calls)
+    assert arm.move_to_joints.call_count == 1  # return to axial PRE_GRASP once on empty pocket retry
+    assert arm.execute_waypoints.call_count == 4  # to_pre + pick_lift + retry pick_lift + transit_home
+    assert not (tmp_path / "wrist_servo_debug.jpg").exists()
+    assert (tmp_path / "wrist_pocket_debug.jpg").exists()

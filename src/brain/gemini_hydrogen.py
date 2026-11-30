@@ -73,7 +73,11 @@ class PlanResponse(BaseModel):
         description="True only if both a cup and the requested item(s) are clearly visible."
     )
     spoken_reply: str = Field(
-        description="Short natural reply for TTS (explains what is missing if feasible=False)."
+        description=(
+            "Short wrap-up reply for TTS: if feasible=true, write in past/completed tense "
+            "as if the drop just finished (e.g. 'All done, dropped in your cup!'); "
+            "if feasible=false, explain what is missing."
+        )
     )
     actions: list[PickDropAction] = Field(
         default_factory=list,
@@ -106,7 +110,7 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis.
    - estimated_height_mm: approximate physical height in millimeters above the mat.
    - cup_point: center of the open top rim of the target cup.
-Keep spoken_reply concise and friendly (1 short sentence)."""
+If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
 MODE: TOY / FREE-PICK MODE (any small, lightweight, dry tabletop object into the cup).
@@ -123,7 +127,7 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the object's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
    - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 25 for tall block).
    - cup_point: center of the open top rim of the target cup.
-Keep spoken_reply concise and friendly (1 short sentence)."""
+If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.
 Compare the current overhead workspace image with the requested task.
