@@ -583,6 +583,11 @@ def test_radial_sag_compensation_lifts_far_targets() -> None:
     assert compute_radial_sag_comp_m(0.30, 0.0, kin_sag) == pytest.approx(0.008)
     assert compute_radial_sag_comp_m(0.0, -0.35, kin_sag) == pytest.approx(0.012)
 
+    kin_signed = {**kin_sag, "radial_sag_inner_m_per_m": 0.075}
+    assert compute_radial_sag_comp_m(0.12, 0.0, kin_signed) == pytest.approx(-0.006)
+    assert compute_radial_sag_comp_m(0.20, 0.0, kin_signed) == pytest.approx(0.0)
+    assert compute_radial_sag_comp_m(0.30, 0.0, kin_signed) == pytest.approx(0.008)
+
     cal = MatCalibration(
         homography=np.array([[0.0, -0.0005, 0.35], [-0.0005, 0.0, 0.30], [0.0, 0.0, 1.0]]),
         camera_position_m=(0.0, 0.0, 0.56),
@@ -699,3 +704,74 @@ def test_two_angle_90_or_20_cartesian_z_and_xyz_jog_cli(tmp_path) -> None:
     assert "GREEN: Full -90 Safe" in text_blob
     assert "PINK: -20 Pitched Pick" in text_blob
     assert "0.82 0.82 0.82 rg" in text_blob
+
+
+def test_six_marker_barrel_distortion_auto_fit(tmp_path) -> None:
+    """6-marker homography automatically fits radial k1 to remove wide-angle barrel bow in workspace center."""
+    import cv2
+    from src.skills.calibration import MatCalibration, solve_homography_from_points
+
+    w, h = 1280, 720
+    f = 950.0
+    cx, cy = w * 0.5, h * 0.5
+    k1_true = -0.24
+
+    def world_to_distorted_px(x_m: float, y_m: float) -> tuple[float, float]:
+        # Simple overhead perspective (table z=0 at Z_cam=0.58m ahead of camera (0.20, 0.0)) + barrel k1
+        z_cam = 0.58
+        xn = (-y_m) / z_cam
+        yn = (0.20 - x_m) / z_cam
+        r2 = xn * xn + yn * yn
+        factor = 1.0 + k1_true * r2
+        return (cx + f * xn * factor, cy + f * yn * factor)
+
+    markers = {
+        1: (0.04, 0.30),
+        2: (0.04, -0.30),
+        3: (0.40, 0.22),
+        4: (0.40, -0.22),
+        5: (0.26, 0.34),
+        6: (0.26, -0.34),
+    }
+    detected = {mid: world_to_distorted_px(*xy) for mid, xy in markers.items()}
+    cal = solve_homography_from_points(detected, markers, (0.0, 0.0, 0.56), w, h)
+    assert cal.lens_k1 < -0.15
+    assert cal.reprojection_error_m < 0.001
+
+    # Round-trip save/load & verify interior point (0.100, -0.173) maps accurately (< 2mm)
+    cal_path = tmp_path / "cal.yaml"
+    cal.save(cal_path)
+    loaded = MatCalibration.load(cal_path)
+    u_test, v_test = world_to_distorted_px(0.100, -0.173)
+    wx, wy, _ = loaded.pixel_to_base_xyz(u_test, v_test, z_target_m=0.0)
+    assert wx == pytest.approx(0.100, abs=0.002)
+    assert wy == pytest.approx(-0.173, abs=0.002)
+
+
+def test_locate_marshmallow_xyz_debug_helper() -> None:
+    """scripts/locate_marshmallow.py projects Gemini's [y, x] through MatCalibration without moving the arm."""
+    from unittest.mock import MagicMock
+    from scripts.locate_marshmallow import locate_marshmallow_xyz
+    from src.brain.gemini_hydrogen import LocateItemResponse
+    from src.skills.calibration import MatCalibration
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    brain = MagicMock()
+    brain.locate_item.return_value = LocateItemResponse(found=True, pick_point=[173, 100], reason="center")
+    cams = MagicMock()
+    cams.encode_jpeg.return_value = b"jpg"
+    cfg = {
+        "brain": {"plan_jpeg_quality": 78, "plan_image_max_width": 800},
+        "workspace": {"item_pick_z_m": {"marshmallow": 0.003}, "item_point_z_m": {"marshmallow": 0.012}},
+        "kinematics": {"radial_sag_m_per_m": 0.058, "radial_reach_comp_m_per_m": 0.015, "sag_ref_r_m": 0.20},
+    }
+    res = locate_marshmallow_xyz(cfg, cal, brain, cams, np.zeros((1000, 1000, 3), dtype=np.uint8))
+    assert res["found"] is True
+    scale = 1.0 - 0.012 / 0.56
+    assert res["xyz"] == pytest.approx((0.100 * scale, -0.173 * scale, 0.003), abs=1e-4)

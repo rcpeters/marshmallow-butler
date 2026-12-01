@@ -132,8 +132,36 @@ Use the micro-jog CLI (`0.001` m default step; `1`/`5`/`10` toggles `0.001 / 0.0
 - [ ] **6.3 Dial in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) `kinematics` from the observed `dx / dy / dz` adjustments**
   - **Left/right rotation error (`+Y` or `-Y` consistent with angle):** adjust `kinematics.joint_offsets_deg.shoulder_pan` (`+1°` rotates toward `-Y` right; `-1°` toward `+Y` left).
   - **Too short or too far radially along every ray:** adjust `kinematics.shoulder_offset_x_m` (smaller value extends reach `+r`; larger value pulls back `-r`).
-  - **Uniform height error at `r <= 0.20 m`:** adjust `kinematics.base_height_m`.
-  - **Extra droop at `r = 0.30–0.40 m`:** tune `kinematics.radial_sag_m_per_m` (`sag_ref_r_m: 0.20`).
+  - **Uniform height error at `r = 0.20 m`:** adjust `kinematics.base_height_m`.
+
+### Calibrating Signed Inner & Outer Radial Sag Compensation (`0.12 m – 0.40 m`)
+
+Because shoulder/base flex and servo droop shift smoothly from leaning backward (`r < 0.20 m`, tipping the gripper slightly high) to leaning forward (`r > 0.20 m`, drooping low), calibrate radial compensation with **--no-comp** across 4 radii using a known-height gauge (e.g. `z = 0.011` m):
+
+1. **Anchor `sag_ref_r_m` (`0.20 m`) first:**
+   ```bash
+   docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.200 0.000 0.011 --pitch -90 --no-comp
+   ```
+   Tune `kinematics.base_height_m` and `shoulder_offset_x_m` until `dz = 0.0 mm` and `dx = 0.0 mm` at `r = 0.20 m`, and keep `sag_ref_r_m: 0.20`.
+2. **Measure raw inner Z error (`r = 0.12 m`) and outer sag (`r = 0.30 m`, `0.40 m`):**
+   ```bash
+   docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.120 0.000 0.011 --pitch -90 --no-comp
+   docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.300 0.000 0.011 --pitch -20 --no-comp
+   docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.400 0.000 0.011 --pitch -20 --no-comp
+   ```
+   Use `w/s` (`dx`) and `u/n` (`dz`) until the closed tip sits cleanly on top of your `0.011 m` gauge at each radius, and note the reported `Adj from start: dx=...mm dz=...mm`.
+3. **Compute the 3 piecewise slopes relative to `sag_ref_r_m = 0.20 m`:**
+   - **`radial_sag_inner_m_per_m`** *(for `r < 0.20 m`)*:
+     $$\text{slope}_{\text{inner}} = \frac{dz_{0.12}}{0.12 - 0.20}$$
+     *(Example: if you had to jog `dz = -6.0 mm = -0.006 m`, `-0.006 / -0.08 = 0.075`.)*
+   - **`radial_sag_m_per_m`** *(for `r >= 0.20 m`)*:
+     $$\text{slope}_{\text{outer}} = \frac{dz_{0.40}}{0.40 - 0.20}$$
+     *(Example: `+11.6 mm` lift needed at `0.40 m` -> `+0.0116 / +0.20 = 0.058`.)*
+   - **`radial_reach_comp_m_per_m`** *(for `r >= 0.20 m`)*:
+     $$\text{slope}_{r} = \frac{dx_{0.40}}{0.40 - 0.20}$$
+     *(Example: `+3.0 mm` outward extension needed at `0.40 m` -> `+0.003 / +0.20 = 0.015`.)*
+4. **Update [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml#L45-L49) and re-check *without* `--no-comp`:**
+   Ensure `kinematics.min_z_m` (`-0.009`) gives headroom below `0.000 m` for the negative inner-zone offset, then re-run `0.12`, `0.20`, `0.30`, and `0.40 m` without `--no-comp` — `dz` and `dx` should read `~0.0 mm` across the entire mat.
 
 ---
 
@@ -170,6 +198,63 @@ Use the micro-jog CLI (`0.001` m default step; `1`/`5`/`10` toggles `0.001 / 0.0
   ```
   Check `data/last_plan_debug.png`, `data/wrist_servo_debug.jpg`, `data/wrist_servo_trim_debug.jpg`, and `data/wrist_pocket_debug.jpg` if anything misses.
 - [ ] **8.4 Run unit test suite before voice/production run**
+  ```bash
+  docker compose run --rm --no-deps robot-tools pytest -v
+  ```
+
+---
+
+## Verification
+
+Use these standalone checks anytime after moving the mat, bumping a camera, or adjusting [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) to confirm every subsystem agrees:
+
+- [ ] **Overhead Marshmallow Coordinate Check (`0` arm motion, no cup needed)**
+  Place a marshmallow on a known printed `(x, y)` tick (e.g., `(0.200, 0.000)` or `(0.100, -0.173)`) and compare printed coordinates against Gemini + undistorted homography + parallax:
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/locate_marshmallow.py --loop
+  ```
+  Verify reported `(x, y, z)` matches the printed tick (`±3–5 mm`) and inspect `data/locate_marshmallow_debug.png`. *(Supports `--item marshmallow|sugar_cube|rigid_object` and `--image <path>`.)*
+
+- [ ] **Arm IK / FK Alignment Against Printed Mat Ticks (`-90°` & `-20°`)**
+  Send the closed tip over any printed `(x, y)` coordinate and confirm `dx ≈ 0, dy ≈ 0, dz ≈ 0`:
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.200 0.000 0.015 --pitch -90
+  docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.300 0.000 0.015 --pitch -20
+  ```
+
+- [ ] **Camera-to-Arm Marker Cross-Check**
+  Move the closed gripper tip directly over an ArUco marker center (`1–6`) from camera homography (`--source auto`/`camera`) to verify camera-to-arm registration:
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --verify-marker 1
+  ```
+
+- [ ] **Gemini Full Plan & Pre-Grasp Hover Check (with cup)**
+  Capture an overhead frame, solve pick + cup trajectories, and pause `PRE_GRASP` above the target without descending (`data/gemini_points_debug.png`):
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp
+  ```
+
+- [ ] **Servo Wrap, Voltage & PID Health Audit**
+  Verify all 6 joints report `[OK]` with clean encoder wrap margins, supply voltage, and EEPROM PID gains:
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/check_joints.py
+  docker compose run --rm robot-tools python3 scripts/check_joints.py --pid
+  ```
+
+- [ ] **Gripper Contact Profile Sanity Check**
+  Verify STS3215 load/current baseline vs. stall trigger before running Toy Mode or hard items:
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/check_joints.py --test-grip
+  ```
+
+- [ ] **End-to-End Live CLI Pick & Wrist-Debug Review**
+  Test one pick in **Green/Red (`-90°`)** and one in **Pink (`-20°`)**:
+  ```bash
+  printf "put a marshmallow in the cup\nquit\n" | docker compose run --rm -T robot-tools python3 -m src.main --mode cli
+  ```
+  Confirm `data/last_plan_debug.png` dots center cleanly, `data/wrist_servo_trim_debug.jpg` aligns `+` onto the treat, and `data/wrist_pocket_debug.jpg` reports `HOLD` when grasped (`>= 0.45` in Cocoa mode).
+
+- [ ] **Offline Software & Vision Regression Suite**
   ```bash
   docker compose run --rm --no-deps robot-tools pytest -v
   ```

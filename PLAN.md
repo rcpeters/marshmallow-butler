@@ -346,6 +346,7 @@ so101-ventuno-q/
 │   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (Green/Red/Pink + grey, ticks & 6 markers)
 │   ├── check_joints.py       # Torque-off audit, --pid EEPROM tuner, --live, --capture-home, --calibrate-gripper, --test-grip, --xyz
 │   ├── measure_base_height.py # Torque-OFF sample -> home -> under-torque 1mm Z trim for base_height_m
+│   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates marshmallow (no arm motion)
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/
     ├── test_calibration_ik.py # ArUco calibration, parallax math, two-angle IK/FK & PDF mat tests

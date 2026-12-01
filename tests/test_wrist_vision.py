@@ -355,6 +355,20 @@ def test_pitched_20_dark_jaws_and_red_seam_do_not_skew_target() -> None:
         assert abs(det.centroid_uv[0] - cx) <= 6.0
         assert abs(det.centroid_uv[1] - cy) <= 6.0
 
+    # Shaded white cylinder (L~150, nearly same brightness as pale Pink L~159) + Coral Red bottom strip under prefer_bright
+    lab_scene = np.full((h, w, 3), [159, 134, 126], dtype=np.uint8)
+    lab_scene[440:, :] = [127, 144, 137]
+    img_shaded = cv2.cvtColor(lab_scene, cv2.COLOR_LAB2BGR)
+    cv2.rectangle(img_shaded, (100, 290), (255, 479), (14, 14, 14), -1)
+    cyl_bgr = cv2.cvtColor(np.uint8([[[151, 121, 128]]]), cv2.COLOR_LAB2BGR)[0, 0].tolist()
+    cv2.circle(img_shaded, (275, 396), 20, cyl_bgr, -1)
+    cfg_shaded = {"wrist_servo": {**cfg["wrist_servo"], "pinch_uv": [315, 385], "lab_contrast_min": 11.5}}
+    det_shaded, _ = detect_target_in_wrist_frame(img_shaded, cfg_shaded, pitch_deg=-90.0, prefer_bright=True)
+    assert det_shaded.found is True
+    assert det_shaded.centroid_uv is not None
+    assert abs(det_shaded.centroid_uv[0] - 275.0) <= 6.0
+    assert abs(det_shaded.centroid_uv[1] - 396.0) <= 6.0
+
 
 def test_cocoa_pocket_check_rejects_shiny_empty_tpu_jaws() -> None:
     """In Cocoa mode (prefer_bright=True), empty grey-lit TPU jaw edges over light grey mat must report EMPTY, while a white marshmallow reports HOLD."""

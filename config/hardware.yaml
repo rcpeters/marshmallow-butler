@@ -42,10 +42,11 @@ kinematics:
   upper_arm_dogleg_deg: 14.0  # Built-in SO-101 upper-arm forward offset (atan2(28mm, 112.6mm))
   workspace_radius_min_m: 0.12
   workspace_radius_max_m: 0.42  # Extended outer reach via pitched auto-fallback (top-down pick <= ~0.285m)
-  min_z_m: -0.003
-  radial_sag_m_per_m: 0.058   # +5.8mm Z at 0.30m, +11.6mm at 0.40m (fit to +5mm@0.30m, +12mm@0.40m)
+  min_z_m: -0.009
+  radial_sag_inner_m_per_m: 0.075 # -6.0mm Z at 0.12m (backward shoulder lean/base flex for r < sag_ref_r_m)
+  radial_sag_m_per_m: 0.058       # +5.8mm Z at 0.30m, +11.6mm at 0.40m (fit to +5mm@0.30m, +12mm@0.40m)
   radial_reach_comp_m_per_m: 0.015 # +1.5mm R at 0.30m, +3.0mm at 0.40m (fit to +2mm@0.30m, +3mm@0.40m)
-  sag_ref_r_m: 0.20           # Reference reach (meters) where base_height_m was calibrated
+  sag_ref_r_m: 0.20               # Reference reach (meters) where base_height_m was calibrated
   # Verified via scripts/check_joints.py --check-signs
   joint_signs:
     shoulder_pan: -1.0
@@ -151,6 +152,7 @@ workspace:
     pitched_20:
       enabled: true
       ignore_dark_jaws: true
+      lab_contrast_min: 11.5
       pinch_uv: [316, 404]    # Closed-tip [283,404] shifted +33px (~11mm) toward moving jaw so fixed jaw clears
       roi_radius_px: [135, 95]
       mm_per_px: 0.3313

@@ -51,12 +51,14 @@ class ResolvedActionTargets:
 
 
 def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
-    """Return extra Z lift (meters) to offset servo/link droop at extended horizontal reach."""
-    slope = float(kin_cfg.get("radial_sag_m_per_m", 0.0))
+    """Return signed Z compensation (meters) around `sag_ref_r_m` for servo/base flex across reach."""
     ref_r = float(kin_cfg.get("sag_ref_r_m", 0.20))
-    if slope <= 0.0:
-        return 0.0
-    return slope * max(0.0, math.hypot(x_m, y_m) - ref_r)
+    dr = math.hypot(x_m, y_m) - ref_r
+    if dr >= 0.0:
+        slope = float(kin_cfg.get("radial_sag_m_per_m", 0.0))
+        return slope * dr if slope > 0.0 else 0.0
+    inner_slope = float(kin_cfg.get("radial_sag_inner_m_per_m", 0.0))
+    return inner_slope * dr if inner_slope > 0.0 else 0.0
 
 
 def apply_radial_reach_comp_xy(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> tuple[float, float]:

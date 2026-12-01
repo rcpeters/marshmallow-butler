@@ -21,6 +21,7 @@ from src.skills.calibration import (
     solve_homography_from_points,
 )
 from src.skills.ik_controller import SO101Kinematics
+from src.skills.pick_planner import apply_radial_reach_comp_xy, compute_radial_sag_comp_m
 from src.skills.wrist_vision import detect_target_in_wrist_frame
 
 
@@ -481,12 +482,19 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     )
     z_hover = round(pick_z_marsh + pre_off, 4)
     step_m = 0.014 if is_pitched_20 else 0.018
+    kin_cfg = cfg["kinematics"]
+    prefer_bright = not bool(getattr(args, "colored_target", False))
+
+    def comp_xyz(x: float, y: float, z: float) -> tuple[float, float, float]:
+        cx, cy = apply_radial_reach_comp_xy(x, y, kin_cfg)
+        cz = z + compute_radial_sag_comp_m(x, y, kin_cfg)
+        return cx, cy, cz
 
     print(f"\n=== Wrist Camera Visual-Servo Calibration (pitch={pitch_deg:.1f} deg, x={x0:.3f}m) ===")
     with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
         arm.move_home()
         # Lower closed tip (0%) so moving-jaw swing doesn't bias where center is placed
-        _move_above_and_hover(arm, ik, x0, y0, 0.022, gripper_pct=0.0, lift_first=True, pitch_deg=pitch_deg)
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0, 0.022), gripper_pct=0.0, lift_first=True, pitch_deg=pitch_deg)
         tip_msg = (
             "Place a matte white cylinder/marshmallow (or bright contrasting block) "
             "directly under the CLOSED gripper tip, then press Enter..."
@@ -494,13 +502,13 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
             else "Place a bright marshmallow/cylinder directly under the CLOSED gripper tip, then press Enter..."
         )
         input(tip_msg)
-        _move_above_and_hover(arm, ik, x0, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         f0 = cameras.capture_wrist()
-        _move_above_and_hover(arm, ik, x0 + step_m, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        _move_above_and_hover(arm, ik, *comp_xyz(x0 + step_m, y0, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         fx = cameras.capture_wrist()
-        _move_above_and_hover(arm, ik, x0, y0 + step_m, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0 + step_m, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         fy = cameras.capture_wrist()
         arm.move_home()
@@ -511,17 +519,17 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
         "pinch_uv": [315, 385] if is_pitched_20 else [320, 150],
         "roi_radius_px": [135, 95] if is_pitched_20 else [220, 140],
         "ignore_dark_jaws": is_pitched_20,
-        "lab_contrast_min": 14.0 if is_pitched_20 else float((cfg.get("workspace", {}).get("wrist_servo") or {}).get("lab_contrast_min", 18.0)),
+        "lab_contrast_min": 11.5 if is_pitched_20 else float((cfg.get("workspace", {}).get("wrist_servo") or {}).get("lab_contrast_min", 18.0)),
     }
-    d0, vis0 = detect_target_in_wrist_frame(f0, {"wrist_servo": scfg_seed})
+    d0, vis0 = detect_target_in_wrist_frame(f0, {"wrist_servo": scfg_seed}, prefer_bright=prefer_bright)
     cv2.imwrite("data/wrist_calib_ref.jpg", vis0)
     if not d0.found or d0.centroid_uv is None:
         raise RuntimeError(f"Wrist calibration failed to find target in base frame: {d0.reason}")
 
     # Track the same object tightly around d0 across the X and Y nudges
     track_cfg = {"wrist_servo": {**scfg_seed, "pinch_uv": list(d0.centroid_uv), "roi_radius_px": [140, 110]}}
-    dx, visx = detect_target_in_wrist_frame(fx, track_cfg)
-    dy, visy = detect_target_in_wrist_frame(fy, track_cfg)
+    dx, visx = detect_target_in_wrist_frame(fx, track_cfg, prefer_bright=prefer_bright)
+    dy, visy = detect_target_in_wrist_frame(fy, track_cfg, prefer_bright=prefer_bright)
     cv2.imwrite("data/wrist_calib_x.jpg", visx)
     cv2.imwrite("data/wrist_calib_y.jpg", visy)
     if not (dx.found and dy.found and dx.centroid_uv and dy.centroid_uv):
@@ -598,6 +606,11 @@ def main() -> None:
         type=float,
         default=-90.0,
         help="Wrist pitch angle in degrees for --calibrate-wrist (e.g. -90 or -20; default: -90).",
+    )
+    parser.add_argument(
+        "--colored-target",
+        action="store_true",
+        help="Disable bright-white treat filter during --calibrate-wrist (use if calibrating on a dark/colored block).",
     )
     parser.add_argument("--dry-run", action="store_true", help="Run without driving physical servos.")
     args = parser.parse_args()

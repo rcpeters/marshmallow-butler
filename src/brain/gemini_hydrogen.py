@@ -104,6 +104,36 @@ class VerificationResponse(BaseModel):
     spoken_reply: str = Field(description="Short natural wrap-up message for TTS.")
 
 
+class LocateItemResponse(BaseModel):
+    """Single-item localization returned by Gemini 4 Hydrogen (no cup required)."""
+
+    found: bool = Field(description="True if the requested target item is visible on the workspace mat.")
+    pick_point: list[int] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description="Normalized [y, x] (0-1000) exact center of the target item on the mat.",
+    )
+    reason: str = Field(default="", description="Brief visual note if found or missing.")
+
+    @field_validator("pick_point")
+    @classmethod
+    def _validate_locate_point(cls, pts: list[int] | None) -> list[int] | None:
+        if pts is None:
+            return None
+        y, x = pts
+        if not (0 <= y <= 1000 and 0 <= x <= 1000):
+            raise ValueError(f"Point {pts} must be in normalized [0, 1000] range.")
+        return pts
+
+
+_LOCATE_SYSTEM_PROMPT = """You are a precision overhead vision locator for a tabletop robot arm.
+Given an overhead camera image of the workspace mat and a target item name:
+1. Ignore any cup, the robot arm, and ArUco markers — locate ONLY the target item (e.g., a white mini marshmallow) on the mat.
+2. If not visible, set found=false, pick_point=null, and explain briefly in reason.
+3. If visible, set found=true and output pick_point=[y, x] in normalized 0..1000 coordinates at the exact center of the target item."""
+
+
 _PLAN_PROMPT_COCOA = """You are the vision and spatial planner for a kid-safe hot cocoa Marshmallow Butler robot arm (SO-101).
 MODE: COCOA MODE (edible drink treats ONLY).
 Given an overhead camera image of the workspace and a user's request:
@@ -222,7 +252,7 @@ class GeminiHydrogenBrain:
         overhead_jpeg: bytes,
         user_prompt: str,
         system_prompt: str,
-        response_schema: type[PlanResponse] | type[VerificationResponse],
+        response_schema: type[PlanResponse] | type[VerificationResponse] | type[LocateItemResponse],
         thinking_level: types.ThinkingLevel,
         media_resolution: types.MediaResolution | None,
     ):
@@ -274,4 +304,15 @@ class GeminiHydrogenBrain:
             response_schema=VerificationResponse,
             thinking_level=self.verify_thinking_level,
             media_resolution=self.verify_media_resolution,
+        )
+
+    def locate_item(self, overhead_jpeg: bytes, target_name: str = "marshmallow") -> LocateItemResponse:
+        """Locate one target item on the overhead frame and return normalized [y, x] center."""
+        return self._generate_structured(
+            overhead_jpeg=overhead_jpeg,
+            user_prompt=f"Locate the {target_name} on the workspace mat.",
+            system_prompt=_LOCATE_SYSTEM_PROMPT,
+            response_schema=LocateItemResponse,
+            thinking_level=self.thinking_level,
+            media_resolution=self.media_resolution,
         )
