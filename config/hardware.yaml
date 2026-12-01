@@ -34,15 +34,18 @@ arm:
 kinematics:
   # Effective link lengths (meters) for the pure-NumPy SO-101 fallback solver
   # Calibrated against physical SO-101 hand-hover measurements
-  base_height_m: 0.1199       # Loaded-hover calibrated (-1.2cm sag vs 0.1319m torque-OFF)
-  shoulder_offset_x_m: 0.0405 # Tuned +3mm (from 0.0375) to pull reach -3mm back in X
+  base_height_m: 0.1127       # Shifted -5mm to match measured wrist_to_tip_m=0.165 (verify via measure_base_height.py)
+  shoulder_offset_x_m: 0.0345 # Adjusted -6mm (from 0.0405) from -90 deg (0.200, 0, 0.020) dx=+6mm check
   upper_arm_m: 0.116
   forearm_m: 0.135
-  wrist_to_tip_m: 0.170
+  wrist_to_tip_m: 0.165       # Measured from Motor 4 (wrist_flex) center screw to closed TPU jaw tips
   upper_arm_dogleg_deg: 14.0  # Built-in SO-101 upper-arm forward offset (atan2(28mm, 112.6mm))
   workspace_radius_min_m: 0.12
   workspace_radius_max_m: 0.42  # Extended outer reach via pitched auto-fallback (top-down pick <= ~0.285m)
   min_z_m: -0.003
+  radial_sag_m_per_m: 0.058   # +5.8mm Z at 0.30m, +11.6mm at 0.40m (fit to +5mm@0.30m, +12mm@0.40m)
+  radial_reach_comp_m_per_m: 0.015 # +1.5mm R at 0.30m, +3.0mm at 0.40m (fit to +2mm@0.30m, +3mm@0.40m)
+  sag_ref_r_m: 0.20           # Reference reach (meters) where base_height_m was calibrated
   # Verified via scripts/check_joints.py --check-signs
   joint_signs:
     shoulder_pan: -1.0
@@ -51,25 +54,26 @@ kinematics:
     wrist_flex: 1.0
     wrist_roll: -1.0
     gripper: 1.0
-  # Trim neutral pan offset (-2.2 deg after arm recalibration zero_tick=2108)
+  # Trim neutral pan offset (-0.7 deg splits -90 dy=-7mm and -20 dy=-6mm)
   joint_offsets_deg:
-    shoulder_pan: -2.2
+    shoulder_pan: -0.7
 
 workspace:
-  # Auto-pitch fallback when targets lie outside vertical (-90 deg) top-down reach
+  # Strictly two-angle reach policy (-90 deg inner, -20 deg outer) with pure -Z final descent
   pitched_reach:
     enabled: true
-    min_pitch_deg: -25.0      # Shallowest pick angle (deg from horizontal; keeps underside wrist cam >= ~7cm off table)
-    cup_min_pitch_deg: -35.0  # Shallowest cup drop pitch for far cups beyond ~23.5cm
-    min_wrist_z_m: 0.055      # Minimum wrist axle Z height above tabletop mat (meters)
-    approach_back_m: 0.045    # Radial pullback for pitched axial PRE_GRASP (meters)
-    approach_up_m: 0.025      # Vertical lift above pick_z for pitched PRE_GRASP (meters)
+    fallback_pitch_deg: -20.0     # Outer pick angle (deg from horizontal) when -90 deg cannot reach
+    cup_fallback_pitch_deg: -20.0 # Outer cup drop angle when -90 deg cannot reach
+    pure_z_descent: true          # Hover directly at (px, py, pz + approach_up_m) and descend purely in -Z
+    z_step_m: 0.008               # 8mm Cartesian -Z/+Z step interpolation (eliminates XY arc push)
+    min_wrist_z_m: 0.055          # Minimum wrist axle Z height above tabletop mat (meters)
+    approach_up_m: 0.050          # Vertical hover height above pick_z before pure -Z descent (meters)
 
   # Height targets in SO-101 base frame (meters, z=0 is tabletop mat surface)
   pre_grasp_offset_m: 0.065
   item_pick_z_m:
     sugar_cube: 0.012
-    marshmallow: 0.005        # Raised to 5mm to clear tabletop mat cleanly around mini marshmallow
+    marshmallow: 0.012        # 12mm base + radial sag lift at far reach clears open moving jaw off mat
     rigid_object: 0.012       # For testing with Legos, wooden blocks, etc.
   # Visual point height on the item for camera parallax (falls back to item_pick_z_m if omitted)
   item_point_z_m:
@@ -128,14 +132,14 @@ workspace:
 
   # Local OpenCV wrist-camera visual centering & closed-jaw grip check
   wrist_servo:
-    enabled: true             # Enabled from `calibrate_mat.py --calibrate-wrist` (dot=-0.09)
-    pinch_uv: [290, 122]      # Closed-tip [270,126] shifted +4.4mm (+20,-4 px) toward moving jaw so fixed jaw clears
+    enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` (dot=+0.01)
+    pinch_uv: [317, 146]      # Closed-tip [272,146] shifted +45px (~11mm) toward moving jaw so fixed jaw clears
     pocket_uv: [262, 315]     # Tight closed jaw-tip pinch center in 640x480 wrist view
     pocket_half_size_px: [28, 28]
     roi_radius_px: [110, 95]
-    mm_per_px: 0.2523         # Updated by `calibrate_mat.py --calibrate-wrist`
-    u_axis_to_grip: [-0.218, -0.792]
-    v_axis_to_grip: [-1.103, 0.416]
+    mm_per_px: 0.2662         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`
+    u_axis_to_grip: [-0.024, -0.904]
+    v_axis_to_grip: [-1.095, 0.02]
     max_nudge_passes: 2       # Closed-loop confirmation trim after initial PRE_GRASP nudge
     min_correction_m: 0.001
     max_correction_m: 0.022
@@ -143,6 +147,14 @@ workspace:
     pocket_fill_threshold: 0.14
     max_regrab_attempts: 1
     debug_dir: "data"
+    # Optional dedicated calibration for -20 deg outer reaches (`calibrate_mat.py --calibrate-wrist --pitch -20`)
+    pitched_20:
+      enabled: false          # Set true after running `--calibrate-wrist --pitch -20`
+      pinch_uv: [320, 140]
+      roi_radius_px: [120, 100]
+      mm_per_px: 0.2500
+      u_axis_to_grip: [-0.218, -0.792]
+      v_axis_to_grip: [-1.103, 0.416]
 
 cameras:
   overhead:
@@ -156,7 +168,7 @@ cameras:
     device: "${CAM_WRIST_DEVICE:-/dev/video2}"
     width: 640
     height: 480
-    fps: 30
+    fps: 303
     fourcc: "MJPG"
     warmup_frames: 5
 

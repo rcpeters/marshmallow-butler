@@ -300,7 +300,7 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
-├── WORKSPACE_PRINT.pdf       # Printable 6-sheet 8.5x11 mat (Red/Pink +X zones, 1:1 foot, horn rings & 4 markers)
+├── WORKSPACE_PRINT.pdf       # Printable 6/9-sheet 8.5x11 mat (Green/Red/Pink +X zones, 1:1 foot, horn rings & 6 markers)
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
 ├── UTILITIES.md              # Servo, gripper, camera & audio diagnostics guide
@@ -337,8 +337,9 @@ so101-ventuno-q/
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
 │   ├── calibrate_mat.py      # Interactive ArUco & arm-aligned mat calibration helper
-│   ├── generate_workspace_print.py # Generate 6-sheet WORKSPACE_PRINT.pdf (Red/Pink zones, 1:1 foot, rings & 4 markers)
-│   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --measure-base-height, --calibrate-gripper, --test-grip
+│   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (Green/Red/Pink zones, 1:1 foot, rings & 6 markers)
+│   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --calibrate-gripper, --test-grip, --xyz
+│   ├── measure_base_height.py # Torque-OFF sample -> home -> under-torque 1mm Z trim for base_height_m
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/
     ├── test_calibration_ik.py # ArUco calibration, parallax math, box/height & IK/FK tests

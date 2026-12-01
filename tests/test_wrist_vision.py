@@ -265,3 +265,59 @@ def test_orchestrator_pitched_pick_skips_nudge_and_checks_pocket_upright(tmp_pat
     assert arm.execute_waypoints.call_count == 4  # to_pre + pick_lift + retry pick_lift + transit_home
     assert not (tmp_path / "wrist_servo_debug.jpg").exists()
     assert (tmp_path / "wrist_pocket_debug.jpg").exists()
+
+
+def test_pitched_20_wrist_servo_profile_selection(tmp_path) -> None:
+    from src.skills.wrist_vision import resolve_wrist_servo_cfg
+
+    scfg = {
+        "enabled": True,
+        "pinch_uv": [320, 85],
+        "mm_per_px": 0.2523,
+        "pitched_20": {
+            "enabled": True,
+            "pinch_uv": [315, 160],
+            "mm_per_px": 0.31,
+        },
+    }
+    cfg_top = resolve_wrist_servo_cfg({"wrist_servo": scfg}, pitch_deg=-90.0)
+    cfg_20 = resolve_wrist_servo_cfg({"wrist_servo": scfg}, pitch_deg=-20.0)
+    assert cfg_top["pinch_uv"] == [320, 85]
+    assert cfg_20["pinch_uv"] == [315, 160]
+    assert cfg_20["mm_per_px"] == pytest.approx(0.31)
+
+    # Disabled pitched_20 keeps base profile
+    scfg_off = {**scfg, "pitched_20": {**scfg["pitched_20"], "enabled": False}}
+    assert resolve_wrist_servo_cfg({"wrist_servo": scfg_off}, pitch_deg=-20.0)["pinch_uv"] == [320, 85]
+
+
+def test_cocoa_bright_treat_ignores_green_red_zone_seam() -> None:
+    """In Cocoa mode (prefer_bright=True), a white marshmallow straddling a Green/Red mat seam is locked onto without drifting onto the zone boundary."""
+    from src.skills.wrist_vision import detect_target_in_wrist_frame
+
+    h, w = 480, 640
+    # Top half Medium Green, bottom half Coral Red (OpenCV BGR order)
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:240, :] = (90, 190, 70)
+    img[240:, :] = (70, 70, 220)
+
+    # White marshmallow slightly offset from pinch_uv=(320, 240) right over the Green/Red seam
+    cx, cy = 352, 238
+    cv2.circle(img, (cx, cy), 18, (248, 248, 248), -1)
+
+    cfg = {
+        "wrist_servo": {
+            "enabled": True,
+            "pinch_uv": [320, 240],
+            "roi_radius_px": [140, 140],
+            "min_area_px": 120,
+            "max_area_frac": 0.40,
+            "u_axis_to_grip": [1.0, 0.0],
+            "v_axis_to_grip": [0.0, 1.0],
+        }
+    }
+    det, _ = detect_target_in_wrist_frame(img, cfg, pitch_deg=-90.0, prefer_bright=True)
+    assert det.found is True
+    assert det.centroid_uv is not None
+    assert abs(det.centroid_uv[0] - cx) <= 8.0
+    assert abs(det.centroid_uv[1] - cy) <= 8.0

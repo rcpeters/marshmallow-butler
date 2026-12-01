@@ -40,6 +40,16 @@ def _cfg_dict(cfg_or_ws: dict[str, Any]) -> dict[str, Any]:
     return dict(cfg_or_ws)
 
 
+def resolve_wrist_servo_cfg(cfg_or_ws: dict[str, Any], pitch_deg: float = -90.0) -> dict[str, Any]:
+    """Return active wrist_servo config, merging `pitched_20` overrides when pitched near -20 deg."""
+    scfg = _cfg_dict(cfg_or_ws)
+    if pitch_deg > -89.9:
+        p20 = scfg.get("pitched_20")
+        if isinstance(p20, dict) and bool(p20.get("enabled", True)):
+            return {**scfg, **p20}
+    return scfg
+
+
 def _suppress_jaw_corners(mask: np.ndarray, pinch_u_rel: float, h: int, w: int) -> None:
     """Zero out bottom-left and bottom-right dark TPU jaw regions inside an ROI."""
     jaw_y0 = int(h * 0.58)
@@ -87,9 +97,11 @@ def grip_delta_to_base_xy(
 def detect_target_in_wrist_frame(
     frame_bgr: np.ndarray,
     cfg_or_ws: dict[str, Any],
+    pitch_deg: float = -90.0,
+    prefer_bright: bool = False,
 ) -> tuple[WristTargetDetection, np.ndarray]:
     """Locate the target blob near the open jaw pinch center using local Lab color contrast."""
-    scfg = _cfg_dict(cfg_or_ws)
+    scfg = resolve_wrist_servo_cfg(cfg_or_ws, pitch_deg=pitch_deg)
     h_img, w_img = frame_bgr.shape[:2]
     pinch_u, pinch_v = [float(x) for x in scfg.get("pinch_uv", [w_img * 0.53, h_img * 0.66])]
     rx, ry = [int(x) for x in scfg.get("roi_radius_px", [130, 115])]
@@ -117,6 +129,14 @@ def detect_target_in_wrist_frame(
     shadow_l_max = float(scfg.get("shadow_dark_l_min", 55.0))
     is_shadow = (diff[..., 0] < -8.0) & (chroma_dist < 14.0) & (lab[..., 0] > shadow_l_max)
     dist = np.where(is_shadow, 0.0, dist)
+    if bool(scfg.get("ignore_dark_jaws", False)):
+        dist = np.where(lab[..., 0] < float(scfg.get("jaw_dark_l_max", 55.0)), 0.0, dist)
+    if prefer_bright or bool(scfg.get("prefer_bright_target", False)):
+        # In Cocoa Mode on a saturated Green/Red/Pink mat, suppress colored mat seams & darker background pixels
+        chroma_neutral = np.sqrt((lab[..., 1] - 128.0) ** 2 + (lab[..., 2] - 128.0) ** 2)
+        bg_l = float(bg_lab[0])
+        is_colored_mat = (lab[..., 0] < bg_l + 6.0) | (chroma_neutral > float(scfg.get("bright_max_chroma", 24.0)))
+        dist = np.where(is_colored_mat, 0.0, dist)
 
     # Suppress dark TPU jaw tips unless the object itself is dark in the central channel
     min_thresh = float(scfg.get("lab_contrast_min", 18.0))
@@ -191,9 +211,10 @@ def check_pocket_occupied(
     closed_bgr: np.ndarray,
     cfg_or_ws: dict[str, Any],
     reference_open_bgr: np.ndarray | None = None,
+    pitch_deg: float = -90.0,
 ) -> tuple[WristGripCheck, np.ndarray]:
     """Check locally whether an object fills the central jaw-tip pocket after grasping."""
-    scfg = _cfg_dict(cfg_or_ws)
+    scfg = resolve_wrist_servo_cfg(cfg_or_ws, pitch_deg=pitch_deg)
     h_img, w_img = closed_bgr.shape[:2]
     pinch_u, pinch_v = [float(x) for x in scfg.get("pocket_uv", scfg.get("pinch_uv", [w_img * 0.53, h_img * 0.66]))]
     pw, ph = [int(x) for x in scfg.get("pocket_half_size_px", [36, 42])]

@@ -371,6 +371,51 @@ def _solve_upright_transit_scale(
     return (scale_fb, fb) if fb is not None else None
 
 
+def _build_vertical_z_steps(
+    ik: SO101Kinematics,
+    x_m: float,
+    y_m: float,
+    z_start: float,
+    z_end: float,
+    gripper_pct: float,
+    wrist_roll_deg: float,
+    pitch_deg: float,
+    joint_limits: dict[str, tuple[float, float]] | None,
+    *,
+    step_m: float = 0.008,
+    min_wrist_z_m: float | None = None,
+    final_label: str = "DESCEND_TO_ITEM",
+    mid_prefix: str = "DESCEND_STEP",
+    total_duration_s: float = 0.9,
+) -> list[Waypoint] | None:
+    """Subdivide a vertical Z move into Cartesian IK steps so joint interpolation never pushes in XY."""
+    dz_total = abs(z_end - z_start)
+    if step_m <= 0.0 or dz_total <= step_m:
+        n_steps = 1
+    else:
+        n_steps = max(1, int(math.ceil(dz_total / step_m)))
+
+    step_dur = max(0.12, float(total_duration_s) / n_steps) if n_steps > 1 else float(total_duration_s)
+    waypoints: list[Waypoint] = []
+    for idx in range(1, n_steps + 1):
+        frac = idx / n_steps
+        z_i = z_start + (z_end - z_start) * frac
+        joints = _try_solve_ik_within_limits(
+            ik,
+            (x_m, y_m, z_i),
+            gripper_pct,
+            wrist_roll_deg,
+            pitch_deg,
+            joint_limits,
+            min_wrist_z_m=min_wrist_z_m,
+        )
+        if joints is None:
+            return None
+        label = final_label if idx == n_steps else f"{mid_prefix}_{idx}"
+        waypoints.append(Waypoint(label, joints, duration_s=step_dur))
+    return waypoints
+
+
 def _pitched_pick_waypoints(
     ik: SO101Kinematics,
     pick_xyz: tuple[float, float, float],
@@ -381,27 +426,114 @@ def _pitched_pick_waypoints(
     pitched_cfg: dict[str, Any],
     limits: dict[str, tuple[float, float]],
 ) -> tuple[float, list[Waypoint]] | None:
-    """Solve steepest valid pitched pick trajectory with back-and-up axial approach."""
+    """Solve pitched pick trajectory (`fallback_pitch_deg` or sweep) with pure-Z or back-up approach."""
     px, py, pz = pick_xyz
     r_pick = math.hypot(px, py)
     if r_pick <= 1e-6:
         return None
     ux, uy = px / r_pick, py / r_pick
     min_pitch = float(pitched_cfg.get("min_pitch_deg", -25.0))
+    fallback_pitch = pitched_cfg.get("fallback_pitch_deg")
     min_wrist_z = float(pitched_cfg.get("min_wrist_z_m", 0.055))
+    pure_z = bool(pitched_cfg.get("pure_z_descent", fallback_pitch is not None))
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.008 if pure_z else 0.0))
     back_m = float(pitched_cfg.get("approach_back_m", 0.045))
-    up_m = float(pitched_cfg.get("approach_up_m", 0.025))
+    up_m = float(pitched_cfg.get("approach_up_m", 0.050 if pure_z else 0.025))
     z_lift = max(pz + 0.045, min(transit_z, pz + 0.060))
 
-    cand_pitch = -85.0
-    while cand_pitch <= min_pitch + 1e-6:
-        descend = _try_solve_ik_within_limits(
-            ik, (px, py, pz), open_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
-        )
+    if fallback_pitch is not None:
+        pitch_candidates = [float(fallback_pitch)]
+    else:
+        pitch_candidates = []
+        p = -85.0
+        while p <= min_pitch + 1e-6:
+            pitch_candidates.append(p)
+            p += 2.5
+
+    for cand_pitch in pitch_candidates:
         grasp = _try_solve_ik_within_limits(
             ik, (px, py, pz), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
         )
-        if descend is not None and grasp is not None:
+        if grasp is None:
+            continue
+
+        if pure_z:
+            pre_grasp = None
+            z_hover_used = pz + up_m
+            for u_m in (up_m, max(0.030, up_m * 0.75), 0.025):
+                pre_try = _try_solve_ik_within_limits(
+                    ik,
+                    (px, py, pz + u_m),
+                    open_pct,
+                    0.0,
+                    cand_pitch,
+                    limits,
+                    min_wrist_z_m=min_wrist_z,
+                )
+                if pre_try is not None:
+                    pre_grasp = pre_try
+                    z_hover_used = pz + u_m
+                    break
+            if pre_grasp is None:
+                continue
+
+            descend_wps = _build_vertical_z_steps(
+                ik,
+                px,
+                py,
+                z_hover_used,
+                pz,
+                open_pct,
+                0.0,
+                cand_pitch,
+                limits,
+                step_m=z_step_m,
+                min_wrist_z_m=min_wrist_z,
+                final_label="DESCEND_TO_ITEM",
+                mid_prefix="DESCEND_STEP",
+                total_duration_s=0.9,
+            )
+            lift_wps = _build_vertical_z_steps(
+                ik,
+                px,
+                py,
+                pz,
+                max(z_hover_used, z_lift),
+                close_pct,
+                0.0,
+                cand_pitch,
+                limits,
+                step_m=z_step_m,
+                min_wrist_z_m=min_wrist_z,
+                final_label="LIFT_VERTICAL",
+                mid_prefix="LIFT_VERTICAL_STEP",
+                total_duration_s=0.8,
+            )
+            if lift_wps is None:
+                lift_wps = _build_vertical_z_steps(
+                    ik,
+                    px,
+                    py,
+                    pz,
+                    z_hover_used,
+                    close_pct,
+                    0.0,
+                    cand_pitch,
+                    limits,
+                    step_m=z_step_m,
+                    min_wrist_z_m=min_wrist_z,
+                    final_label="LIFT_VERTICAL",
+                    mid_prefix="LIFT_VERTICAL_STEP",
+                    total_duration_s=0.8,
+                )
+            if descend_wps is None or lift_wps is None:
+                continue
+        else:
+            descend = _try_solve_ik_within_limits(
+                ik, (px, py, pz), open_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+            )
+            if descend is None:
+                continue
             pre_grasp = None
             for b_m, u_m in ((back_m, up_m), (back_m * 0.65, up_m * 0.8), (0.025, 0.015)):
                 r_pre = max(ik.r_min, r_pick - b_m)
@@ -416,7 +548,6 @@ def _pitched_pick_waypoints(
                 )
                 if pre_grasp is not None:
                     break
-
             r_lift = max(ik.r_min, r_pick - 0.015)
             lift_vert = _try_solve_ik_within_limits(
                 ik,
@@ -429,35 +560,52 @@ def _pitched_pick_waypoints(
             ) or _try_solve_ik_within_limits(
                 ik, (px, py, min(transit_z, pz + 0.040)), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
             )
+            if pre_grasp is None or lift_vert is None:
+                continue
+            descend_wps = [Waypoint("DESCEND_TO_ITEM", descend, duration_s=0.9)]
+            lift_wps = [Waypoint("LIFT_VERTICAL", lift_vert, duration_s=0.8)]
 
-            if pre_grasp is not None and lift_vert is not None:
-                approach_wps: list[Waypoint] = []
-                lift_wps: list[Waypoint] = [Waypoint("LIFT_VERTICAL", lift_vert, duration_s=0.8)]
+        approach_wps: list[Waypoint] = []
+        upright_open = (
+            _solve_upright_transit_scale(ik, (px, py), transit_z, open_pct, 0.0, limits)
+            if fallback_pitch is None
+            else None
+        )
+        upright_close = (
+            _solve_upright_transit_scale(ik, (px, py), transit_z, close_pct, 0.0, limits)
+            if fallback_pitch is None
+            else None
+        )
+        if upright_open is not None and upright_close is not None:
+            approach_wps.append(Waypoint("APPROACH_CLEAR", upright_open[1], duration_s=1.0))
+            lift_wps.append(Waypoint("LIFT_CLEAR", upright_close[1], duration_s=1.0))
+        else:
+            # High-clearance retract at fixed stage pitch (keeps -20/-90 strictly two-angle when configured)
+            lift_clear = _try_solve_ik_within_limits(
+                ik, (px, py, transit_z), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+            )
+            if lift_clear is None:
+                scale_ret = min(1.0, max(ik.r_min / r_pick, (r_pick - 0.04) / r_pick))
+                lift_clear = _try_solve_ik_within_limits(
+                    ik, (px * scale_ret, py * scale_ret, transit_z), close_pct, 0.0, cand_pitch, limits
+                ) or lift_wps[-1].joints_deg
+            app_clear = _try_solve_ik_within_limits(
+                ik, (px, py, transit_z), open_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+            )
+            if app_clear is not None:
+                approach_wps.append(Waypoint("APPROACH_CLEAR", app_clear, duration_s=1.0))
+            lift_wps.append(Waypoint("LIFT_CLEAR", lift_clear, duration_s=1.0))
 
-                upright_open = _solve_upright_transit_scale(ik, (px, py), transit_z, open_pct, 0.0, limits)
-                upright_close = _solve_upright_transit_scale(ik, (px, py), transit_z, close_pct, 0.0, limits)
-                if upright_open is not None and upright_close is not None:
-                    approach_wps.append(Waypoint("APPROACH_CLEAR", upright_open[1], duration_s=1.0))
-                    lift_wps.append(Waypoint("LIFT_CLEAR", upright_close[1], duration_s=1.0))
-                else:
-                    # Fallback if upright -90 at transit_z isn't reachable at r_min..r_max
-                    scale_ret = min(1.0, max(ik.r_min / r_pick, (r_pick - 0.04) / r_pick))
-                    lift_clear = _try_solve_ik_within_limits(
-                        ik, (px * scale_ret, py * scale_ret, transit_z), close_pct, 0.0, cand_pitch, limits
-                    ) or lift_vert
-                    lift_wps.append(Waypoint("LIFT_CLEAR", lift_clear, duration_s=1.0))
-
-                return (
-                    round(cand_pitch, 1),
-                    [
-                        *approach_wps,
-                        Waypoint("PRE_GRASP", pre_grasp),
-                        Waypoint("DESCEND_TO_ITEM", descend, duration_s=0.9),
-                        Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
-                        *lift_wps,
-                    ],
-                )
-        cand_pitch += 2.5
+        return (
+            round(cand_pitch, 1),
+            [
+                *approach_wps,
+                Waypoint("PRE_GRASP", pre_grasp),
+                *descend_wps,
+                Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
+                *lift_wps,
+            ],
+        )
     return None
 
 
@@ -473,10 +621,98 @@ def _solve_cup_waypoints(
     pitched_cfg: dict[str, Any],
     limits: dict[str, tuple[float, float]] | None,
 ) -> tuple[float, list[Waypoint]]:
-    """Build cup transit/drop/release/retract waypoints, pitching if top-down cannot reach."""
+    """Build cup transit/drop/release/retract waypoints using two-angle or legacy pitch."""
     cx, cy, _ = cup_xyz
     pitched_enabled = bool(pitched_cfg.get("enabled", False))
     top_limits = limits if pitched_enabled else None
+    cup_fallback = pitched_cfg.get("cup_fallback_pitch_deg", pitched_cfg.get("fallback_pitch_deg"))
+    strict_two_angle = pitched_enabled and cup_fallback is not None
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.008 if strict_two_angle else 0.0))
+
+    if strict_two_angle:
+        assert limits is not None
+        transit_candidates = [transit_z]
+        min_safe_transit = max(cup_rim_z + 0.021, cup_drop_z)
+        if transit_z > min_safe_transit + 1e-4:
+            transit_candidates.append(min(transit_z, max(min_safe_transit, 0.105)))
+
+        for tz_try in transit_candidates:
+            top_transit = _try_solve_ik_within_limits(ik, (cx, cy, tz_try), close_pct, wrist_roll_deg, -90.0, limits)
+            top_drop = _try_solve_ik_within_limits(ik, (cx, cy, cup_drop_z), close_pct, wrist_roll_deg, -90.0, limits)
+            top_rel = _try_solve_ik_within_limits(ik, (cx, cy, cup_drop_z), open_pct, wrist_roll_deg, -90.0, limits)
+            top_ret = _try_solve_ik_within_limits(ik, (cx, cy, tz_try), open_pct, 0.0, -90.0, limits)
+            if top_transit is not None and top_drop is not None and top_rel is not None and top_ret is not None:
+                drop_wps = _build_vertical_z_steps(
+                    ik,
+                    cx,
+                    cy,
+                    tz_try,
+                    cup_drop_z,
+                    close_pct,
+                    wrist_roll_deg,
+                    -90.0,
+                    limits,
+                    step_m=z_step_m,
+                    final_label="DESCEND_TO_CUP_DROP",
+                    mid_prefix="DESCEND_TO_CUP_STEP",
+                    total_duration_s=0.8,
+                ) or [Waypoint("DESCEND_TO_CUP_DROP", top_drop, duration_s=0.8)]
+                return (
+                    -90.0,
+                    [
+                        Waypoint("TRANSIT_OVER_CUP", top_transit),
+                        *drop_wps,
+                        Waypoint("RELEASE_IN_CUP", top_rel, duration_s=0.6),
+                        Waypoint("RETRACT_ABOVE_CUP", top_ret, duration_s=0.8),
+                    ],
+                )
+
+        fallback_p = float(cup_fallback)
+        cup_drop_eff = max(cup_drop_z, cup_rim_z + 0.014)
+        cup_transit_eff = max(transit_z, cup_rim_z + 0.025)
+        min_cup_wrist_z = cup_rim_z + 0.045
+        t_cup = _try_solve_ik_within_limits(
+            ik, (cx, cy, cup_transit_eff), close_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
+        )
+        d_cup = _try_solve_ik_within_limits(
+            ik, (cx, cy, cup_drop_eff), close_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
+        )
+        r_cup = _try_solve_ik_within_limits(
+            ik, (cx, cy, cup_drop_eff), open_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
+        )
+        ret_cup = _try_solve_ik_within_limits(
+            ik, (cx, cy, cup_transit_eff), open_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
+        )
+        if t_cup is not None and d_cup is not None and r_cup is not None and ret_cup is not None:
+            drop_wps = _build_vertical_z_steps(
+                ik,
+                cx,
+                cy,
+                cup_transit_eff,
+                cup_drop_eff,
+                close_pct,
+                0.0,
+                fallback_p,
+                limits,
+                step_m=z_step_m,
+                min_wrist_z_m=min_cup_wrist_z,
+                final_label="DESCEND_TO_CUP_DROP",
+                mid_prefix="DESCEND_TO_CUP_STEP",
+                total_duration_s=0.8,
+            ) or [Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.8)]
+            return (
+                round(fallback_p, 1),
+                [
+                    Waypoint("TRANSIT_OVER_CUP", t_cup),
+                    *drop_wps,
+                    Waypoint("RELEASE_IN_CUP", r_cup, duration_s=0.6),
+                    Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.8),
+                ],
+            )
+        ik.solve_ik(cx, cy, cup_drop_eff, gripper_pct=close_pct, wrist_roll_deg=0.0, pitch_deg=fallback_p)
+        raise ValueError(
+            f"Cup target ({cx:.3f}, {cy:.3f}, {cup_drop_eff:.3f})m exceeds two-angle (-90/{fallback_p:.0f}deg) IK limits."
+        )
 
     top_transit = _solve_transit_pose(ik, (cx, cy), transit_z, close_pct, wrist_roll_deg, top_limits)
     top_drop = _try_solve_ik_within_limits(ik, (cx, cy, cup_drop_z), close_pct, wrist_roll_deg, -90.0, top_limits)
@@ -577,6 +813,9 @@ def resolve_cup_safe_plan(
 
     pitched_cfg = workspace_cfg.get("pitched_reach") or {}
     pitched_enabled = bool(pitched_cfg.get("enabled", False))
+    fallback_pitch = pitched_cfg.get("fallback_pitch_deg")
+    strict_two_angle = pitched_enabled and fallback_pitch is not None
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.008 if strict_two_angle else 0.0))
     limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
     top_limits = limits if pitched_enabled else None
 
@@ -588,7 +827,7 @@ def resolve_cup_safe_plan(
     pre_grasp = _try_solve_ik_within_limits(
         ik, (px, py, z_hover), open_pct, wrist_roll_deg, -90.0, top_limits
     )
-    if pre_grasp is None:
+    if pre_grasp is None and not strict_two_angle:
         r_pick_off = math.hypot(px, py) - ik.shoulder_offset_x_m
         span = ik.upper_arm_m + ik.forearm_m - 0.002
         if abs(r_pick_off) < span:
@@ -601,40 +840,119 @@ def resolve_cup_safe_plan(
                     ik, (px, py, z_hover), open_pct, wrist_roll_deg, -90.0, top_limits
                 )
 
-    descend = _try_solve_ik_within_limits(ik, (px, py, pz), open_pct, wrist_roll_deg, -90.0, top_limits)
+    descend_wps = (
+        _build_vertical_z_steps(
+            ik,
+            px,
+            py,
+            z_hover,
+            pz,
+            open_pct,
+            wrist_roll_deg,
+            -90.0,
+            top_limits,
+            step_m=z_step_m,
+            final_label="DESCEND_TO_ITEM",
+            mid_prefix="DESCEND_STEP",
+            total_duration_s=0.9,
+        )
+        if pre_grasp is not None
+        else None
+    )
     grasp = _try_solve_ik_within_limits(ik, (px, py, pz), close_pct, wrist_roll_deg, -90.0, top_limits)
 
     pick_stage: list[Waypoint] | None = None
-    if pre_grasp is not None and descend is not None and grasp is not None:
-        lift_pick = _solve_transit_pose(ik, (px, py), transit_z, close_pct, wrist_roll_deg, top_limits)
-        if lift_pick is not None:
-            pick_stage = [
-                Waypoint("PRE_GRASP", pre_grasp),
-                Waypoint("DESCEND_TO_ITEM", descend, duration_s=0.9),
-                Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
-                Waypoint("LIFT_CLEAR", lift_pick, duration_s=1.0),
-            ]
-        else:
-            r_transit_max = _max_topdown_radius_at_z(ik, transit_z)
-            pick_r = math.hypot(px, py)
-            if r_transit_max is not None and r_transit_max >= ik.r_min and r_transit_max < pick_r:
-                scale = r_transit_max / pick_r
-                app = _solve_transit_pose(ik, (px * scale, py * scale), transit_z, open_pct, wrist_roll_deg, top_limits)
-                lv = _try_solve_ik_within_limits(
-                    ik, (px, py, z_hover), close_pct, wrist_roll_deg, -90.0, top_limits
+    if pre_grasp is not None and descend_wps is not None and grasp is not None:
+        if strict_two_angle:
+            lift_clear = _try_solve_ik_within_limits(
+                ik, (px, py, transit_z), close_pct, wrist_roll_deg, -90.0, top_limits
+            )
+            if lift_clear is None:
+                min_safe_lift = max(z_hover, cup_rim_z + 0.022)
+                if min_safe_lift <= 0.105:
+                    lift_clear = _try_solve_ik_within_limits(
+                        ik, (px, py, min_safe_lift), close_pct, wrist_roll_deg, -90.0, top_limits
+                    )
+            if lift_clear is not None:
+                lift_wps = _build_vertical_z_steps(
+                    ik,
+                    px,
+                    py,
+                    pz,
+                    z_hover,
+                    close_pct,
+                    wrist_roll_deg,
+                    -90.0,
+                    top_limits,
+                    step_m=z_step_m,
+                    final_label="LIFT_VERTICAL",
+                    mid_prefix="LIFT_VERTICAL_STEP",
+                    total_duration_s=0.8,
+                ) or [Waypoint("LIFT_VERTICAL", lift_clear, duration_s=0.8)]
+                pick_stage = [
+                    Waypoint("PRE_GRASP", pre_grasp),
+                    *descend_wps,
+                    Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
+                    *lift_wps,
+                    Waypoint("LIFT_CLEAR", lift_clear, duration_s=0.9),
+                ]
+            else:
+                upright_scale = _solve_upright_transit_scale(ik, (px, py), min(transit_z, 0.108), close_pct, wrist_roll_deg, top_limits)
+                upright_open = _solve_upright_transit_scale(ik, (px, py), min(transit_z, 0.108), open_pct, wrist_roll_deg, top_limits)
+                lv_wps = _build_vertical_z_steps(
+                    ik,
+                    px,
+                    py,
+                    pz,
+                    z_hover,
+                    close_pct,
+                    wrist_roll_deg,
+                    -90.0,
+                    top_limits,
+                    step_m=z_step_m,
+                    final_label="LIFT_VERTICAL",
+                    mid_prefix="LIFT_VERTICAL_STEP",
+                    total_duration_s=0.8,
                 )
-                lc = _solve_transit_pose(ik, (px * scale, py * scale), transit_z, close_pct, wrist_roll_deg, top_limits)
-                if app is not None and lv is not None and lc is not None:
+                if upright_scale is not None and upright_open is not None and lv_wps is not None:
                     pick_stage = [
-                        Waypoint("APPROACH_CLEAR", app, duration_s=1.0),
+                        Waypoint("APPROACH_CLEAR", upright_open[1], duration_s=1.0),
                         Waypoint("PRE_GRASP", pre_grasp),
-                        Waypoint("DESCEND_TO_ITEM", descend, duration_s=0.9),
+                        *descend_wps,
                         Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
-                        Waypoint("LIFT_VERTICAL", lv, duration_s=0.8),
-                        Waypoint("LIFT_CLEAR", lc, duration_s=1.0),
+                        *lv_wps,
+                        Waypoint("LIFT_CLEAR", upright_scale[1], duration_s=1.0),
                     ]
+        else:
+            lift_pick = _solve_transit_pose(ik, (px, py), transit_z, close_pct, wrist_roll_deg, top_limits)
+            if lift_pick is not None:
+                pick_stage = [
+                    Waypoint("PRE_GRASP", pre_grasp),
+                    *descend_wps,
+                    Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
+                    Waypoint("LIFT_CLEAR", lift_pick, duration_s=1.0),
+                ]
+            else:
+                r_transit_max = _max_topdown_radius_at_z(ik, transit_z)
+                pick_r = math.hypot(px, py)
+                if r_transit_max is not None and r_transit_max >= ik.r_min and r_transit_max < pick_r:
+                    scale = r_transit_max / pick_r
+                    app = _solve_transit_pose(ik, (px * scale, py * scale), transit_z, open_pct, wrist_roll_deg, top_limits)
+                    lv = _try_solve_ik_within_limits(
+                        ik, (px, py, z_hover), close_pct, wrist_roll_deg, -90.0, top_limits
+                    )
+                    lc = _solve_transit_pose(ik, (px * scale, py * scale), transit_z, close_pct, wrist_roll_deg, top_limits)
+                    if app is not None and lv is not None and lc is not None:
+                        pick_stage = [
+                            Waypoint("APPROACH_CLEAR", app, duration_s=1.0),
+                            Waypoint("PRE_GRASP", pre_grasp),
+                            *descend_wps,
+                            Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
+                            Waypoint("LIFT_VERTICAL", lv, duration_s=0.8),
+                            Waypoint("LIFT_CLEAR", lc, duration_s=1.0),
+                        ]
 
-    # 2. Auto-fallback to pitched (-85..-25 deg) axial grasp if top-down failed
+    # 2. Auto-fallback to pitched (-20 deg two-angle or legacy sweep) if top-down failed
     if pick_stage is None:
         if not pitched_enabled:
             # Re-run strict top-down calls so callers/tests get exact diagnostic ValueErrors
@@ -647,10 +965,10 @@ def resolve_cup_safe_plan(
             ik, pick_xyz, transit_z, open_pct, close_pct, item_type, pitched_cfg, limits
         )
         if pitched_res is None:
-            min_p = float(pitched_cfg.get("min_pitch_deg", -25.0))
-            ik.solve_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=0.0, pitch_deg=min_p)
+            fail_p = float(fallback_pitch if fallback_pitch is not None else pitched_cfg.get("min_pitch_deg", -25.0))
+            ik.solve_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=0.0, pitch_deg=fail_p)
             raise ValueError(
-                f"Pick target ({px:.3f}, {py:.3f}, {pz:.3f})m exceeds pitched IK limits (min_pitch={min_p:.0f}deg)."
+                f"Pick target ({px:.3f}, {py:.3f}, {pz:.3f})m exceeds pitched IK limits (pitch={fail_p:.0f}deg)."
             )
         pick_pitch_deg, pick_stage = pitched_res
         effective_roll = 0.0

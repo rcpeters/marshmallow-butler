@@ -138,11 +138,12 @@ def _move_above_and_hover(
     z_m: float,
     gripper_pct: float,
     lift_first: bool = True,
+    pitch_deg: float = -90.0,
 ) -> dict[str, float]:
     hover_z = max(z_m + 0.04, ik.min_z + 0.04)
-    target_joints = ik.solve_topdown_ik(x_m, y_m, z_m, gripper_pct=gripper_pct)
+    target_joints = ik.solve_ik(x_m, y_m, z_m, gripper_pct=gripper_pct, pitch_deg=pitch_deg)
     if lift_first:
-        pre_joints = ik.solve_topdown_ik(x_m, y_m, hover_z, gripper_pct=gripper_pct)
+        pre_joints = ik.solve_ik(x_m, y_m, hover_z, gripper_pct=gripper_pct, pitch_deg=pitch_deg)
         arm.move_to_joints(pre_joints, duration_s=1.1)
     arm.move_to_joints(target_joints, duration_s=0.9)
     return target_joints
@@ -466,32 +467,44 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     """Measure wrist camera pinch_uv, pixel-to-gripper axes, and mm/px using two 18mm jogs."""
     ik = SO101Kinematics(cfg["kinematics"])
     cameras = DualCameraRig(cfg["cameras"])
+    pitch_deg = float(getattr(args, "pitch", -90.0))
+    is_pitched_20 = pitch_deg > -89.9
     pre_open_pct = 25.0
-    x0, y0, z_hover = 0.175, 0.0, max(0.055, float(args.z))
+    x0 = 0.300 if is_pitched_20 else 0.175
+    y0 = 0.0
+    z_hover = max(0.062 if is_pitched_20 else 0.055, float(args.z) + (0.030 if is_pitched_20 else 0.0))
     step_m = 0.018
 
-    print("\n=== Wrist Camera Visual-Servo Calibration ===")
+    print(f"\n=== Wrist Camera Visual-Servo Calibration (pitch={pitch_deg:.1f} deg, x={x0:.3f}m) ===")
     with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
         arm.move_home()
         # Lower closed tip (0%) so moving-jaw swing doesn't bias where center is placed
-        _move_above_and_hover(arm, ik, x0, y0, 0.022, gripper_pct=0.0, lift_first=True)
-        input("Place a bright marshmallow/coin directly under the CLOSED gripper tip, then press Enter...")
-        _move_above_and_hover(arm, ik, x0, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False)
+        _move_above_and_hover(arm, ik, x0, y0, 0.022, gripper_pct=0.0, lift_first=True, pitch_deg=pitch_deg)
+        tip_msg = (
+            "Place a contrasting target (colored Lego/cap or dark coin — avoid white on white outer mat) "
+            "directly under the CLOSED gripper tip, then press Enter..."
+            if is_pitched_20
+            else "Place a bright marshmallow/coin directly under the CLOSED gripper tip, then press Enter..."
+        )
+        input(tip_msg)
+        _move_above_and_hover(arm, ik, x0, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         f0 = cameras.capture_wrist()
-        _move_above_and_hover(arm, ik, x0 + step_m, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False)
+        _move_above_and_hover(arm, ik, x0 + step_m, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         fx = cameras.capture_wrist()
-        _move_above_and_hover(arm, ik, x0, y0 + step_m, z_hover, gripper_pct=pre_open_pct, lift_first=False)
+        _move_above_and_hover(arm, ik, x0, y0 + step_m, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
         time.sleep(0.25)
         fy = cameras.capture_wrist()
         arm.move_home()
 
-    # Probe centered on upper/middle tabletop area above foreground jaws if pinch_uv isn't tuned yet
+    # Probe between/just ahead of jaw tips (-20 sees ground lower at v~385; -90 sees it higher at v~150)
     scfg_seed = {
         **(cfg.get("workspace", {}).get("wrist_servo") or {}),
-        "pinch_uv": [320, 150],
-        "roi_radius_px": [220, 140],
+        "pinch_uv": [315, 385] if is_pitched_20 else [320, 150],
+        "roi_radius_px": [135, 95] if is_pitched_20 else [220, 140],
+        "ignore_dark_jaws": is_pitched_20,
+        "lab_contrast_min": 14.0 if is_pitched_20 else float((cfg.get("workspace", {}).get("wrist_servo") or {}).get("lab_contrast_min", 18.0)),
     }
     d0, vis0 = detect_target_in_wrist_frame(f0, {"wrist_servo": scfg_seed})
     cv2.imwrite("data/wrist_calib_ref.jpg", vis0)
@@ -526,8 +539,17 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     v_axis = [round(inv[0][1] / mm_per_px, 3), round(inv[1][1] / mm_per_px, 3)]
     dot = u_axis[0] * v_axis[0] + u_axis[1] * v_axis[1]
 
-    print(f"\nMeasured pinch_uv: {[round(d0.centroid_uv[0]), round(d0.centroid_uv[1])]} (debug -> data/wrist_calib_*.jpg)")
-    print(f"  mm_per_px: {mm_per_px:.4f} | u_axis_to_grip: {u_axis} | v_axis_to_grip: {v_axis} (dot={dot:+.2f})")
+    pinch_xy = [round(d0.centroid_uv[0]), round(d0.centroid_uv[1])]
+    target_section = "workspace.wrist_servo.pitched_20" if is_pitched_20 else "workspace.wrist_servo"
+    print(f"\n=== Paste into config/hardware.yaml under `{target_section}` (debug -> data/wrist_calib_*.jpg) ===")
+    if is_pitched_20:
+        print("  enabled: true")
+        print("  ignore_dark_jaws: true")
+        print("  roi_radius_px: [135, 95]")
+    print(f"  pinch_uv: {pinch_xy}")
+    print(f"  mm_per_px: {mm_per_px:.4f}")
+    print(f"  u_axis_to_grip: {u_axis}")
+    print(f"  v_axis_to_grip: {v_axis}  # dot={dot:+.2f}")
     if not (0.08 <= mm_per_px <= 0.80) or abs(dot) > 0.45:
         print("  WARNING: Scale or orthogonality looks off (check data/wrist_calib_*.jpg); do not apply blindly.")
 
@@ -562,7 +584,13 @@ def main() -> None:
     parser.add_argument(
         "--calibrate-wrist",
         action="store_true",
-        help="Probe two 12mm nudges with the arm to measure wrist camera mm/px and axis signs.",
+        help="Probe two 18mm nudges with the arm to measure wrist camera mm/px and axis signs.",
+    )
+    parser.add_argument(
+        "--pitch",
+        type=float,
+        default=-90.0,
+        help="Wrist pitch angle in degrees for --calibrate-wrist (e.g. -90 or -20; default: -90).",
     )
     parser.add_argument("--dry-run", action="store_true", help="Run without driving physical servos.")
     args = parser.parse_args()

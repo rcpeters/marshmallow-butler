@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +48,27 @@ class ResolvedActionTargets:
     cup_pitch_deg: float = -90.0
     cup_drop_z_m: float = 0.092
     transit_z_m: float = 0.110
+
+
+def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
+    """Return extra Z lift (meters) to offset servo/link droop at extended horizontal reach."""
+    slope = float(kin_cfg.get("radial_sag_m_per_m", 0.0))
+    ref_r = float(kin_cfg.get("sag_ref_r_m", 0.20))
+    if slope <= 0.0:
+        return 0.0
+    return slope * max(0.0, math.hypot(x_m, y_m) - ref_r)
+
+
+def apply_radial_reach_comp_xy(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> tuple[float, float]:
+    """Extend radial XY slightly beyond `sag_ref_r_m` to offset outer-reach link/TPU flex."""
+    slope = float(kin_cfg.get("radial_reach_comp_m_per_m", 0.0))
+    ref_r = float(kin_cfg.get("sag_ref_r_m", 0.20))
+    r = math.hypot(x_m, y_m)
+    if slope <= 0.0 or r <= ref_r or r <= 1e-6:
+        return x_m, y_m
+    dr = slope * (r - ref_r)
+    scale = (r + dr) / r
+    return x_m * scale, y_m * scale
 
 
 def resolve_cup_heights(
@@ -99,8 +121,16 @@ def compute_action_targets(
     gx_p, gy_p, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=0.0)
     gx_c, gy_c, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=0.0)
     px, py, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=z_visual)
+    px_cmd, py_cmd = apply_radial_reach_comp_xy(px, py, kin_cfg)
+    z_pick = z_pick + compute_radial_sag_comp_m(px, py, kin_cfg)
     cup_rim_z, cup_drop_z, transit_z = resolve_cup_heights(action.cup_height_mm, ws)
-    cup_xyz = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=cup_rim_z)
+    cx, cy, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=cup_rim_z)
+    cx_cmd, cy_cmd = apply_radial_reach_comp_xy(cx, cy, kin_cfg)
+    cup_sag = compute_radial_sag_comp_m(cx, cy, kin_cfg)
+    cup_rim_z += cup_sag
+    cup_drop_z += cup_sag
+    transit_z += cup_sag
+    cup_xyz = (cx_cmd, cy_cmd, cup_rim_z)
 
     pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
         calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
@@ -130,7 +160,7 @@ def compute_action_targets(
         close_pct = float(profiles[action.item_type]["close_pct"])
 
     wrist_roll_deg = (
-        compute_wrist_roll_deg(pinch_angle_rad, (px, py), kin_cfg, toy_cfg)
+        compute_wrist_roll_deg(pinch_angle_rad, (px_cmd, py_cmd), kin_cfg, toy_cfg)
         if (mode == "toy" and toy_cfg.get("use_wrist_roll", True))
         else 0.0
     )
@@ -148,7 +178,7 @@ def compute_action_targets(
             }
             plan_res = resolve_cup_safe_plan(
                 ik=SO101Kinematics(kin_cfg),
-                pick_xyz=(px, py, z_pick),
+                pick_xyz=(px_cmd, py_cmd, z_pick),
                 cup_xyz=cup_xyz,
                 item_type=action.item_type,
                 workspace_cfg=effective_ws,
@@ -165,7 +195,7 @@ def compute_action_targets(
             pass
 
     return ResolvedActionTargets(
-        pick_xyz=(px, py, z_pick),
+        pick_xyz=(px_cmd, py_cmd, z_pick),
         cup_xyz=cup_xyz,
         gnd_pick_xy=(gx_p, gy_p),
         gnd_cup_xy=(gx_c, gy_c),

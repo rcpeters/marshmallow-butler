@@ -214,11 +214,16 @@ def test_update_yaml_numeric_keys_preserves_comments(tmp_path: Path) -> None:
 
 
 def test_measure_base_height_from_pose(tmp_path: Path) -> None:
-    from scripts.check_joints import measure_base_height_from_pose
+    from scripts.measure_base_height import (
+        compute_pitch_deg_from_pose,
+        measure_base_height_from_pose,
+        parse_height_trim_command,
+    )
 
     true_kin = {**_sample_kin_cfg(), "base_height_m": 0.1625, "min_z_m": -0.003}
     ik_true = SO101Kinematics(true_kin)
     pose_at_mat = ik_true.solve_topdown_ik(0.18, 0.0, 0.0, gripper_pct=0.0)
+    assert compute_pitch_deg_from_pose(ik_true, pose_at_mat) == pytest.approx(-90.0, abs=1e-6)
 
     # Even when config still holds an older base_height_m, FK difference recovers 0.1625m
     ik_guess = SO101Kinematics({**_sample_kin_cfg(), "base_height_m": 0.125})
@@ -227,7 +232,53 @@ def test_measure_base_height_from_pose(tmp_path: Path) -> None:
     assert fk_x == pytest.approx(0.18, abs=1e-3)
     assert fk_y == pytest.approx(0.0, abs=1e-3)
 
+    assert parse_height_trim_command("u", 0.001) == ("dz", pytest.approx(0.001))
+    assert parse_height_trim_command("n", 0.001) == ("dz", pytest.approx(-0.001))
+    assert parse_height_trim_command("5") == ("step", 0.005)
+    assert parse_height_trim_command("0") == ("step", 0.010)
+    assert parse_height_trim_command("y") == ("save", None)
+
     cfg_file = tmp_path / "hardware.yaml"
     cfg_file.write_text("kinematics:\n  base_height_m: 0.125\nworkspace:\n  cup_rim_z_m: 0.088\n", encoding="utf-8")
     assert update_yaml_numeric_keys(cfg_file, {"base_height_m": measured}, decimals=4, section_header="kinematics")
     assert "base_height_m: 0.1625" in cfg_file.read_text(encoding="utf-8")
+
+
+def test_pid_command_parser_and_eeprom_write_locking() -> None:
+    from unittest.mock import MagicMock
+
+    from scripts.check_joints import parse_pid_command
+    from src.hardware.feetech_bus import (
+        DEFAULT_SO101_MOTOR_IDS,
+        STS_REG_CW_DEAD,
+        STS_REG_I_COEFF,
+        STS_REG_LOCK,
+        STS_REG_P_COEFF,
+        FeetechArmBus,
+    )
+
+    assert parse_pid_command("shoulder_lift 32 32 6 1", DEFAULT_SO101_MOTOR_IDS) == (
+        "set",
+        (2, "shoulder_lift", {"p": 32, "d": 32, "i": 6, "cw_dead": 1, "ccw_dead": 1}),
+    )
+    assert parse_pid_command("2 p=300 i=8 dead=40", DEFAULT_SO101_MOTOR_IDS) == (
+        "set",
+        (2, "shoulder_lift", {"p": 254, "i": 8, "cw_dead": 32, "ccw_dead": 32}),
+    )
+    assert parse_pid_command("hold", DEFAULT_SO101_MOTOR_IDS) == ("hold", (0.300, 0.000, 0.020))
+    assert parse_pid_command("preset firm", DEFAULT_SO101_MOTOR_IDS)[0] == "preset"
+
+    bus = FeetechArmBus("/dev/null")
+    pkt = MagicMock()
+    pkt.write1ByteTxRx.return_value = (0, 0)
+    bus._packet_handler = pkt
+    bus._port_handler = object()
+    bus._comm_success = 0
+
+    bus.write_pid(2, p=32, i=6, cw_dead=1)
+    writes = [(c.args[2], c.args[3]) for c in pkt.write1ByteTxRx.call_args_list]
+    assert writes[0] == (STS_REG_LOCK, 0)
+    assert (STS_REG_P_COEFF, 32) in writes
+    assert (STS_REG_I_COEFF, 6) in writes
+    assert (STS_REG_CW_DEAD, 1) in writes
+    assert writes[-1] == (STS_REG_LOCK, 1)

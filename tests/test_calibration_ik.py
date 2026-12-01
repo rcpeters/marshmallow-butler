@@ -568,3 +568,134 @@ def test_six_aruco_markers_and_occlusion_fallback() -> None:
     px_too_few = {k: px[k] for k in (1, 2, 3)}
     with pytest.raises(RuntimeError, match="at least 4 visible"):
         solve_homography_from_points(px_too_few, markers, (0.0, 0.0, 0.56), 1280, 720)
+
+
+def test_radial_sag_compensation_lifts_far_targets() -> None:
+    from src.skills.pick_planner import compute_action_targets, compute_radial_sag_comp_m
+
+    kin_sag = {
+        **_sample_kin_cfg(),
+        "radial_sag_m_per_m": 0.08,
+        "radial_reach_comp_m_per_m": 0.09,
+        "sag_ref_r_m": 0.20,
+    }
+    assert compute_radial_sag_comp_m(0.15, 0.0, kin_sag) == pytest.approx(0.0)
+    assert compute_radial_sag_comp_m(0.30, 0.0, kin_sag) == pytest.approx(0.008)
+    assert compute_radial_sag_comp_m(0.0, -0.35, kin_sag) == pytest.approx(0.012)
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.0005, 0.35], [-0.0005, 0.0, 0.30], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+    ws = {
+        **_sample_workspace_cfg(),
+        "use_estimated_cup_height": True,
+        "cup_rim_z_m": 0.078,
+        "cup_drop_z_m": 0.106,
+        "transit_z_m": 0.115,
+    }
+    action_far = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 500],  # v=0, u=640 -> x=0.35, y=-0.02 (r ~ 0.35m)
+        pick_box=[0, 480, 30, 520],
+        grasp_p1=[15, 480],
+        grasp_p2=[15, 520],
+        estimated_height_mm=15,
+        cup_point=[300, 1000],
+        cup_height_mm=80,
+    )
+    t_no_sag = compute_action_targets({"kinematics": _sample_kin_cfg(), "workspace": ws}, cal, action_far)
+    t_sag = compute_action_targets({"kinematics": kin_sag, "workspace": ws}, cal, action_far)
+    assert t_sag.pick_xyz[2] > t_no_sag.pick_xyz[2] + 0.010
+    assert math.hypot(t_sag.pick_xyz[0], t_sag.pick_xyz[1]) > math.hypot(t_no_sag.pick_xyz[0], t_no_sag.pick_xyz[1]) + 0.010
+    assert t_sag.cup_drop_z_m > t_no_sag.cup_drop_z_m
+
+
+def test_two_angle_90_or_20_cartesian_z_and_xyz_jog_cli(tmp_path) -> None:
+    from scripts.check_joints import parse_xyz_jog_command, resolve_two_angle_jog_ik
+    from scripts.generate_workspace_print import generate_workspace_pdf
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0405,
+        "base_height_m": 0.1199,
+        "wrist_to_tip_m": 0.170,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    ws_two = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.106,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+    }
+    home = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+
+    # Near pick (-90 deg) & far cup (-20 deg): strictly -90 or -20 with pure Cartesian -Z descent
+    plan_mixed = resolve_cup_safe_plan(
+        ik, (0.20, 0.02, 0.012), (0.24, -0.18, 0.078), "marshmallow", ws_two, home, wrist_roll_deg=25.0
+    )
+    assert plan_mixed.pick_pitch_deg == pytest.approx(-90.0)
+    assert plan_mixed.cup_pitch_deg == pytest.approx(-20.0)
+    assert plan_mixed.wrist_roll_deg == pytest.approx(0.0)
+    descend_wps = [w for w in plan_mixed.waypoints if w.label.startswith("DESCEND_STEP") or w.label == "DESCEND_TO_ITEM"]
+    assert len(descend_wps) >= 2
+    for wp in descend_wps:
+        fx, fy, _ = ik.solve_fk(wp.joints_deg)
+        assert fx == pytest.approx(0.20, abs=1e-4)
+        assert fy == pytest.approx(0.02, abs=1e-4)
+
+    # Far pick (0.34m) & far cup (0.28m): both strictly -20 deg, PRE_GRASP directly over (px, py) with zero XY pullback
+    plan_outer = resolve_cup_safe_plan(
+        ik, (0.34, 0.04, 0.012), (0.24, -0.16, 0.078), "marshmallow", ws_two, home, wrist_roll_deg=30.0
+    )
+    assert plan_outer.pick_pitch_deg == pytest.approx(-20.0)
+    assert plan_outer.cup_pitch_deg == pytest.approx(-20.0)
+    pre_wp = next(w for w in plan_outer.waypoints if w.label == "PRE_GRASP")
+    px_pre, py_pre, pz_pre = ik.solve_fk(pre_wp.joints_deg)
+    assert px_pre == pytest.approx(0.34, abs=1e-4)
+    assert py_pre == pytest.approx(0.04, abs=1e-4)
+    assert pz_pre == pytest.approx(0.062, abs=1e-4)
+
+    # check_joints.py --xyz two-angle solver & 0.001 / 0.005 / 0.010 step parser
+    p_inner, _ = resolve_two_angle_jog_ik(ik, 0.20, 0.0, 0.015, pitch_mode="auto")
+    p_outer, _ = resolve_two_angle_jog_ik(ik, 0.34, 0.0, 0.015, pitch_mode="auto")
+    assert p_inner == pytest.approx(-90.0)
+    assert p_outer == pytest.approx(-20.0)
+    assert parse_xyz_jog_command("1") == ("step", 0.001)
+    assert parse_xyz_jog_command("5") == ("step", 0.005)
+    assert parse_xyz_jog_command("10") == ("step", 0.010)
+    assert parse_xyz_jog_command("w", 0.001) == ("delta", pytest.approx((0.001, 0.0, 0.0)))
+    assert parse_xyz_jog_command("0.260 -0.150 0.015") == ("goto", (0.260, -0.150, 0.015))
+
+    # Mat PDF includes light-grey 10cm x 30deg labeled ticks
+    pdf_ticks = tmp_path / "WORKSPACE_POLAR.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin_cfg, "workspace": ws_two, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=pdf_ticks,
+        grid_rows=3,
+    )
+    raw_pdf = pdf_ticks.read_bytes()
+    assert raw_pdf.startswith(b"%PDF-1.4")
+    # Decompress streams to confirm polar tick text strings are present
+    import re as _re, zlib as _zlib
+    streams = _re.findall(rb"stream\r?\n(.*?)\r?\nendstream", raw_pdf, flags=_re.S)
+    text_blob = b"\n".join(_zlib.decompress(s) for s in streams).decode("latin1", errors="ignore")
+    assert r"20cm: \(0.173,+0.100\)" in text_blob
+    assert "+30deg" in text_blob
+    assert "GREEN: Full -90 Safe" in text_blob
+    assert "PINK: -20 Pitched Pick" in text_blob
+    assert "0.82 0.82 0.82 rg" in text_blob

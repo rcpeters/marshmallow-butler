@@ -35,6 +35,7 @@ from src.skills.wrist_vision import (
     check_pocket_occupied,
     detect_target_in_wrist_frame,
     grip_delta_to_base_xy,
+    resolve_wrist_servo_cfg,
 )
 from src.voice.audio_pipeline import WakeWordDetector, WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
@@ -94,7 +95,13 @@ class DrinkAssistantOrchestrator:
     ) -> tuple[ResolvedActionTargets, list[Waypoint], Any]:
         """Run up to `max_nudge_passes` wrist captures/nudges at PRE_GRASP for closed-loop centering."""
         ws = self.cfg["workspace"]
-        scfg = ws.get("wrist_servo") or {}
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t.cup_xyz[2],
+            "cup_drop_z_m": t.cup_drop_z_m,
+            "transit_z_m": t.transit_z_m,
+        }
+        scfg = resolve_wrist_servo_cfg(ws, pitch_deg=t.pick_pitch_deg)
         if not scfg.get("enabled", False):
             return t, waypoints, None
 
@@ -114,7 +121,12 @@ class DrinkAssistantOrchestrator:
                 logger.debug("Wrist camera capture skipped at PRE_GRASP (%s)", exc)
                 break
 
-            det, vis = detect_target_in_wrist_frame(open_frame, self.cfg)
+            det, vis = detect_target_in_wrist_frame(
+                open_frame,
+                self.cfg,
+                pitch_deg=t_cur.pick_pitch_deg,
+                prefer_bright=(self.mode == "cocoa"),
+            )
             dbg_name = "wrist_servo_debug.jpg" if pass_idx == 0 else "wrist_servo_trim_debug.jpg"
             cv2.imwrite(str(debug_dir / dbg_name), vis)
             if not det.found:
@@ -156,7 +168,7 @@ class DrinkAssistantOrchestrator:
                     pick_xyz=(nx, ny, pz),
                     cup_xyz=t_cur.cup_xyz,
                     item_type=action.item_type,
-                    workspace_cfg=ws,
+                    workspace_cfg=effective_ws,
                     home_pose_deg=self.arm.home_pose_deg,
                     close_pct_override=t_cur.close_pct,
                     open_pct_override=t_cur.open_pct,
@@ -209,13 +221,15 @@ class DrinkAssistantOrchestrator:
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
             return
 
-        run_nudge = t.pick_pitch_deg <= -89.9
+        p20 = scfg.get("pitched_20")
+        has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
+        run_nudge = (t.pick_pitch_deg <= -89.9) or has_pitched_servo
         self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
         if run_nudge:
             t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
         else:
             logger.info(
-                "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): skipping top-down wrist nudge; checking pocket at upright LIFT_CLEAR.",
+                "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): pitched_20 wrist servo disabled; checking pocket at upright LIFT_CLEAR.",
                 t.pick_pitch_deg,
                 t.cup_pitch_deg,
             )
