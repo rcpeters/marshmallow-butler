@@ -321,3 +321,200 @@ def test_cocoa_bright_treat_ignores_green_red_zone_seam() -> None:
     assert det.centroid_uv is not None
     assert abs(det.centroid_uv[0] - cx) <= 8.0
     assert abs(det.centroid_uv[1] - cy) <= 8.0
+
+
+def test_pitched_20_dark_jaws_and_red_seam_do_not_skew_target() -> None:
+    """At -20 deg (ignore_dark_jaws=True, low pinch_uv), 30% black jaw + bottom Red seam must not skew bg_lab or clip target."""
+    from src.skills.wrist_vision import detect_target_in_wrist_frame
+
+    h, w = 480, 640
+    # Light-pink mat printed under indoor AWB + bottom Coral Red strip
+    img = np.full((h, w, 3), (155, 148, 172), dtype=np.uint8)
+    img[440:, :] = (95, 105, 165)
+    # Dark black TPU left jaw & shadow occupying ~30% of the tracking ROI
+    cv2.rectangle(img, (100, 290), (255, 479), (14, 14, 14), -1)
+    # White cylinder shifted +Y into bottom-right quadrant of ROI where _suppress_jaw_corners used to clip
+    cx, cy = 338, 405
+    cv2.circle(img, (cx, cy), 20, (215, 222, 218), -1)
+
+    cfg = {
+        "wrist_servo": {
+            "enabled": True,
+            "ignore_dark_jaws": True,
+            "pinch_uv": [274, 396],
+            "roi_radius_px": [140, 110],
+            "lab_contrast_min": 14.0,
+            "u_axis_to_grip": [0.0, -1.0],
+            "v_axis_to_grip": [-1.0, 0.0],
+        }
+    }
+    for bright in (False, True):
+        det, _ = detect_target_in_wrist_frame(img, cfg, pitch_deg=-90.0, prefer_bright=bright)
+        assert det.found is True
+        assert det.centroid_uv is not None
+        assert abs(det.centroid_uv[0] - cx) <= 6.0
+        assert abs(det.centroid_uv[1] - cy) <= 6.0
+
+
+def test_cocoa_pocket_check_rejects_shiny_empty_tpu_jaws() -> None:
+    """In Cocoa mode (prefer_bright=True), empty grey-lit TPU jaw edges over light grey mat must report EMPTY, while a white marshmallow reports HOLD."""
+    from src.skills.wrist_vision import check_pocket_occupied
+
+    cfg = _sample_wrist_cfg()
+    cfg["wrist_servo"]["pocket_uv"] = [262, 315]
+    cfg["wrist_servo"]["pocket_half_size_px"] = [28, 28]
+
+    # Empty closed dark TPU jaws with a lighter grey specular bevel inside the pocket over ~L=174 mat
+    empty = np.full((480, 640, 3), (170, 175, 170), dtype=np.uint8)
+    cv2.rectangle(empty, (236, 288), (259, 343), (15, 15, 15), -1)
+    cv2.rectangle(empty, (264, 288), (288, 343), (20, 20, 20), -1)
+    cv2.rectangle(empty, (260, 290), (269, 340), (75, 75, 78), -1)  # shiny empty TPU edge
+
+    res_empty, _ = check_pocket_occupied(empty, cfg, prefer_bright=True)
+    assert res_empty.occupied is False
+
+    # Held bright white marshmallow filling the pocket between jaws
+    held = empty.copy()
+    cv2.circle(held, (262, 315), 18, (248, 248, 248), -1)
+    res_held, _ = check_pocket_occupied(held, cfg, prefer_bright=True)
+    assert res_held.occupied is True
+    assert res_held.fill_ratio > res_empty.fill_ratio
+
+    # Held shaded marshmallow (Lab L~85 inside dark closed jaws against lighter L~150 mat above)
+    shaded_held = empty.copy()
+    shaded_held[:290, :] = (145, 145, 150)
+    cv2.circle(shaded_held, (262, 315), 20, (82, 82, 84), -1)
+    res_shaded, _ = check_pocket_occupied(shaded_held, cfg, prefer_bright=True)
+    assert res_shaded.occupied is True
+    assert res_shaded.fill_ratio >= 0.45
+
+    # Held sideways bright marshmallow whose own upper dome fills bg_strip (dbg < 20!) between dark jaws
+    sideways_held = empty.copy()
+    sideways_held[240:290, 234:290] = (140, 140, 145)
+    cv2.circle(sideways_held, (262, 315), 22, (132, 132, 136), -1)
+    res_side, _ = check_pocket_occupied(sideways_held, cfg, prefer_bright=True)
+    assert res_side.occupied is True
+    assert res_side.fill_ratio >= 0.85
+
+
+def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp_path, monkeypatch) -> None:
+    """On empty pocket, retry clears arm home, captures fresh overhead frame to locate moved marshmallow, and aborts instead of pretending to drop if retry still misses."""
+    monkeypatch.setattr("src.main.save_debug_overlay", lambda *args, **kwargs: None)
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.003,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.106,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+
+    centered = _synth_wrist_frame(blob_uv=(320, 320))
+    empty = _synth_wrist_frame(blob_uv=None)
+    held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+
+    # Scenario 1: Attempt 1 misses (empty), overhead relocates to (230, +20mm), Attempt 2 succeeds (held)
+    cams = MagicMock()
+    cams.capture_overhead.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpg"
+    cams.capture_wrist.side_effect = [centered, empty, centered, held]
+
+    relocated_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Found it!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[230, 20],
+                pick_box=[220, 10, 240, 30],
+                grasp_p1=[230, 10],
+                grasp_p2=[230, 30],
+                estimated_height_mm=16,
+                cup_point=[180, 120],
+            )
+        ],
+    )
+    brain = MagicMock()
+    brain.plan_task.return_value = relocated_plan
+
+    arm = MagicMock()
+    arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    arm.execute_waypoints.return_value = None
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    initial_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[200, 0],
+                pick_box=[190, 0, 210, 20],
+                grasp_p1=[200, 0],
+                grasp_p2=[200, 15],
+                estimated_height_mm=16,
+                cup_point=[180, 120],
+            )
+        ],
+    )
+    assert orch._execute_plan(initial_plan, frame=None, request_text="marshmallow") is True
+    assert arm.move_home.call_count == 1
+    assert cams.capture_overhead.call_count == 1
+    assert brain.plan_task.call_count == 1
+
+    # Scenario 2: Overhead relocates, Attempt 2 STILL empty -> aborts without running cup drop waypoints
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+    cams2.encode_jpeg.return_value = b"jpg"
+    cams2.capture_wrist.side_effect = [centered, empty, centered, empty]
+    arm2 = MagicMock()
+    arm2.home_pose_deg = dict(arm.home_pose_deg)
+    arm2.execute_waypoints.return_value = None
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    assert orch2._execute_plan(initial_plan, frame=None, request_text="marshmallow") is False
+    executed_labels = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert "TRANSIT_OVER_CUP" not in executed_labels
+    assert "RELEASE_IN_CUP" not in executed_labels

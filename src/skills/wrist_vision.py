@@ -120,8 +120,18 @@ def detect_target_in_wrist_frame(
         return WristTargetDetection(False, None, (0.0, 0.0), 0.0, "empty_roi"), vis
 
     lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
-    # Full-ROI median tracks dominant tabletop mat color even if one corner grazes a mat edge
-    bg_lab = np.median(lab.reshape(-1, 3), axis=0)
+    ignore_dark = bool(scfg.get("ignore_dark_jaws", False))
+    jaw_dark_l = float(scfg.get("jaw_dark_l_max", 55.0))
+    use_bright = prefer_bright or bool(scfg.get("prefer_bright_target", False))
+    # Exclude dark TPU jaws/shadows from background median when bright/non-dark background dominates
+    if ignore_dark or use_bright:
+        non_dark = lab[lab[..., 0] >= jaw_dark_l]
+        if len(non_dark) >= int(0.35 * lab.shape[0] * lab.shape[1]):
+            bg_lab = np.median(non_dark, axis=0)
+        else:
+            bg_lab = np.median(lab.reshape(-1, 3), axis=0)
+    else:
+        bg_lab = np.median(lab.reshape(-1, 3), axis=0)
     diff = lab - bg_lab
     chroma_dist = np.sqrt(diff[..., 1] ** 2 + diff[..., 2] ** 2)
     dist = np.sqrt(diff[..., 0] ** 2 + 1.4 * (diff[..., 1] ** 2 + diff[..., 2] ** 2))
@@ -129,9 +139,9 @@ def detect_target_in_wrist_frame(
     shadow_l_max = float(scfg.get("shadow_dark_l_min", 55.0))
     is_shadow = (diff[..., 0] < -8.0) & (chroma_dist < 14.0) & (lab[..., 0] > shadow_l_max)
     dist = np.where(is_shadow, 0.0, dist)
-    if bool(scfg.get("ignore_dark_jaws", False)):
-        dist = np.where(lab[..., 0] < float(scfg.get("jaw_dark_l_max", 55.0)), 0.0, dist)
-    if prefer_bright or bool(scfg.get("prefer_bright_target", False)):
+    if ignore_dark:
+        dist = np.where(lab[..., 0] < jaw_dark_l, 0.0, dist)
+    if use_bright:
         # In Cocoa Mode on a saturated Green/Red/Pink mat, suppress colored mat seams & darker background pixels
         chroma_neutral = np.sqrt((lab[..., 1] - 128.0) ** 2 + (lab[..., 2] - 128.0) ** 2)
         bg_l = float(bg_lab[0])
@@ -146,7 +156,8 @@ def detect_target_in_wrist_frame(
     mask = np.where(norm_u8 >= effective, 255, 0).astype(np.uint8)
 
     rh, rw = mask.shape
-    _suppress_jaw_corners(mask, pinch_u - x0, rh, rw)
+    if not ignore_dark:
+        _suppress_jaw_corners(mask, pinch_u - x0, rh, rw)
 
     kernel = np.ones((3, 3), dtype=np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
@@ -212,6 +223,7 @@ def check_pocket_occupied(
     cfg_or_ws: dict[str, Any],
     reference_open_bgr: np.ndarray | None = None,
     pitch_deg: float = -90.0,
+    prefer_bright: bool = False,
 ) -> tuple[WristGripCheck, np.ndarray]:
     """Check locally whether an object fills the central jaw-tip pocket after grasping."""
     scfg = resolve_wrist_servo_cfg(cfg_or_ws, pitch_deg=pitch_deg)
@@ -248,13 +260,38 @@ def check_pocket_occupied(
 
     # Exclude dark TPU outer edge strips while keeping central object fill
     l_chan = pocket_lab[..., 0]
-    center_w = max(8, int(pocket.shape[1] * 0.55))
-    cx0 = (pocket.shape[1] - center_w) // 2
-    center_fg = fg_mask[:, cx0 : cx0 + center_w]
-    center_non_jaw = l_chan[:, cx0 : cx0 + center_w] > float(scfg.get("jaw_dark_l_max", 45.0))
-    fill_ratio = float(np.mean(center_fg & center_non_jaw))
-
     thresh = float(scfg.get("pocket_fill_threshold", 0.14))
+    if prefer_bright or bool(scfg.get("prefer_bright_target", False)):
+        # In Cocoa Mode, examine the inner pocket core (avoiding the top open-tip mat sliver):
+        # an empty closed pocket is dark TPU (L<55) with at most narrow edge glare, whereas a held
+        # white marshmallow fills the gap solidly even when shaded (L~65-125).
+        ph_i, pw_i = pocket.shape[:2]
+        lw_i = max(1, int(pw_i * 0.25))
+        rw_i0 = min(pw_i - 1, int(pw_i * 0.75))
+        outer_dark = 0.5 * (
+            float(np.mean(pocket_lab[:, :lw_i, 0] < 60.0))
+            + float(np.mean(pocket_lab[:, rw_i0:, 0] < 60.0))
+        )
+        r0, r1 = int(ph_i * 0.20), max(int(ph_i * 0.20) + 4, int(ph_i * 0.90))
+        c0, c1 = int(pw_i * 0.28), max(int(pw_i * 0.28) + 4, int(pw_i * 0.72))
+        core = pocket_lab[r0:r1, c0:c1, :]
+        core_l = core[..., 0]
+        chroma_c = np.sqrt((core[..., 1] - 128.0) ** 2 + (core[..., 2] - 128.0) ** 2)
+        if outer_dark >= 0.25:
+            # Closed dark TPU pads flank the pocket: do not let bg_strip subtract a tall/sideways treat from itself
+            core_fg = np.ones(core_l.shape, dtype=bool)
+        else:
+            core_fg = fg_mask[r0:r1, c0:c1] | ((core_l >= 195.0) & (chroma_c <= 20.0))
+        min_fill_l = float(scfg.get("pocket_shaded_l_min", 62.0))
+        fill_ratio = float(np.mean(core_fg & (core_l >= min_fill_l) & (chroma_c <= 30.0)))
+        thresh = max(thresh, 0.45)
+    else:
+        center_w = max(8, int(pocket.shape[1] * 0.55))
+        cx0 = (pocket.shape[1] - center_w) // 2
+        center_fg = fg_mask[:, cx0 : cx0 + center_w]
+        center_non_jaw = l_chan[:, cx0 : cx0 + center_w] > float(scfg.get("jaw_dark_l_max", 45.0))
+        fill_ratio = float(np.mean(center_fg & center_non_jaw))
+
     occupied = fill_ratio >= thresh
     color = (0, 220, 0) if occupied else (0, 0, 255)
     cv2.rectangle(vis, (x0, y0), (x1, y1), color, 2)

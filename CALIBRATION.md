@@ -32,12 +32,12 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   This creates `data/WORKSPACE_PRINT.pdf` (`3x3 = 9` Landscape 8.5×11 sheets) with ArUco IDs `1–6` and labeled `10 cm × 30°` polar ticks.
 - [ ] **1.2 Print at `100%` (Actual Size — no "Fit to Page") and tape seams**
   - Verify the **`10.0 cm SCALE CHECK`** ruler on sheet `R3C2` measures **exact `10.0 cm`**.
-  - Tape outside the Green/Red/Pink zones with matte tape so overhead/wrist cameras don't see glare.
+  - Tape outside the Green/Red/Pink zones (over the neutral grey margins) with matte tape so overhead/wrist cameras don't see glare.
 - [ ] **1.3 Align SO-101 base footprint to `(0, 0)`**
   - Align the robot base onto the **1:1 CAD foot outline** with the **Motor 1 (`shoulder_pan`) horn** centered on `(0, 0)` and pointing `+X` along the `0deg` ray.
 - [ ] **1.4 Measure overhead camera lens position `(X, Y, Z)` in base frame**
   - Measure where the overhead camera **lens** sits in 3D space relative to Motor 1 horn `(0, 0, 0)` on the mat (`+X` forward, `+Y` left, `+Z` up — tilt/pointing angle does *not* change this).
-  - Set `aruco.camera_position_m` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml#L179).
+  - Set `aruco.camera_position_m` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml#L187).
 
 ---
 
@@ -65,6 +65,11 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   docker compose run --rm robot-tools python3 scripts/check_joints.py --capture-home
   ```
   Fold the arm clear of the overhead camera view (back-left) and confirm updating `arm.home_pose_deg`.
+- [ ] **2.5 *(Optional)* Check STS3215 EEPROM PID gains & hold stiffness**
+  ```bash
+  docker compose run --rm robot-tools python3 scripts/check_joints.py --pid
+  ```
+  Inspect supply voltage, temperature, and P/D/I/deadband registers (or apply `preset firm` if lift/elbow joints lag under extension).
 
 ---
 
@@ -151,8 +156,8 @@ Use the micro-jog CLI (`0.001` m default step; `1`/`5`/`10` toggles `0.001 / 0.0
 
 ## Step 8 — Cup Height & End-to-End Verification
 
-- [ ] **8.1 Measure your default cup rim height (`cup_rim_z_m`)**
-  Measure cup rim height from the mat in meters (e.g. `0.078`), update `workspace.cup_rim_z_m` as fallback, and verify `cup_drop_clearance_m` (`0.028` m) and `cup_transit_clearance_m` (`0.035` m).
+- [ ] **8.1 Check default fallback cup rim height & dynamic cup height clearances**
+  Gemini estimates `cup_height_mm` dynamically for parallax + transit; measure your fallback cup rim height in meters (e.g. `0.078`), update `workspace.cup_rim_z_m`, and verify `cup_drop_clearance_m` (`0.028` m) and `cup_transit_clearance_m` (`0.035` m).
 - [ ] **8.2 Dry/pre-grasp Gemini pointing check**
   ```bash
   docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp

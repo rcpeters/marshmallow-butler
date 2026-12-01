@@ -41,8 +41,9 @@ Use `--toy-mode` to start in Toy Mode, `--no-verify` to skip the post-drop check
 
 ## Deep Docs & Guides
 
-- **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, schemas, and phased setup
+- **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, two-angle `-90°` / `-20°` IK flow, schemas, and phased setup
+- **[CALIBRATION.md](CALIBRATION.md):** Step-by-step zero-to-production calibration checklist (servo wrap audit, `measure_base_height.py`, 6-marker mat, `--xyz` micro-jog, and `-90°`/`-20°` wrist servo)
 - **[CAMERASETUP.md](CAMERASETUP.md):** Practical overhead/wrist camera placement, `15°` tilt height/FOV guidelines, lighting, and `by-id` pinning
-- **[UTILITIES.md](UTILITIES.md):** Servo/arm calibration, gripper tactile tuning, ArUco mat alignment, and device pinning
+- **[UTILITIES.md](UTILITIES.md):** Servo/arm calibration, `--pid` EEPROM tuning, `--xyz` micro-jog, gripper tactile tuning, ArUco mat alignment, and device pinning
 - **[config/hardware.yaml](config/hardware.yaml):** Link geometry, home pose, gripper profiles, and voice/ALSA settings
 - **[requirements.txt](requirements.txt):** Python runtime and test dependencies

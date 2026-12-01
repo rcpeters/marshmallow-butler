@@ -472,8 +472,15 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     pre_open_pct = 25.0
     x0 = 0.300 if is_pitched_20 else 0.175
     y0 = 0.0
-    z_hover = max(0.062 if is_pitched_20 else 0.055, float(args.z) + (0.030 if is_pitched_20 else 0.0))
-    step_m = 0.018
+    ws = cfg.get("workspace") or {}
+    pick_z_marsh = float((ws.get("item_pick_z_m") or {}).get("marshmallow", 0.005))
+    pre_off = (
+        float((ws.get("pitched_reach") or {}).get("approach_up_m", 0.050))
+        if is_pitched_20
+        else float(ws.get("pre_grasp_offset_m", 0.050))
+    )
+    z_hover = round(pick_z_marsh + pre_off, 4)
+    step_m = 0.014 if is_pitched_20 else 0.018
 
     print(f"\n=== Wrist Camera Visual-Servo Calibration (pitch={pitch_deg:.1f} deg, x={x0:.3f}m) ===")
     with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
@@ -481,10 +488,10 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
         # Lower closed tip (0%) so moving-jaw swing doesn't bias where center is placed
         _move_above_and_hover(arm, ik, x0, y0, 0.022, gripper_pct=0.0, lift_first=True, pitch_deg=pitch_deg)
         tip_msg = (
-            "Place a contrasting target (colored Lego/cap or dark coin — avoid white on white outer mat) "
+            "Place a matte white cylinder/marshmallow (or bright contrasting block) "
             "directly under the CLOSED gripper tip, then press Enter..."
             if is_pitched_20
-            else "Place a bright marshmallow/coin directly under the CLOSED gripper tip, then press Enter..."
+            else "Place a bright marshmallow/cylinder directly under the CLOSED gripper tip, then press Enter..."
         )
         input(tip_msg)
         _move_above_and_hover(arm, ik, x0, y0, z_hover, gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
@@ -512,7 +519,7 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
         raise RuntimeError(f"Wrist calibration failed to find target in base frame: {d0.reason}")
 
     # Track the same object tightly around d0 across the X and Y nudges
-    track_cfg = {"wrist_servo": {**scfg_seed, "pinch_uv": list(d0.centroid_uv), "roi_radius_px": [110, 100]}}
+    track_cfg = {"wrist_servo": {**scfg_seed, "pinch_uv": list(d0.centroid_uv), "roi_radius_px": [140, 110]}}
     dx, visx = detect_target_in_wrist_frame(fx, track_cfg)
     dy, visy = detect_target_in_wrist_frame(fy, track_cfg)
     cv2.imwrite("data/wrist_calib_x.jpg", visx)
