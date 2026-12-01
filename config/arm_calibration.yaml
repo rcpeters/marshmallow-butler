@@ -1,0 +1,32 @@
+robot_id: so101_follower_main
+joints:
+  shoulder_pan:
+    motor_id: 1
+    zero_tick: 2108
+    min_tick: 779
+    max_tick: 3483
+  shoulder_lift:
+    motor_id: 2
+    zero_tick: 2117
+    min_tick: 890
+    max_tick: 3344
+  elbow_flex:
+    motor_id: 3
+    zero_tick: 1094
+    min_tick: 857
+    max_tick: 3148
+  wrist_flex:
+    motor_id: 4
+    zero_tick: 1973
+    min_tick: 778
+    max_tick: 3224
+  wrist_roll:
+    motor_id: 5
+    zero_tick: 1079
+    min_tick: 157
+    max_tick: 4059
+  gripper:
+    motor_id: 6
+    zero_tick: 2260
+    min_tick: 2005
+    max_tick: 3500

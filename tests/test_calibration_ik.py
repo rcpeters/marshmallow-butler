@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -17,10 +19,12 @@ from src.skills.calibration import (
     solve_homography_from_points,
 )
 from src.skills.ik_controller import (
+    DEFAULT_JOINT_LIMITS_DEG,
     SO101Kinematics,
     build_cup_safe_waypoints,
     compute_close_pct_for_width,
     compute_wrist_roll_deg,
+    resolve_cup_safe_plan,
 )
 from src.voice.gatekeeper import parse_gatekeeper_json
 
@@ -413,3 +417,450 @@ def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
     assert pdf_bytes.startswith(b"%PDF-1.4")
     assert b"/Count 6" in pdf_bytes
     assert b"/M1 " in pdf_bytes and b"/M4 " in pdf_bytes
+
+
+def test_solve_ik_pitched_fk_roundtrip_and_auto_pitch_fallback(tmp_path) -> None:
+    from scripts.generate_workspace_print import compute_pitched_reach_polygon, generate_workspace_pdf
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "base_height_m": 0.1199,
+        "shoulder_offset_x_m": 0.0405,
+        "wrist_to_tip_m": 0.170,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.003,
+        "joint_signs": {"shoulder_pan": -1.0, "wrist_roll": -1.0},
+        "joint_offsets_deg": {"shoulder_pan": -9.1},
+    }
+    ik = SO101Kinematics(kin_cfg)
+    for target, pitch in (
+        ((0.20, 0.04, 0.015), -90.0),
+        ((0.36, 0.04, 0.015), -45.0),
+        ((0.36, 0.04, 0.015), -30.0),
+    ):
+        j = ik.solve_ik(*target, gripper_pct=25.0, pitch_deg=pitch)
+        assert ik.solve_fk(j) == pytest.approx(target, abs=1e-6)
+
+    ws_cfg = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "pitched_reach": {
+            "enabled": True,
+            "min_pitch_deg": -25.0,
+            "cup_min_pitch_deg": -35.0,
+            "min_wrist_z_m": 0.055,
+            "approach_back_m": 0.045,
+            "approach_up_m": 0.025,
+        },
+    }
+    home = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+
+    # Inside top-down reach: stays at -90 deg and honors requested wrist_roll
+    plan_near = resolve_cup_safe_plan(
+        ik, (0.20, 0.02, 0.005), (0.14, -0.12, 0.088), "marshmallow", ws_cfg, home, wrist_roll_deg=35.0
+    )
+    assert plan_near.pick_pitch_deg == pytest.approx(-90.0)
+    assert plan_near.cup_pitch_deg == pytest.approx(-90.0)
+    assert plan_near.wrist_roll_deg == pytest.approx(35.0)
+
+    # Far pick (r=0.362m) AND far cup (r=0.295m): both fall back to valid pitched reach with wrist_roll=0
+    plan_far = resolve_cup_safe_plan(
+        ik, (0.36, 0.04, 0.005), (0.26, -0.14, 0.088), "rigid_object", ws_cfg, home, wrist_roll_deg=42.0
+    )
+    assert -85.0 <= plan_far.pick_pitch_deg <= -25.0
+    assert -85.0 <= plan_far.cup_pitch_deg <= -35.0
+    assert plan_far.wrist_roll_deg == pytest.approx(0.0)
+    for wp in plan_far.waypoints:
+        for joint, (lo, hi) in DEFAULT_JOINT_LIMITS_DEG.items():
+            assert lo - 1e-6 <= wp.joints_deg[joint] <= hi + 1e-6
+
+    pre_wp = next(w for w in plan_far.waypoints if w.label == "PRE_GRASP")
+    px_pre, py_pre, pz_pre = ik.solve_fk(pre_wp.joints_deg)
+    assert math.hypot(px_pre, py_pre) < math.hypot(0.36, 0.04)
+    assert pz_pre > 0.005
+
+    pitched_poly = compute_pitched_reach_polygon(kin_cfg, ws_cfg, z_m=0.0)
+    assert max(p[0] for p in pitched_poly) > 0.39
+    pdf_pitched = tmp_path / "WORKSPACE_PITCHED_9.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin_cfg, "workspace": ws_cfg, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=pdf_pitched,
+        grid_rows=3,
+    )
+    assert pdf_pitched.read_bytes().startswith(b"%PDF-1.4")
+    assert b"/Count 9" in pdf_pitched.read_bytes()
+
+
+def test_dynamic_cup_height_parallax_and_clearances() -> None:
+    from src.skills.pick_planner import compute_action_targets, resolve_cup_heights
+
+    ws = {
+        **_sample_workspace_cfg(),
+        "use_estimated_cup_height": True,
+        "cup_rim_z_m": 0.078,
+        "cup_drop_z_m": 0.092,
+        "transit_z_m": 0.110,
+    }
+    assert resolve_cup_heights(None, ws) == pytest.approx((0.078, 0.092, 0.110))
+
+    rim_tall, drop_tall, transit_tall = resolve_cup_heights(125, ws)
+    assert rim_tall == pytest.approx(0.125)
+    assert drop_tall == pytest.approx(0.139)
+    assert transit_tall == pytest.approx(0.147)
+
+    cal = MatCalibration(
+        homography=np.array([[0.0005, 0.0, 0.0], [0.0, -0.0005, 0.3], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+    cfg = {"kinematics": _sample_kin_cfg(), "workspace": ws}
+
+    base_kwargs = dict(
+        item_type="marshmallow",
+        pick_point=[500, 400],
+        pick_box=[480, 380, 520, 420],
+        grasp_p1=[500, 380],
+        grasp_p2=[500, 420],
+        estimated_height_mm=15,
+        cup_point=[300, 700],
+    )
+    t_short = compute_action_targets(cfg, cal, PickDropAction(**base_kwargs, cup_height_mm=60))
+    t_tall = compute_action_targets(cfg, cal, PickDropAction(**base_kwargs, cup_height_mm=120))
+
+    assert t_short.cup_xyz[2] == pytest.approx(0.060)
+    assert t_short.cup_drop_z_m == pytest.approx(0.074)
+    assert t_short.transit_z_m == pytest.approx(0.110)
+
+    assert t_tall.cup_xyz[2] == pytest.approx(0.120)
+    assert t_tall.cup_drop_z_m == pytest.approx(0.134)
+    assert t_tall.transit_z_m == pytest.approx(0.142)
+
+    # Taller cup pulls cup_xyz radially closer to camera nadir (0, 0)
+    assert math.hypot(t_tall.cup_xyz[0], t_tall.cup_xyz[1]) < math.hypot(
+        t_short.cup_xyz[0], t_short.cup_xyz[1]
+    )
+
+
+def test_six_aruco_markers_and_occlusion_fallback() -> None:
+    markers = {
+        1: [0.04, 0.30],
+        2: [0.04, -0.30],
+        3: [0.40, 0.22],
+        4: [0.40, -0.22],
+        5: [0.26, 0.34],
+        6: [0.26, -0.34],
+    }
+    px = {mid: (640.0 - my * 1000.0, 500.0 - mx * 1000.0) for mid, (mx, my) in markers.items()}
+    cal6 = solve_homography_from_points(px, markers, (0.0, 0.0, 0.56), 1280, 720)
+    assert cal6.reprojection_error_m < 1e-6
+
+    # Occluding 1 of 6 markers (5 visible) still succeeds cleanly
+    px_occluded = {k: v for k, v in px.items() if k != 6}
+    cal5 = solve_homography_from_points(px_occluded, markers, (0.0, 0.0, 0.56), 1280, 720)
+    assert cal5.reprojection_error_m < 1e-6
+
+    # Less than 4 visible raises RuntimeError
+    px_too_few = {k: px[k] for k in (1, 2, 3)}
+    with pytest.raises(RuntimeError, match="at least 4 visible"):
+        solve_homography_from_points(px_too_few, markers, (0.0, 0.0, 0.56), 1280, 720)
+
+
+def test_radial_sag_compensation_lifts_far_targets() -> None:
+    from src.skills.pick_planner import compute_action_targets, compute_radial_sag_comp_m
+
+    kin_sag = {
+        **_sample_kin_cfg(),
+        "radial_sag_m_per_m": 0.08,
+        "radial_reach_comp_m_per_m": 0.09,
+        "sag_ref_r_m": 0.20,
+    }
+    assert compute_radial_sag_comp_m(0.15, 0.0, kin_sag) == pytest.approx(0.0)
+    assert compute_radial_sag_comp_m(0.30, 0.0, kin_sag) == pytest.approx(0.008)
+    assert compute_radial_sag_comp_m(0.0, -0.35, kin_sag) == pytest.approx(0.012)
+
+    kin_signed = {**kin_sag, "radial_sag_inner_m_per_m": 0.075}
+    assert compute_radial_sag_comp_m(0.12, 0.0, kin_signed) == pytest.approx(-0.006)
+    assert compute_radial_sag_comp_m(0.20, 0.0, kin_signed) == pytest.approx(0.0)
+    assert compute_radial_sag_comp_m(0.30, 0.0, kin_signed) == pytest.approx(0.008)
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.0005, 0.35], [-0.0005, 0.0, 0.30], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+    ws = {
+        **_sample_workspace_cfg(),
+        "use_estimated_cup_height": True,
+        "cup_rim_z_m": 0.078,
+        "cup_drop_z_m": 0.106,
+        "transit_z_m": 0.115,
+    }
+    action_far = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 500],  # v=0, u=640 -> x=0.35, y=-0.02 (r ~ 0.35m)
+        pick_box=[0, 480, 30, 520],
+        grasp_p1=[15, 480],
+        grasp_p2=[15, 520],
+        estimated_height_mm=15,
+        cup_point=[300, 1000],
+        cup_height_mm=80,
+    )
+    t_no_sag = compute_action_targets({"kinematics": _sample_kin_cfg(), "workspace": ws}, cal, action_far)
+    t_sag = compute_action_targets({"kinematics": kin_sag, "workspace": ws}, cal, action_far)
+    assert t_sag.pick_xyz[2] > t_no_sag.pick_xyz[2] + 0.010
+    assert math.hypot(t_sag.pick_xyz[0], t_sag.pick_xyz[1]) > math.hypot(t_no_sag.pick_xyz[0], t_no_sag.pick_xyz[1]) + 0.010
+    assert t_sag.cup_drop_z_m > t_no_sag.cup_drop_z_m
+
+
+def test_two_angle_90_or_20_cartesian_z_and_xyz_jog_cli(tmp_path) -> None:
+    from scripts.check_joints import parse_xyz_jog_command, resolve_two_angle_jog_ik
+    from scripts.generate_workspace_print import generate_workspace_pdf
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0405,
+        "base_height_m": 0.1199,
+        "wrist_to_tip_m": 0.170,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    ws_two = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.106,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+    }
+    home = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+
+    # Near pick (-90 deg) & far cup (-20 deg): strictly -90 or -20 with pure Cartesian -Z descent
+    plan_mixed = resolve_cup_safe_plan(
+        ik, (0.20, 0.02, 0.012), (0.24, -0.18, 0.078), "marshmallow", ws_two, home, wrist_roll_deg=25.0
+    )
+    assert plan_mixed.pick_pitch_deg == pytest.approx(-90.0)
+    assert plan_mixed.cup_pitch_deg == pytest.approx(-20.0)
+    assert plan_mixed.wrist_roll_deg == pytest.approx(0.0)
+    descend_wps = [w for w in plan_mixed.waypoints if w.label.startswith("DESCEND_STEP") or w.label == "DESCEND_TO_ITEM"]
+    assert len(descend_wps) >= 2
+    for wp in descend_wps:
+        fx, fy, _ = ik.solve_fk(wp.joints_deg)
+        assert fx == pytest.approx(0.20, abs=1e-4)
+        assert fy == pytest.approx(0.02, abs=1e-4)
+
+    # Far pick (0.34m) & far cup (0.28m): both strictly -20 deg, PRE_GRASP directly over (px, py) with zero XY pullback
+    plan_outer = resolve_cup_safe_plan(
+        ik, (0.34, 0.04, 0.012), (0.24, -0.16, 0.078), "marshmallow", ws_two, home, wrist_roll_deg=30.0
+    )
+    assert plan_outer.pick_pitch_deg == pytest.approx(-20.0)
+    assert plan_outer.cup_pitch_deg == pytest.approx(-20.0)
+    pre_wp = next(w for w in plan_outer.waypoints if w.label == "PRE_GRASP")
+    px_pre, py_pre, pz_pre = ik.solve_fk(pre_wp.joints_deg)
+    assert px_pre == pytest.approx(0.34, abs=1e-4)
+    assert py_pre == pytest.approx(0.04, abs=1e-4)
+    assert pz_pre == pytest.approx(0.062, abs=1e-4)
+
+    # check_joints.py --xyz two-angle solver & 0.001 / 0.005 / 0.010 step parser
+    p_inner, _ = resolve_two_angle_jog_ik(ik, 0.20, 0.0, 0.015, pitch_mode="auto")
+    p_outer, _ = resolve_two_angle_jog_ik(ik, 0.34, 0.0, 0.015, pitch_mode="auto")
+    assert p_inner == pytest.approx(-90.0)
+    assert p_outer == pytest.approx(-20.0)
+    assert parse_xyz_jog_command("1") == ("step", 0.001)
+    assert parse_xyz_jog_command("5") == ("step", 0.005)
+    assert parse_xyz_jog_command("10") == ("step", 0.010)
+    assert parse_xyz_jog_command("w", 0.001) == ("delta", pytest.approx((0.001, 0.0, 0.0)))
+    assert parse_xyz_jog_command("0.260 -0.150 0.015") == ("goto", (0.260, -0.150, 0.015))
+
+    # Mat PDF includes light-grey 10cm x 30deg labeled ticks
+    pdf_ticks = tmp_path / "WORKSPACE_POLAR.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin_cfg, "workspace": ws_two, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=pdf_ticks,
+        grid_rows=3,
+    )
+    raw_pdf = pdf_ticks.read_bytes()
+    assert raw_pdf.startswith(b"%PDF-1.4")
+    # Decompress streams to confirm polar tick text strings are present
+    import re as _re, zlib as _zlib
+    streams = _re.findall(rb"stream\r?\n(.*?)\r?\nendstream", raw_pdf, flags=_re.S)
+    text_blob = b"\n".join(_zlib.decompress(s) for s in streams).decode("latin1", errors="ignore")
+    assert r"20cm: \(0.173,+0.100\)" in text_blob
+    assert "+30deg" in text_blob
+    assert "GREEN: Full -90 Safe" in text_blob
+    assert "PINK: -20 Pitched Pick" in text_blob
+    assert "0.82 0.82 0.82 rg" in text_blob
+
+
+def test_six_marker_barrel_distortion_auto_fit(tmp_path) -> None:
+    """6-marker homography automatically fits radial k1 to remove wide-angle barrel bow in workspace center."""
+    import cv2
+    from src.skills.calibration import MatCalibration, solve_homography_from_points
+
+    w, h = 1280, 720
+    f = 950.0
+    cx, cy = w * 0.5, h * 0.5
+    k1_true = -0.24
+
+    def world_to_distorted_px(x_m: float, y_m: float) -> tuple[float, float]:
+        # Simple overhead perspective (table z=0 at Z_cam=0.58m ahead of camera (0.20, 0.0)) + barrel k1
+        z_cam = 0.58
+        xn = (-y_m) / z_cam
+        yn = (0.20 - x_m) / z_cam
+        r2 = xn * xn + yn * yn
+        factor = 1.0 + k1_true * r2
+        return (cx + f * xn * factor, cy + f * yn * factor)
+
+    markers = {
+        1: (0.04, 0.30),
+        2: (0.04, -0.30),
+        3: (0.40, 0.22),
+        4: (0.40, -0.22),
+        5: (0.26, 0.34),
+        6: (0.26, -0.34),
+    }
+    detected = {mid: world_to_distorted_px(*xy) for mid, xy in markers.items()}
+    cal = solve_homography_from_points(detected, markers, (0.0, 0.0, 0.56), w, h)
+    assert cal.lens_k1 < -0.15
+    assert cal.reprojection_error_m < 0.001
+
+    # Round-trip save/load & verify interior point (0.100, -0.173) maps accurately (< 2mm)
+    cal_path = tmp_path / "cal.yaml"
+    cal.save(cal_path)
+    loaded = MatCalibration.load(cal_path)
+    u_test, v_test = world_to_distorted_px(0.100, -0.173)
+    wx, wy, _ = loaded.pixel_to_base_xyz(u_test, v_test, z_target_m=0.0)
+    assert wx == pytest.approx(0.100, abs=0.002)
+    assert wy == pytest.approx(-0.173, abs=0.002)
+
+
+def test_locate_marshmallow_xyz_debug_helper() -> None:
+    """scripts/locate_marshmallow.py projects Gemini's [y, x] through MatCalibration without moving the arm."""
+    from unittest.mock import MagicMock
+    from scripts.locate_marshmallow import locate_marshmallow_xyz
+    from src.brain.gemini_hydrogen import LocateItemResponse
+    from src.skills.calibration import MatCalibration
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    brain = MagicMock()
+    brain.locate_item.return_value = LocateItemResponse(found=True, pick_point=[173, 100], reason="center")
+    cams = MagicMock()
+    cams.encode_jpeg.return_value = b"jpg"
+    cfg = {
+        "brain": {"plan_jpeg_quality": 78, "plan_image_max_width": 800},
+        "workspace": {"item_pick_z_m": {"marshmallow": 0.003}, "item_point_z_m": {"marshmallow": 0.012}},
+        "kinematics": {"radial_sag_m_per_m": 0.058, "radial_reach_comp_m_per_m": 0.015, "sag_ref_r_m": 0.20},
+    }
+    res = locate_marshmallow_xyz(cfg, cal, brain, cams, np.zeros((1000, 1000, 3), dtype=np.uint8))
+    assert res["found"] is True
+    scale = 1.0 - 0.012 / 0.56
+    assert res["xyz"] == pytest.approx((0.100 * scale, -0.173 * scale, 0.003), abs=1e-4)
+
+
+def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
+    """-90 deg picks keep tip at item center; -20 deg pitched picks shift tips +R to far edge & +Y_grip for fixed jaw."""
+    from src.skills.pick_planner import (
+        compute_action_targets,
+        compute_fixed_jaw_clearance_xy,
+        compute_pitched_pocket_offset_xy,
+    )
+
+    pitched_cfg = {
+        "enabled": True,
+        "fallback_pitch_deg": -20.0,
+        "cup_fallback_pitch_deg": -20.0,
+        "pure_z_descent": True,
+        "z_step_m": 0.008,
+        "min_wrist_z_m": 0.055,
+        "approach_up_m": 0.050,
+        "grip_pocket_inset_m": 0.012,
+        "max_grip_pocket_inset_m": 0.018,
+        "fixed_jaw_clearance_m": 0.012,
+        "max_fixed_jaw_clearance_m": 0.016,
+    }
+    # Helpers directly: -90 deg stays put; -20 deg moves +R into pocket and +Y_grip (CCW/left) to clear fixed jaw
+    assert compute_pitched_pocket_offset_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
+    assert compute_fixed_jaw_clearance_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
+    px_out, py_out = compute_pitched_pocket_offset_xy(0.26, -0.15, -20.0, 0.017, pitched_cfg, max_radius_m=0.42)
+    assert math.hypot(px_out, py_out) == pytest.approx(
+        math.hypot(0.26, -0.15) + 0.012 * math.cos(math.radians(-20.0)), abs=1e-4
+    )
+    cx_max, cy_max = compute_pitched_pocket_offset_xy(0.415, 0.0, -20.0, 0.020, pitched_cfg, max_radius_m=0.42)
+    assert math.hypot(cx_max, cy_max) == pytest.approx(0.4199, abs=1e-4)
+    assert compute_fixed_jaw_clearance_xy(0.32, 0.0, -20.0, 0.017, pitched_cfg) == pytest.approx((0.32, 0.012))
+
+    # Full compute_action_targets: inner -90 deg pick has no pocket shift, outer -20 deg extends +R
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    kin_two = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+    }
+    ws_two = {**_sample_workspace_cfg(), "transit_z_m": 0.115, "pitched_reach": pitched_cfg}
+    cfg = {"kinematics": kin_two, "workspace": ws_two}
+
+    inner = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 180],
+        pick_box=[0, 172, 16, 188],
+        grasp_p1=[8, 172],
+        grasp_p2=[8, 188],
+        estimated_height_mm=14,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    outer = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 320],
+        pick_box=[0, 312, 16, 328],
+        grasp_p1=[8, 312],
+        grasp_p2=[8, 328],
+        estimated_height_mm=14,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    t_in = compute_action_targets(cfg, cal, inner)
+    t_out = compute_action_targets(cfg, cal, outer)
+    ws_no_inset = {
+        **ws_two,
+        "pitched_reach": {**pitched_cfg, "grip_pocket_inset_m": 0.0, "fixed_jaw_clearance_m": 0.0},
+    }
+    cfg_no_inset = {"kinematics": kin_two, "workspace": ws_no_inset}
+    t_in_base = compute_action_targets(cfg_no_inset, cal, inner)
+    t_out_base = compute_action_targets(cfg_no_inset, cal, outer)
+    assert t_in.pick_pitch_deg == pytest.approx(-90.0)
+    assert t_out.pick_pitch_deg == pytest.approx(-20.0)
+    assert t_in.pick_xyz == pytest.approx(t_in_base.pick_xyz, abs=1e-6)
+    assert t_out.pick_xyz[0] - t_out_base.pick_xyz[0] == pytest.approx(
+        0.012 * math.cos(math.radians(-20.0)), abs=1e-4
+    )
+    assert t_out.pick_xyz[1] - t_out_base.pick_xyz[1] == pytest.approx(0.012, abs=1e-4)

@@ -14,22 +14,28 @@ import yaml
 
 @dataclass(frozen=True)
 class MatCalibration:
-    """Persisted planar homography and overhead camera position."""
+    """Persisted planar homography, optional radial lens distortion, and overhead camera position."""
 
-    homography: np.ndarray  # 3x3: image pixel (u, v, 1) -> table plane (x, y, w)
+    homography: np.ndarray  # 3x3: undistorted image pixel (u, v, 1) -> table plane (x, y, w)
     camera_position_m: tuple[float, float, float]
     image_width: int
     image_height: int
     reprojection_error_m: float
+    lens_k1: float = 0.0
+    lens_focal_px: float = 0.0
+
+    def _undistort_uv(self, u: float, v: float) -> tuple[float, float]:
+        if abs(self.lens_k1) <= 1e-6 or self.image_width <= 0 or self.image_height <= 0:
+            return float(u), float(v)
+        cam_k = _default_camera_matrix(self.image_width, self.image_height, self.lens_focal_px)
+        dist = np.array([float(self.lens_k1), 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        und = cv2.undistortPoints(np.array([[[float(u), float(v)]]], dtype=np.float64), cam_k, dist, P=cam_k)
+        return float(und[0, 0, 0]), float(und[0, 0, 1])
 
     def pixel_to_base_xyz(self, u: float, v: float, z_target_m: float = 0.0) -> tuple[float, float, float]:
-        """Map pixel (u, v) to SO-101 base (x, y, z) with pinhole parallax correction.
-
-        When an object or cup rim sits at height z_target_m above the calibrated z=0 mat,
-        its perspective projection onto the mat plane lies further away from the camera's
-        optical ground nadir (X_cam, Y_cam) by factor Z_cam / (Z_cam - z_target_m).
-        """
-        pt = np.array([u, v, 1.0], dtype=np.float64)
+        """Map pixel (u, v) to SO-101 base (x, y, z) with lens-undistortion & pinhole parallax."""
+        uu, vv = self._undistort_uv(u, v)
+        pt = np.array([uu, vv, 1.0], dtype=np.float64)
         projected = self.homography @ pt
         if abs(projected[2]) < 1e-9:
             raise ValueError("Homography projection hit degenerate w=0.")
@@ -54,6 +60,8 @@ class MatCalibration:
             "image_width": int(self.image_width),
             "image_height": int(self.image_height),
             "reprojection_error_m": float(self.reprojection_error_m),
+            "lens_k1": float(self.lens_k1),
+            "lens_focal_px": float(self.lens_focal_px),
         }
         with out_path.open("w", encoding="utf-8") as fh:
             yaml.safe_dump(payload, fh, sort_keys=False)
@@ -69,7 +77,17 @@ class MatCalibration:
             image_width=int(data["image_width"]),
             image_height=int(data["image_height"]),
             reprojection_error_m=float(data.get("reprojection_error_m", 0.0)),
+            lens_k1=float(data.get("lens_k1", 0.0)),
+            lens_focal_px=float(data.get("lens_focal_px", 0.0)),
         )
+
+
+def _default_camera_matrix(image_width: int, image_height: int, focal_px: float = 0.0) -> np.ndarray:
+    f = float(focal_px) if focal_px > 1.0 else 0.742 * float(image_width)
+    return np.array(
+        [[f, 0.0, float(image_width) * 0.5], [0.0, f, float(image_height) * 0.5], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
 
 
 def pick_point_to_base_xyz(
@@ -235,14 +253,21 @@ def solve_homography_from_points(
 ) -> MatCalibration:
     """Solve pixel -> tabletop homography from detected marker pixels and base (x, y) coords."""
     expected_ids = [int(k) for k in corner_markers_m.keys()]
-    missing = [mid for mid in expected_ids if mid not in detected_centers]
-    if missing:
-        raise RuntimeError(f"Missing expected ArUco marker IDs: {missing}. Found: {sorted(detected_centers)}")
+    visible_ids = [mid for mid in expected_ids if mid in detected_centers]
+    if len(expected_ids) <= 4:
+        missing = [mid for mid in expected_ids if mid not in detected_centers]
+        if missing:
+            raise RuntimeError(f"Missing expected ArUco marker IDs: {missing}. Found: {sorted(detected_centers)}")
+    elif len(visible_ids) < 4:
+        raise RuntimeError(
+            f"Need at least 4 visible ArUco markers from {expected_ids}; found {sorted(detected_centers)}"
+        )
 
-    _check_convex_quad(detected_centers, corner_markers_m)
+    active_markers_m = {mid: corner_markers_m[mid] for mid in visible_ids}
+    _check_convex_quad(detected_centers, active_markers_m)
 
-    src_pixels = np.array([detected_centers[mid] for mid in expected_ids], dtype=np.float64)
-    dst_world = np.array([list(corner_markers_m[mid])[:2] for mid in expected_ids], dtype=np.float64)
+    src_pixels = np.array([detected_centers[mid] for mid in visible_ids], dtype=np.float64)
+    dst_world = np.array([list(corner_markers_m[mid])[:2] for mid in visible_ids], dtype=np.float64)
 
     homography, _ = cv2.findHomography(src_pixels, dst_world, method=0)
     if homography is None:
@@ -252,6 +277,31 @@ def solve_homography_from_points(
     pts_h = np.hstack([src_pixels, ones]) @ homography.T
     pred_xy = pts_h[:, :2] / pts_h[:, 2:3]
     mean_err = float(np.mean(np.linalg.norm(pred_xy - dst_world, axis=1)))
+    best_k1 = 0.0
+    best_focal = 0.0
+
+    # With 5+ markers spanning distinct radii (e.g. 6-marker mat), optimize radial k1 to remove wide-angle barrel bow
+    if len(visible_ids) >= 5 and image_width > 0 and image_height > 0 and mean_err > 1e-4:
+        focal_px = 0.742 * float(image_width)
+        cam_k = _default_camera_matrix(image_width, image_height, focal_px)
+        src_reshaped = src_pixels.reshape(-1, 1, 2)
+        best_candidate: tuple[float, float, np.ndarray] | None = None
+        for cand_k1 in np.linspace(-0.45, 0.20, 131):
+            dist = np.array([float(cand_k1), 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            und = cv2.undistortPoints(src_reshaped, cam_k, dist, P=cam_k).reshape(-1, 2)
+            cand_h, _ = cv2.findHomography(und, dst_world, method=0)
+            if cand_h is None:
+                continue
+            cand_pts_h = np.hstack([und, ones]) @ cand_h.T
+            if np.any(np.abs(cand_pts_h[:, 2]) < 1e-9):
+                continue
+            cand_pred = cand_pts_h[:, :2] / cand_pts_h[:, 2:3]
+            cand_err = float(np.mean(np.linalg.norm(cand_pred - dst_world, axis=1)))
+            if best_candidate is None or cand_err < best_candidate[0]:
+                best_candidate = (cand_err, float(cand_k1), cand_h)
+        if best_candidate is not None and best_candidate[0] < mean_err * 0.75:
+            mean_err, best_k1, homography = best_candidate
+            best_focal = focal_px
 
     return MatCalibration(
         homography=homography,
@@ -259,6 +309,8 @@ def solve_homography_from_points(
         image_width=int(image_width),
         image_height=int(image_height),
         reprojection_error_m=mean_err,
+        lens_k1=best_k1,
+        lens_focal_px=best_focal,
     )
 
 

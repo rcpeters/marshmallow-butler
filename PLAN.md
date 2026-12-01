@@ -17,16 +17,17 @@
    - On dispatch, a concise confirmation (*"Right away!"*) plays via **Kokoro TTS** (`plughw:CARD=Device,DEV=0`) **in parallel** with overhead camera capture and **Gemini 4 Hydrogen** planning. *(Mic intake stays muted with re-entrant reference counting while TTS speaks and servos move.)*
 3. **Visual Reasoning & Planning (Cloud):** The **overhead webcam** captures the workspace and sends the image + request to **Gemini 4 Hydrogen** (`gemini-4-hydrogen`, via `google-genai`):
    - Enforces mode safety (**Cocoa Mode** for edible drink treats only; **Toy Mode** via `--toy-mode` or *"switch to toy mode"* for small tabletop items) and speaks aloud if the cup or item isn't visible or is too wide/out of reach.
-   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, and `cup_point`.
+   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, `cup_point`, and `cup_height_mm`.
 4. **Motion, Item Joke & Tactile Grip (Edge):**
-   - Using 4-marker ArUco homography + camera parallax, the VENTUNO Q computes cup-safe waypoints (including `APPROACH_CLEAR` + `LIFT_VERTICAL` + `LIFT_CLEAR` for far reaches, narrow-axis `wrist_roll`, and `3/4` height bite depth for `< 6 cm` objects).
+   - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) ArUco homography** + dynamic `cup_height_mm` camera parallax, the VENTUNO Q plans **strictly two-angle (`-90°` primary / `-20°` extended fallback) trajectories** for both pick and cup stages: vertical `-90°` inside top-down reach (Green `-90°` safe pick & transit `12–22.1 cm`; Red `-90°` pick only `22.1–28 cm`) and `-20°` fallback (`wrist_roll=0°`) for outer Pink reach (`28–42 cm`) or elevated cup drops. Both pick angles position `PRE_GRASP` directly over `(px, py)`, descend in pure **`-Z` Cartesian `8 mm` micro-steps**, and lift via **`+Z` Cartesian steps (`LIFT_VERTICAL`)** before any cross-angle pitch transition at high `LIFT_CLEAR` clearance.
+   - At `PRE_GRASP` (`-90°` via `wrist_servo`, or `-20°` via `wrist_servo.pitched_20`), local OpenCV (`src/skills/wrist_vision.py`) runs a closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores Green/Red/Pink mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once if the jaws closed empty.
    - While the arm moves, a background thread generates and speaks a kid-friendly **item-specific joke** (e.g., a fox joke when grabbing a toy fox, a marshmallow joke for marshmallows).
    - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and Toy Mode plushies (`toy_soft_profile`) use STS3215 load/current/stall tactile contact sensing; Cocoa Mode marshmallows use proportional width-based `close_pct`.
-5. **Verification & Spoken Wrap-Up:** A post-drop camera check lets Gemini 4 Hydrogen confirm success (unless `--no-verify` is passed), and Kokoro TTS delivers the final wrap-up.
+5. **Verification & Spoken Wrap-Up:** An optional post-drop camera check (`brain.verify_drops: true`, skipped when `brain.verify_drops: false` or `--no-verify`) lets Gemini 4 Hydrogen confirm success, and Kokoro TTS delivers the final wrap-up.
 
 ### Physical & Workspace Design Tips (Important for Sugar Cubes & Marshmallows!)
 - **Workspace Reach Sweet Spot:** Keep the sugar cubes, marshmallows, and cup zone within a **15–28 cm radius** directly in front of the SO-101 Follower base (SO-101 max reach is ~500 mm; staying well inside ~300 mm keeps 6-DOF IK smooth and well within joint/torque limits).
-- **Flat Tray / Shallow Dish vs. Deep Bowl:** For zero-shot IK, start with sugar cubes and marshmallows spread in a **single layer on a shallow tray or contrasting dark matte mat** so white sugar cubes & marshmallows have crisp contrast for **Gemini 4 Hydrogen**. Deep, crowded bowls are much harder for pure IK (and a great reason to add a Milestone 2 VLA policy later).
+- **Flat Tray / Green-Red-Pink Radial Mat vs. Deep Bowl:** For zero-shot IK, place sugar cubes and marshmallows in a **single layer on the printed Green / Red / Pink `10 cm × 30°` workspace mat** (`data/WORKSPACE_PRINT.pdf`, with neutral grey `< 12 cm`, `> 42 cm`, and `-X` margins) so white treats have crisp contrast for both **Gemini 4 Hydrogen** and local OpenCV wrist vision. Deep, crowded bowls are much harder for pure IK (and a great reason to add a Milestone 2 VLA policy later).
 - **Gripper Size, Compliance & Torque Tuning:**
   - Standard SO-101 parallel grippers open up to ~84 mm (plenty for 12–18 mm sugar cubes and 15–35 mm marshmallows). If your kit has angled lever jaws rather than parallel fingers, **mini marshmallows (~15 mm)** or a 3D-printed **compliant TPU/parallel finger mod** are far less likely to pop out on squeeze.
   - Add thin **food-safe silicone grip pads / sleeves** (or rubber fingertip tape) to PLA gripper jaws so sugar cubes don't slip and marshmallows don't stick or tear.
@@ -34,10 +35,10 @@
     - `sugar_cube` (~12–18 mm, rigid): narrower close target, moderate torque limit.
     - `marshmallow` (~15–35 mm, soft): wider close target, low torque limit so it doesn't squish.
   - *(Hygiene & hot-drink note: if people drink from the cup, use washable food-grade silicone finger covers or wrapped items, and set the drop height **above** any liquid line so the gripper never touches coffee/cocoa.)*
-- **Cup Rim Clearance (`z_transit`):** Always configure a safe transit height **above the tallest mug** (e.g., `cup_height + 5 cm`, typically ~15–16 cm above the table) before moving horizontally over the cup so the arm never knocks over a drink. Drop from ~2 cm above the rim center so marshmallows don't bounce off the lip.
+- **Cup Rim Clearance (`cup_height_mm`, `cup_drop_clearance_m`, `cup_transit_clearance_m`):** Gemini estimates `cup_height_mm` per request (falling back to `workspace.cup_rim_z_m` + `workspace.transit_z_m`) and adds `cup_drop_clearance_m` (`28 mm`) / `cup_transit_clearance_m` (`35 mm`) so lateral transit stays safely above tall cups without colliding with the rim.
 - **2D-to-3D Without a Depth Camera (Parallax Correction):**
-  - Tape **4 printed ArUco markers** at the corners of your workspace mat at known `(x, y)` coordinates in the SO-101 base frame (`z = 0`).
-  - Mount the **overhead webcam high and roughly centered** (~55–75 cm above the mat) pointing straight down.
+  - Print the **6-marker ArUco mat** (`data/WORKSPACE_PRINT.pdf`, `DICT_4X4_50` IDs `1–6`, `4+` visible occlusion-tolerant fit) aligned to `(0, 0)` at Motor 1 pan horn.
+  - Mount the **overhead webcam high and roughly centered** (~55–75 cm above the mat) aimed down/~15° forward across the `+X` zones.
   - Compute planar homography `H` (`pixel -> table (x, y)` at `z = 0`). For elevated points (item pick height `z_item` and cup opening `z_cup`), apply simple pinhole parallax scaling using the camera's height `Z_cam` and optical center `(X_cam, Y_cam)` so tall cups still map accurately to their true opening center.
 
 ---
@@ -153,7 +154,7 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
 - [x] SO-101 Leader Arm + SO-101 Follower Arm (with Feetech USB-TTL adapters & PSUs)
 - [x] 2× USB Webcams (1× Overhead/Mat view, 1× Wrist view)
 - [x] Powered USB Hub + USB Audio (`reSpeaker XVF3800` mic + USB speaker)
-- [x] Rigid desk clamp / baseplate + contrasting mat + 4 printed ArUco markers
+- [x] Rigid desk clamp / baseplate + printed Green/Red/Pink mat + 6 ArUco markers (`ID 1–6`)
 - [x] Overhead camera stand + wrist cam mount
 - [x] Compliant TPU grippers on SO-101 Follower
 - [ ] Optional: Inline power switch / physical E-Stop button + M.2 2230 NVMe SSD (for Milestone 2 datasets)
@@ -229,10 +230,11 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
    v4l2-ctl -d /dev/video0 --list-formats-ext
    ```
 2. Pin stable camera paths via `/dev/v4l/by-id/` (or mapped `/dev/video*` nodes) in `config/hardware.yaml` and uncomment the verified `devices:` entries in `docker-compose.yml`.
-3. Tape 4 printed ArUco markers (`DICT_4X4_50`, IDs `1–4`) to the 4 corners of the workspace mat, measure their `(x, y)` positions relative to the SO-101 Follower base origin, and run calibration inside `robot-tools` (saves `config/calibration.yaml` via the mounted `./config` volume):
+3. Generate and print the 6-marker mat (`scripts/generate_workspace_print.py --rows 3 --update-config`, `DICT_4X4_50` IDs `1–6`), align Motor 1 pan horn on `(0, 0)`, and run calibration inside `robot-tools` (saves `config/calibration.yaml` via the mounted `./config` volume):
    ```bash
    docker compose run --rm robot-tools python3 scripts/calibrate_mat.py
    ```
+   *(See [CALIBRATION.md](CALIBRATION.md) for the full `measure_base_height.py`, `--xyz` micro-jog, and `-90°` / `-20°` wrist calibration checklist.)*
 4. **Verify accuracy before live grasping:** Run a dry-run script in `robot-tools` where Gemini points to an item and the arm moves to `5 cm` **above** it (`z = 0.05 m`) without descending—visually confirm alignment within ~5 mm!
    ```bash
    docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp
@@ -265,15 +267,16 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
            "grasp_p1": [540, 290],
            "grasp_p2": [540, 334],
            "estimated_height_mm": 18,
-           "cup_point": [420, 680]
+           "cup_point": [420, 680],
+           "cup_height_mm": 85
          }
        ]
      }
      ```
      *(If `feasible` is `false` or target coordinates fall outside safe IK reach, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
 4. **Cup-Safe Pick-and-Drop Sequence (per action, with concurrent item joke):**
-   - `(APPROACH_CLEAR if far)` -> `PRE_GRASP` -> `DESCEND_TO_ITEM` (`wrist_roll` aligned in Toy Mode, `3/4` height bite for `< 6 cm` objects) -> `GRASP` (width-based `close_pct` for Cocoa marshmallows; STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and Toy Mode plushies via `toy_soft_profile`) -> `(LIFT_VERTICAL if far)` -> `LIFT_CLEAR` -> `TRANSIT_OVER_CUP` -> `DESCEND_TO_CUP_DROP` -> `RELEASE` -> `RETRACT_FROM_CUP` -> `RETURN_HOME`.
-5. **Visual Verification & Spoken Wrap-Up:** Capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (skip with `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
+   - `PRE_GRASP` directly over `(px, py)` (closed-loop wrist centering at `-90°` or `-20°`) -> Cartesian `-Z` `DESCEND_TO_ITEM` (`wrist_roll` aligned in Toy Mode at `-90°`, `3/4` height bite for `< 6 cm` objects) -> `GRASP` (width-based `close_pct` for Cocoa marshmallows; STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and Toy Mode plushies via `toy_soft_profile`) -> Cartesian `+Z` `LIFT_VERTICAL` -> `LIFT_CLEAR` (plus `check_pocket_occupied` retry if empty) -> `TRANSIT_OVER_CUP` (`-90°` or `-20°` cup stage) -> `DESCEND_TO_CUP_DROP` -> `RELEASE` -> `RETRACT_FROM_CUP` -> `RETURN_HOME`.
+5. **Visual Verification & Spoken Wrap-Up:** Optionally capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (disabled via `brain.verify_drops: false` in `config/hardware.yaml` or `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
 
 ---
 
@@ -299,10 +302,11 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
-├── WORKSPACE_PRINT.pdf       # Printable 6-sheet 8.5x11 mat (Red/Pink +X zones, 1:1 foot, horn rings & 4 markers)
+├── CALIBRATION.md            # Step-by-step zero-to-production arm, mat & wrist calibration guide
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
-├── UTILITIES.md              # Servo, gripper, camera & audio diagnostics guide
+├── UTILITIES.md              # Servo, PID, XYZ jog, gripper, camera & audio diagnostics guide
+├── TODO.md                   # Deferred enhancements & completed hardware follow-ups
 ├── docker-compose.yml        # Local voice NPU containers + robot-controller + robot-tools
 ├── Dockerfile                # Lean ARM64 Python 3.12 image + BuildKit pip cache
 ├── requirements.txt          # Python runtime & test dependencies
@@ -311,9 +315,11 @@ so101-ventuno-q/
 ├── .env.example              # GEMINI_API_KEY, by-id ports, ALSA CARD= & voice URL template
 ├── .gitignore
 ├── config/
-│   ├── hardware.yaml         # Serial ports, camera paths, ALSA/voice settings, gripper & IK profiles
+│   ├── hardware.yaml         # Serial ports, camera paths, ALSA/voice, gripper, dual wrist_servo & IK profiles
 │   ├── arm_calibration.yaml  # Saved SO-101 Follower joint midpoints & tick bounds (generated)
 │   └── calibration.yaml      # Saved ArUco homography & camera height (generated)
+├── data/
+│   └── WORKSPACE_PRINT.pdf   # Printable 9-sheet 8.5x11 mat (Green/Red/Pink + grey margins, 1:1 foot, 10cm ticks & 6 markers)
 ├── src/
 │   ├── config.py             # Hardware YAML loader + comment-preserving YAML numeric updater
 │   ├── voice/
@@ -321,28 +327,32 @@ so101-ventuno-q/
 │   │   ├── prompts.py        # Mr. S More prompts, small-talk guard, fast-path & joke helpers
 │   │   └── gatekeeper.py     # Gemma NPU client, Kokoro TTS + ALSA unmute guard & re-entrant mic mute lock
 │   ├── hardware/
-│   │   ├── feetech_bus.py    # Pure-Python Feetech STS3215 serial bus driver (load/current/torque)
+│   │   ├── feetech_bus.py    # Pure-Python Feetech STS3215 serial bus driver (load/current/torque + EEPROM PID)
 │   │   ├── arm.py            # Safety-clamped SO-101 controller + close_gripper_until_contact()
 │   │   └── cameras.py        # Dual USB webcam MJPEG reader + resized JPEG encoder (overhead + wrist)
 │   ├── brain/
-│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa/Toy planning, media_resolution & verify)
+│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa/Toy planning, cup_height_mm & verify)
 │   ├── skills/
-│   │   ├── calibration.py    # ArUco homography, height-parallax 2D->3D, box & height helpers
-│   │   ├── ik_controller.py  # SO-101 6-DOF IK/FK, wrist_roll, jaw width & cup-safe trajectories
-│   │   └── pick_planner.py   # Action target resolution, debug overlays & tactile profile lookup
-│   └── main.py               # Orchestrator bridging Mr. S More -> Gemini 4 Hydrogen -> SO-101
+│   │   ├── calibration.py    # 6-marker ArUco homography (4+ fit), dynamic height-parallax, box & height helpers
+│   │   ├── ik_controller.py  # SO-101 two-angle (-90/-20) IK/FK, radial sag/reach comp, Cartesian Z steps & cup-safe plans
+│   │   ├── pick_planner.py   # Action target resolution, debug overlays & tactile profile lookup
+│   │   └── wrist_vision.py   # Dual-angle wrist_servo centering (Cocoa bright-treat seam guard) & pocket verification
+│   └── main.py               # Orchestrator bridging Mr. S More -> Gemini 4 Hydrogen -> Wrist Vision -> SO-101
 ├── scripts/
 │   ├── find_port.py          # Interactive USB serial port finder
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
-│   ├── calibrate_mat.py      # Interactive ArUco & arm-aligned mat calibration helper
-│   ├── generate_workspace_print.py # Generate 6-sheet WORKSPACE_PRINT.pdf (Red/Pink zones, 1:1 foot, rings & 4 markers)
-│   ├── check_joints.py       # Torque-off audit, --live, --capture-home, --measure-base-height, --calibrate-gripper, --test-grip
+│   ├── calibrate_mat.py      # Interactive 6-marker ArUco & dual-pitch wrist-servo calibration helper
+│   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (Green/Red/Pink + grey, ticks & 6 markers)
+│   ├── check_joints.py       # Torque-off audit, --pid EEPROM tuner, --live, --capture-home, --calibrate-gripper, --test-grip, --xyz
+│   ├── measure_base_height.py # Torque-OFF sample -> home -> under-torque 1mm Z trim for base_height_m
+│   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates marshmallow (no arm motion)
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/
-    ├── test_calibration_ik.py # ArUco calibration, parallax math, box/height & IK/FK tests
-    ├── test_hardware.py       # Feetech servo, gripper sizing, tactile profile & YAML tests
-    └── test_voice.py          # Mr. S More gating, Whisper/Kokoro/KWS protocols & mute tests
+    ├── test_calibration_ik.py # ArUco calibration, parallax math, two-angle IK/FK & PDF mat tests
+    ├── test_hardware.py       # Feetech servo, EEPROM PID parser/writer, gripper, tactile profile & YAML tests
+    ├── test_voice.py          # Mr. S More gating, Whisper/Kokoro/KWS protocols & mute tests
+    └── test_wrist_vision.py   # Dual-pitch wrist servo, Cocoa seam guard & pocket verification tests
 ```
 
 ---

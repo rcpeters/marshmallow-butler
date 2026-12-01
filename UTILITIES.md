@@ -16,17 +16,21 @@ Run all utilities from the repo root on your VENTUNO Q using the `robot-tools` c
 | **Motor ID Setup** | `docker compose run --rm robot-tools python3 scripts/setup_motors.py --port /dev/ttyACM0` | Program STS3215 IDs `1–6` and 1 Mbps baudrate one servo at a time |
 | **Arm Calibration** | `docker compose run --rm robot-tools python3 scripts/calibrate_arm.py` | Record upright `zero_tick` + safe `[min_tick, max_tick]` bounds |
 | **Joint Audit** | `docker compose run --rm robot-tools python3 scripts/check_joints.py` | Ping all 6 servos, print live angles, and check for 0/4095 wrap risk |
+| **Voltage & PID Tuner** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --pid` | Inspect servo supply voltage, temp, torque limits & P/D/I/deadband, test hold lag, or tune PID |
 | **Live Angle Monitor** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --live` | Stream live joint angles (`deg`/`%`) and raw ticks while moving by hand |
 | **Capture Folded Home** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --capture-home` | Record your arm's resting folded pose into `arm.home_pose_deg` |
-| **Measure Base Height** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --measure-base-height` | Infer `kinematics.base_height_m` with torque OFF by touching tip to `z = 0` mat |
+| **Measure Base Height** | `docker compose run --rm robot-tools python3 scripts/measure_base_height.py` | Sample torque-OFF touch, home, return to angles, and `u`/`n` `1 mm` under-torque Z trim into `kinematics.base_height_m` |
+| **XYZ Move & Micro-Jog** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --xyz 0.200 0.000 0.015 [--pitch auto\|-90\|-20]` | Safely jump to `(X, Y, Z)` and step in `1/5/10 mm` increments (`w/s/a/d/u/n`) to check `-90°` / `-20°` mat tick accuracy |
 | **Calibrate Gripper Width** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --calibrate-gripper` | Fit `min_jaw_width_m` & `max_jaw_width_m` from 2 cm and 5 cm jaw readings |
 | **Test Contact Grip** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --test-grip [--threshold 260 --delta 55]` | Test STS3215 load/current contact detection safely on the bench (`--threshold`/`--delta` tune rigid vs. plush stops) |
 | **Servo Flip Wizard** | `docker compose run --rm robot-tools python3 scripts/check_joints.py --check-signs` | Detect `+1.0` vs `-1.0` polarity for each joint and print `joint_signs` YAML |
-| **Mat Calibration (Camera)** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py` | Detect ArUco markers `1–4` and save pixel-to-base homography |
-| **Printable Workspace Mat** | `docker compose run --rm robot-tools python3 scripts/generate_workspace_print.py [--update-config]` | Generate 6-sheet `WORKSPACE_PRINT.pdf` (Red cup-safe & Pink `z = 0` zones, `1:1` CAD foot, `20/15/10/5 mm` rings & 4 ArUco markers) |
+| **Mat Calibration (Camera)** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py` | Detect ArUco markers `1–6` (`4+` min) and save pixel-to-base homography |
+| **Wrist Servo Calibration** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --calibrate-wrist --pitch {-90,-20}` | Calibrate closed-loop wrist centering at `-90°` (`wrist_servo`) or `-20°` (`wrist_servo.pitched_20`) |
+| **Printable Workspace Mat** | `docker compose run --rm robot-tools python3 scripts/generate_workspace_print.py [--rows 3] [--update-config]` | Generate `data/WORKSPACE_PRINT.pdf` (6-sheet or 9-sheet Green/Red/Pink zones + neutral grey `<12 cm` / `>42 cm` / `-X`, `1:1` CAD foot, `20/15/10/5 mm` rings, `10 cm × 30°` polar ticks & `6` ArUco markers) |
 | **Mat Verify & Calibrate (Arm)** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --arm-calibrate` | Move/jog arm over reachable markers to align & calibrate the mat |
 | **Verify Single Marker** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --verify-marker 1` | Move closed gripper tip over marker `1` to verify alignment |
 | **Gemini Pre-Grasp Test** | `docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp [--toy-mode]` | Point with `gemini-4-hydrogen` and hover 5 cm above target item |
+| **Locate Marshmallow XYZ** | `docker compose run --rm robot-tools python3 scripts/locate_marshmallow.py [--loop]` | Capture overhead frame, ask Gemini for marshmallow `(x, y, z)` (`0` arm motion, no cup needed), and save `data/locate_marshmallow_debug.png` |
 | **Voice Stack Startup & Run** | `docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts && docker compose run --rm robot-tools python3 -m src.main --mode voice` | Start local Gemma, Whisper ASR, and Kokoro (`bm_george`) and run Mr. S More (`--stdin`, `--wake-word`, `--toy-mode`, `--dry-run`) |
 
 ---

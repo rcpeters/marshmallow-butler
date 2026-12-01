@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from typing import Any
 
 import yaml
@@ -25,6 +26,12 @@ STS_STEPS_PER_REV = 4096
 STS_CENTER_TICK = 2048
 STS_REG_ID = 5
 STS_REG_BAUD_RATE = 6
+STS_REG_MAX_TORQUE_L = 16
+STS_REG_P_COEFF = 21
+STS_REG_D_COEFF = 22
+STS_REG_I_COEFF = 23
+STS_REG_CW_DEAD = 26
+STS_REG_CCW_DEAD = 27
 STS_REG_TORQUE_ENABLE = 40
 STS_REG_GOAL_POSITION_L = 42
 STS_REG_TORQUE_LIMIT_L = 48
@@ -32,6 +39,8 @@ STS_REG_LOCK = 55
 STS_REG_PRESENT_POSITION_L = 56
 STS_REG_PRESENT_SPEED_L = 58
 STS_REG_PRESENT_LOAD_L = 60
+STS_REG_PRESENT_VOLTAGE = 62
+STS_REG_PRESENT_TEMPERATURE = 63
 STS_REG_PRESENT_CURRENT_L = 69
 
 
@@ -201,6 +210,81 @@ class FeetechArmBus:
         )
         if comm != self._comm_success or err != 0:
             raise RuntimeError(f"Failed setting torque limit on ID {motor_id}: comm={comm}, err={err}")
+
+    def read_byte(self, motor_id: int, reg: int) -> int:
+        val, comm, err = self._packet_handler.read1ByteTxRx(self._port_handler, motor_id, reg)
+        if comm != self._comm_success or err != 0:
+            raise RuntimeError(f"Failed reading reg {reg} on ID {motor_id}: comm={comm}, err={err}")
+        return int(val) & 0xFF
+
+    def read_word(self, motor_id: int, reg: int) -> int:
+        val, comm, err = self._packet_handler.read2ByteTxRx(self._port_handler, motor_id, reg)
+        if comm != self._comm_success or err != 0:
+            raise RuntimeError(f"Failed reading word reg {reg} on ID {motor_id}: comm={comm}, err={err}")
+        return int(val) & 0xFFFF
+
+    def read_pid_and_power(self, motor_id: int) -> dict[str, Any]:
+        """Read STS3215 EEPROM PID/deadband, torque limits, supply voltage, temperature, and load."""
+        return {
+            "p": self.read_byte(motor_id, STS_REG_P_COEFF),
+            "d": self.read_byte(motor_id, STS_REG_D_COEFF),
+            "i": self.read_byte(motor_id, STS_REG_I_COEFF),
+            "cw_dead": self.read_byte(motor_id, STS_REG_CW_DEAD),
+            "ccw_dead": self.read_byte(motor_id, STS_REG_CCW_DEAD),
+            "max_torque": self.read_word(motor_id, STS_REG_MAX_TORQUE_L),
+            "torque_limit": self.read_word(motor_id, STS_REG_TORQUE_LIMIT_L),
+            "voltage_v": self.read_byte(motor_id, STS_REG_PRESENT_VOLTAGE) * 0.1,
+            "temp_c": self.read_byte(motor_id, STS_REG_PRESENT_TEMPERATURE),
+            "load": self.read_load(motor_id),
+        }
+
+    def write_pid(
+        self,
+        motor_id: int,
+        *,
+        p: int | None = None,
+        d: int | None = None,
+        i: int | None = None,
+        cw_dead: int | None = None,
+        ccw_dead: int | None = None,
+    ) -> None:
+        """Unlock EEPROM, update selected STS3215 PID / deadband bytes, and re-lock EEPROM."""
+        writes: list[tuple[int, int]] = []
+        if p is not None:
+            writes.append((STS_REG_P_COEFF, max(0, min(254, int(p)))))
+        if d is not None:
+            writes.append((STS_REG_D_COEFF, max(0, min(254, int(d)))))
+        if i is not None:
+            writes.append((STS_REG_I_COEFF, max(0, min(254, int(i)))))
+        if cw_dead is not None:
+            writes.append((STS_REG_CW_DEAD, max(0, min(32, int(cw_dead)))))
+        if ccw_dead is not None:
+            writes.append((STS_REG_CCW_DEAD, max(0, min(32, int(ccw_dead)))))
+        if not writes:
+            return
+
+        comm, err = self._packet_handler.write1ByteTxRx(self._port_handler, motor_id, STS_REG_LOCK, 0)
+        if comm != self._comm_success or err != 0:
+            raise RuntimeError(f"Failed unlocking EEPROM on ID {motor_id}: comm={comm}, err={err}")
+        time.sleep(0.02)
+        try:
+            for reg, val in writes:
+                last_comm, last_err = -1, -1
+                for attempt in range(3):
+                    last_comm, last_err = self._packet_handler.write1ByteTxRx(
+                        self._port_handler, motor_id, reg, val
+                    )
+                    if last_comm == self._comm_success and last_err == 0:
+                        time.sleep(0.025)
+                        break
+                    time.sleep(0.03)
+                else:
+                    raise RuntimeError(
+                        f"Failed writing reg {reg}={val} on ID {motor_id}: comm={last_comm}, err={last_err}"
+                    )
+        finally:
+            self._packet_handler.write1ByteTxRx(self._port_handler, motor_id, STS_REG_LOCK, 1)
+            time.sleep(0.02)
 
     def set_motor_id_and_baud(self, current_id: int, new_id: int, baud_index: int = 0) -> None:
         """Assign EPROM motor ID and baudrate index (0 = 1,000,000 bps)."""

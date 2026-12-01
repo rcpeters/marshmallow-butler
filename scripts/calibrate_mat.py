@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from src.skills.calibration import (
     solve_homography_from_points,
 )
 from src.skills.ik_controller import SO101Kinematics
+from src.skills.pick_planner import apply_radial_reach_comp_xy, compute_radial_sag_comp_m
+from src.skills.wrist_vision import detect_target_in_wrist_frame
 
 
 def parse_jog_command(raw: str, default_step_mm: float = 5.0) -> tuple[str, tuple[float, float, float] | None]:
@@ -136,11 +139,12 @@ def _move_above_and_hover(
     z_m: float,
     gripper_pct: float,
     lift_first: bool = True,
+    pitch_deg: float = -90.0,
 ) -> dict[str, float]:
     hover_z = max(z_m + 0.04, ik.min_z + 0.04)
-    target_joints = ik.solve_topdown_ik(x_m, y_m, z_m, gripper_pct=gripper_pct)
+    target_joints = ik.solve_ik(x_m, y_m, z_m, gripper_pct=gripper_pct, pitch_deg=pitch_deg)
     if lift_first:
-        pre_joints = ik.solve_topdown_ik(x_m, y_m, hover_z, gripper_pct=gripper_pct)
+        pre_joints = ik.solve_ik(x_m, y_m, hover_z, gripper_pct=gripper_pct, pitch_deg=pitch_deg)
         arm.move_to_joints(pre_joints, duration_s=1.1)
     arm.move_to_joints(target_joints, duration_s=0.9)
     return target_joints
@@ -370,8 +374,9 @@ def run_arm_calibrate(
     frame, centers = _capture_visible_markers(
         cfg, image_path=args.image, debug_out=args.debug_out, require_ids=expected_ids
     )
-    missing = [mid for mid in expected_ids if mid not in centers]
-    if missing:
+    visible_ids = [mid for mid in expected_ids if mid in centers]
+    if (len(expected_ids) <= 4 and len(visible_ids) < len(expected_ids)) or len(visible_ids) < 4:
+        missing = [mid for mid in expected_ids if mid not in centers]
         raise RuntimeError(f"Missing required ArUco markers {missing} in overhead frame; cannot solve homography.")
 
     ik = SO101Kinematics(cfg["kinematics"])
@@ -459,6 +464,122 @@ def run_arm_calibrate(
         print(f"    {mid}: [{aligned[mid][0]: .4f}, {aligned[mid][1]: .4f}]")
 
 
+def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Measure wrist camera pinch_uv, pixel-to-gripper axes, and mm/px using two 18mm jogs."""
+    ik = SO101Kinematics(cfg["kinematics"])
+    cameras = DualCameraRig(cfg["cameras"])
+    pitch_deg = float(getattr(args, "pitch", -90.0))
+    is_pitched_20 = pitch_deg > -89.9
+    pre_open_pct = 25.0
+    x0 = 0.300 if is_pitched_20 else 0.175
+    y0 = 0.0
+    ws = cfg.get("workspace") or {}
+    pick_z_marsh = float((ws.get("item_pick_z_m") or {}).get("marshmallow", 0.005))
+    pre_off = (
+        float((ws.get("pitched_reach") or {}).get("approach_up_m", 0.050))
+        if is_pitched_20
+        else float(ws.get("pre_grasp_offset_m", 0.050))
+    )
+    z_hover = round(pick_z_marsh + pre_off, 4)
+    step_m = 0.014 if is_pitched_20 else 0.018
+    kin_cfg = cfg["kinematics"]
+    prefer_bright = not bool(getattr(args, "colored_target", False))
+
+    def comp_xyz(x: float, y: float, z: float) -> tuple[float, float, float]:
+        cx, cy = apply_radial_reach_comp_xy(x, y, kin_cfg)
+        cz = z + compute_radial_sag_comp_m(x, y, kin_cfg)
+        return cx, cy, cz
+
+    print(f"\n=== Wrist Camera Visual-Servo Calibration (pitch={pitch_deg:.1f} deg, x={x0:.3f}m) ===")
+    with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
+        arm.move_home()
+        # Lower closed tip (0%) so moving-jaw swing doesn't bias where center is placed
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0, 0.022), gripper_pct=0.0, lift_first=True, pitch_deg=pitch_deg)
+        tip_msg = (
+            "Place a matte white cylinder/marshmallow (or bright contrasting block) "
+            "directly under the CLOSED gripper tip, then press Enter..."
+            if is_pitched_20
+            else "Place a bright marshmallow/cylinder directly under the CLOSED gripper tip, then press Enter..."
+        )
+        input(tip_msg)
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        time.sleep(0.25)
+        f0 = cameras.capture_wrist()
+        _move_above_and_hover(arm, ik, *comp_xyz(x0 + step_m, y0, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        time.sleep(0.25)
+        fx = cameras.capture_wrist()
+        _move_above_and_hover(arm, ik, *comp_xyz(x0, y0 + step_m, z_hover), gripper_pct=pre_open_pct, lift_first=False, pitch_deg=pitch_deg)
+        time.sleep(0.25)
+        fy = cameras.capture_wrist()
+        arm.move_home()
+
+    # Probe between/just ahead of jaw tips (-20 sees ground lower at v~385; -90 sees it higher at v~150)
+    scfg_seed = {
+        **(cfg.get("workspace", {}).get("wrist_servo") or {}),
+        "pinch_uv": [315, 385] if is_pitched_20 else [320, 150],
+        "roi_radius_px": [135, 95] if is_pitched_20 else [220, 140],
+        "ignore_dark_jaws": is_pitched_20,
+        "lab_contrast_min": 11.5 if is_pitched_20 else float((cfg.get("workspace", {}).get("wrist_servo") or {}).get("lab_contrast_min", 18.0)),
+    }
+    d0, vis0 = detect_target_in_wrist_frame(f0, {"wrist_servo": scfg_seed}, prefer_bright=prefer_bright)
+    cv2.imwrite("data/wrist_calib_ref.jpg", vis0)
+    if not d0.found or d0.centroid_uv is None:
+        raise RuntimeError(f"Wrist calibration failed to find target in base frame: {d0.reason}")
+
+    # Track the same object tightly around d0 across the X and Y nudges
+    track_cfg = {"wrist_servo": {**scfg_seed, "pinch_uv": list(d0.centroid_uv), "roi_radius_px": [140, 110]}}
+    dx, visx = detect_target_in_wrist_frame(fx, track_cfg, prefer_bright=prefer_bright)
+    dy, visy = detect_target_in_wrist_frame(fy, track_cfg, prefer_bright=prefer_bright)
+    cv2.imwrite("data/wrist_calib_x.jpg", visx)
+    cv2.imwrite("data/wrist_calib_y.jpg", visy)
+    if not (dx.found and dy.found and dx.centroid_uv and dy.centroid_uv):
+        raise RuntimeError(f"Wrist calibration failed to track target across nudges: dx={dx.reason}, dy={dy.reason}")
+
+    print(
+        f"Tracked centroids px: base={tuple(round(v, 1) for v in d0.centroid_uv)} | "
+        f"+X={tuple(round(v, 1) for v in dx.centroid_uv)} | +Y={tuple(round(v, 1) for v in dy.centroid_uv)}"
+    )
+
+    ux = (d0.centroid_uv[0] - dx.centroid_uv[0]) / step_m
+    vx = (d0.centroid_uv[1] - dx.centroid_uv[1]) / step_m
+    uy = (d0.centroid_uv[0] - dy.centroid_uv[0]) / step_m
+    vy = (d0.centroid_uv[1] - dy.centroid_uv[1]) / step_m
+    det = ux * vy - uy * vx
+    if abs(det) < 1e-3:
+        raise RuntimeError("Degenerate wrist pixel shifts; check data/wrist_calib_ref.jpg and retry.")
+
+    inv = [[vy / det * 1000.0, -uy / det * 1000.0], [-vx / det * 1000.0, ux / det * 1000.0]]
+    mm_per_px = 0.5 * (math.hypot(inv[0][0], inv[1][0]) + math.hypot(inv[0][1], inv[1][1]))
+    u_axis = [round(inv[0][0] / mm_per_px, 3), round(inv[1][0] / mm_per_px, 3)]
+    v_axis = [round(inv[0][1] / mm_per_px, 3), round(inv[1][1] / mm_per_px, 3)]
+    dot = u_axis[0] * v_axis[0] + u_axis[1] * v_axis[1]
+
+    pocket_note = ""
+    pinch_u, pinch_v = d0.centroid_uv[0], d0.centroid_uv[1]
+    if is_pitched_20:
+        pocket_inset = float((ws.get("pitched_reach") or {}).get("grip_pocket_inset_m", 0.012))
+        pocket_r_m = pocket_inset * math.cos(math.radians(pitch_deg))
+        if pocket_r_m > 0.0:
+            # Shifting robot tip +pocket_r_m along +X moves stationary target by -(ux, vx)*pocket_r_m in image
+            pinch_u -= ux * pocket_r_m
+            pinch_v -= vx * pocket_r_m
+            pocket_note = f"  # shifted +{pocket_r_m * 1000.0:.1f}mm (+R) into jaw pocket behind closed tips"
+
+    pinch_xy = [round(pinch_u), round(pinch_v)]
+    target_section = "workspace.wrist_servo.pitched_20" if is_pitched_20 else "workspace.wrist_servo"
+    print(f"\n=== Paste into config/hardware.yaml under `{target_section}` (debug -> data/wrist_calib_*.jpg) ===")
+    if is_pitched_20:
+        print("  enabled: true")
+        print("  ignore_dark_jaws: true")
+        print("  roi_radius_px: [135, 95]")
+    print(f"  pinch_uv: {pinch_xy}{pocket_note}")
+    print(f"  mm_per_px: {mm_per_px:.4f}")
+    print(f"  u_axis_to_grip: {u_axis}")
+    print(f"  v_axis_to_grip: {v_axis}  # dot={dot:+.2f}")
+    if not (0.08 <= mm_per_px <= 0.80) or abs(dot) > 0.45:
+        print("  WARNING: Scale or orthogonality looks off (check data/wrist_calib_*.jpg); do not apply blindly.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Calibrate ArUco mat homography and/or verify with SO-101 arm.")
     parser.add_argument("--config", default="config/hardware.yaml")
@@ -486,10 +607,30 @@ def main() -> None:
     parser.add_argument("--z", type=float, default=0.024, help="Hover Z height in meters (default: 0.024).")
     parser.add_argument("--open-gripper", action="store_true", help="Keep gripper open instead of closed tip.")
     parser.add_argument("--torque-off", action="store_true", help="Use torque-OFF hand touch + FK instead of IK jog.")
+    parser.add_argument(
+        "--calibrate-wrist",
+        action="store_true",
+        help="Probe two 18mm nudges with the arm to measure wrist camera mm/px and axis signs.",
+    )
+    parser.add_argument(
+        "--pitch",
+        type=float,
+        default=-90.0,
+        help="Wrist pitch angle in degrees for --calibrate-wrist (e.g. -90 or -20; default: -90).",
+    )
+    parser.add_argument(
+        "--colored-target",
+        action="store_true",
+        help="Disable bright-white treat filter during --calibrate-wrist (use if calibrating on a dark/colored block).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Run without driving physical servos.")
     args = parser.parse_args()
 
     cfg = load_hardware_config(args.config)
+
+    if args.calibrate_wrist:
+        run_wrist_calibrate(cfg, args)
+        return
 
     if args.verify_marker is not None:
         run_verify_marker(cfg, args)

@@ -307,3 +307,71 @@ def test_gemini_minimal_thinking_media_resolution_and_jpeg_downscale(monkeypatch
     decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert decoded is not None
     assert decoded.shape[:2] == (360, 640)
+
+
+def test_orchestrator_skips_cup_verification_when_brain_verify_drops_false() -> None:
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    orch = DrinkAssistantOrchestrator(
+        cfg={
+            "kinematics": _sample_kin_cfg(),
+            "workspace": _sample_workspace_cfg(),
+            "brain": {"verify_drops": False, "max_retries": 0},
+        },
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=MagicMock(),
+        arm=MagicMock(home_pose_deg={"shoulder_pan": 0.0}),
+    )
+    assert orch.verify_drops is False
+
+    # Future-tense plan reply is never spoken literally after completing the drop
+    mock_cams = MagicMock()
+    mock_cams.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    mock_cams.encode_jpeg.return_value = b"jpeg"
+    mock_brain = MagicMock()
+    from src.brain.gemini_hydrogen import PickDropAction
+
+    mock_brain.plan_task.return_value = PlanResponse(
+        feasible=True,
+        spoken_reply="I'll pick up the marshmallow and drop it into the cup.",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[0, 200],
+                pick_box=[0, 190, 20, 210],
+                grasp_p1=[0, 190],
+                grasp_p2=[0, 210],
+                estimated_height_mm=15,
+                cup_point=[120, 160],
+            )
+        ],
+    )
+    mock_gk = MagicMock()
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={
+            "kinematics": _sample_kin_cfg(),
+            "workspace": {
+                **_sample_workspace_cfg(),
+                "item_pick_z_m": {"marshmallow": 0.018},
+                "cup_rim_z_m": 0.088,
+                "transit_z_m": 0.110,
+                "cup_drop_z_m": 0.102,
+            },
+            "brain": {"verify_drops": False, "max_retries": 0},
+        },
+        calibration=cal,
+        brain=mock_brain,
+        cameras=mock_cams,
+        arm=MagicMock(home_pose_deg={j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}),
+        gatekeeper=mock_gk,
+        mode="cocoa",
+    )
+    assert orch2.handle_request("put a marshmallow in the cup") is True
+    assert any("all done" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
+    assert not any("i'll pick up" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)

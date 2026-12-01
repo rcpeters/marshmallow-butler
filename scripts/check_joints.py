@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 import time
@@ -11,15 +12,24 @@ from pathlib import Path
 
 from src.config import load_hardware_config, update_yaml_numeric_keys
 from src.hardware.arm import SafeSO101Arm
+from scripts.measure_base_height import measure_base_height_from_pose  # noqa: F401 (backward-compat re-export)
 from src.hardware.feetech_bus import (
     DEFAULT_SO101_MOTOR_IDS,
     STS_STEPS_PER_REV,
     ArmCalibration,
     FeetechArmBus,
     JointCalibration,
+    joints_to_ticks,
     ticks_to_joints,
 )
-from src.skills.ik_controller import ARM_JOINTS, SO101Kinematics
+from src.skills.ik_controller import (
+    ARM_JOINTS,
+    SO101Kinematics,
+    _build_vertical_z_steps,
+    _try_solve_ik_within_limits,
+    parse_joint_limits,
+)
+from src.skills.pick_planner import apply_radial_reach_comp_xy, compute_radial_sag_comp_m
 
 # Positive direction prompts matching SO101Kinematics conventions
 _SIGN_PROMPTS: list[tuple[str, str]] = [
@@ -227,76 +237,6 @@ def _run_test_grip(cfg: dict, threshold_override: int | None = None, delta_overr
         arm.move_to_joints(pose, duration_s=0.5)
 
 
-def measure_base_height_from_pose(
-    ik: SO101Kinematics,
-    pose_deg: dict[str, float],
-    z_ref_m: float = 0.0,
-) -> tuple[float, tuple[float, float, float]]:
-    """Infer kinematics.base_height_m from a torque-OFF pose touching known height `z_ref_m`."""
-    fk_x, fk_y, fk_z = ik.solve_fk(pose_deg)
-    measured = ik.base_height_m + (float(z_ref_m) - fk_z)
-    return round(measured, 4), (fk_x, fk_y, fk_z)
-
-
-def _run_measure_base_height(
-    bus: FeetechArmBus,
-    cal: ArmCalibration,
-    cfg: dict,
-    config_path: str,
-    z_ref_m: float = 0.0,
-    once: bool = False,
-) -> None:
-    motor_ids = {j: cal.joints[j].motor_id for j in ARM_JOINTS}
-    ik = SO101Kinematics(cfg["kinematics"])
-    old_h = ik.base_height_m
-    samples: list[float] = []
-
-    print(f"\n=== Measure Base Height (`base_height_m`, Torque OFF, z_ref={z_ref_m * 100:.1f} cm) ===")
-    print(f"Current config kinematics.base_height_m: {old_h:.4f} m ({old_h * 100:.2f} cm)")
-
-    if once:
-        poses = ticks_to_joints(bus.read_all_positions(motor_ids), cal)
-        measured, (fk_x, fk_y, _) = measure_base_height_from_pose(ik, poses, z_ref_m=z_ref_m)
-        delta_cm = (measured - old_h) * 100.0
-        print(
-            f"  Sample (xy=({fk_x:+.3f}, {fk_y:+.3f})m): base_height_m={measured:.4f} m "
-            f"({measured * 100:.2f} cm, delta={delta_cm:+.2f} cm)"
-        )
-        return
-
-    print("Close the gripper tips together and rest them lightly on the reference surface pointing down.")
-    while True:
-        prompt = (
-            "Press Enter to sample #1..."
-            if not samples
-            else f"Move tip to another spot on the mat & press Enter for sample #{len(samples) + 1} (or type 'done'): "
-        )
-        resp = input(prompt).strip().lower()
-        if samples and resp in ("d", "done", "q", "quit"):
-            break
-        poses = ticks_to_joints(bus.read_all_positions(motor_ids), cal)
-        measured, (fk_x, fk_y, _) = measure_base_height_from_pose(ik, poses, z_ref_m=z_ref_m)
-        samples.append(measured)
-        print(
-            f"  Sample #{len(samples)} (xy=({fk_x:+.3f}, {fk_y:+.3f})m, "
-            f"lift={poses['shoulder_lift']:.1f}°, elbow={poses['elbow_flex']:.1f}°, wrist={poses['wrist_flex']:.1f}°): "
-            f"base_height_m={measured:.4f} m ({measured * 100:.2f} cm)"
-        )
-
-    mean_h = round(sum(samples) / len(samples), 4)
-    spread_mm = (max(samples) - min(samples)) * 1000.0
-    delta_cm = (mean_h - old_h) * 100.0
-    print(f"\n  Mean base_height_m: {mean_h:.4f} m ({mean_h * 100:.2f} cm | delta={delta_cm:+.2f} cm | spread={spread_mm:.1f} mm)")
-
-    ans = input(f"Update kinematics.base_height_m in {config_path}? [y/N]: ").strip().lower()
-    if ans in ("y", "yes"):
-        if update_yaml_numeric_keys(config_path, {"base_height_m": mean_h}, decimals=4, section_header="kinematics"):
-            print(f"Updated base_height_m={mean_h:.4f} in {config_path}.")
-            print("Reminder: re-run generate_workspace_print.py if you want updated Pink/Red reach zones, and check --capture-home.")
-        else:
-            print(f"Could not update {config_path} in-place; set `base_height_m: {mean_h:.4f}` manually.")
-
-
 def _run_sign_wizard(bus: FeetechArmBus, motor_ids: dict[str, int]) -> None:
     print("\n=== Interactive Servo Direction / Polarity Wizard (Torque OFF) ===")
     print("First, hold the arm STRAIGHT UPRIGHT (flagpole pose, gripper half-open).")
@@ -347,6 +287,531 @@ def _run_sign_wizard(bus: FeetechArmBus, motor_ids: dict[str, int]) -> None:
         print(f"    {joint}: {signs.get(joint, 1.0)}")
 
 
+_XYZ_STEP_PRESETS_M = {
+    "1": 0.001,
+    "0.001": 0.001,
+    "5": 0.005,
+    "0.005": 0.005,
+    "0": 0.010,
+    "10": 0.010,
+    "0.010": 0.010,
+    "0.01": 0.010,
+}
+
+
+def resolve_two_angle_jog_ik(
+    ik: SO101Kinematics,
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    pitch_mode: str = "auto",
+    gripper_pct: float = 0.0,
+    limits: dict[str, tuple[float, float]] | None = None,
+    kin_cfg: dict | None = None,
+) -> tuple[float, dict[str, float]]:
+    """Solve IK using only -90 deg or -20 deg (applying radial comp if `kin_cfg` is provided)."""
+    cx, cy = apply_radial_reach_comp_xy(x_m, y_m, kin_cfg) if kin_cfg else (x_m, y_m)
+    cz = z_m + (compute_radial_sag_comp_m(x_m, y_m, kin_cfg) if kin_cfg else 0.0)
+    if pitch_mode in ("-90", "-20"):
+        p_deg = float(pitch_mode)
+        joints = _try_solve_ik_within_limits(ik, (cx, cy, cz), gripper_pct, 0.0, p_deg, limits)
+        if joints is None:
+            ik.solve_ik(cx, cy, cz, gripper_pct=gripper_pct, wrist_roll_deg=0.0, pitch_deg=p_deg)
+            raise ValueError(f"Target ({x_m:.3f}, {y_m:.3f}, {z_m:.3f})m outside joint limits at pitch={p_deg:.0f}deg.")
+        return p_deg, joints
+
+    for p_deg in (-90.0, -20.0):
+        joints = _try_solve_ik_within_limits(ik, (cx, cy, cz), gripper_pct, 0.0, p_deg, limits)
+        if joints is not None:
+            return p_deg, joints
+
+    ik.solve_ik(cx, cy, cz, gripper_pct=gripper_pct, wrist_roll_deg=0.0, pitch_deg=-20.0)
+    raise ValueError(f"Target ({x_m:.3f}, {y_m:.3f}, {z_m:.3f})m unreachable at -90 or -20 deg.")
+
+
+def parse_xyz_jog_command(raw: str, current_step_m: float = 0.001) -> tuple[str, Any]:
+    """Parse one interactive XYZ micro-jog line (step presets 0.001/0.005/0.010m, WASD/UN, jump, pitch, gripper)."""
+    txt = raw.strip().lower()
+    if txt in {"q", "quit", "exit", "h", "home"}:
+        return ("quit", None)
+    if txt in _XYZ_STEP_PRESETS_M:
+        return ("step", _XYZ_STEP_PRESETS_M[txt])
+    if txt == "p":
+        return ("toggle_pitch", None)
+    if txt == "o":
+        return ("gripper", 75.0)
+    if txt == "c":
+        return ("gripper", 0.0)
+
+    parts = txt.split()
+    if not parts:
+        raise ValueError("Empty command.")
+    if parts[0] == "step" and len(parts) == 2:
+        step_val = float(parts[1])
+        if step_val <= 0.0:
+            raise ValueError("Step size must be positive.")
+        return ("step", step_val)
+    if parts[0] == "g" and len(parts) == 2:
+        return ("gripper", max(0.0, min(100.0, float(parts[1]))))
+
+    axis_map = {
+        "w": (1.0, 0.0, 0.0),
+        "s": (-1.0, 0.0, 0.0),
+        "a": (0.0, 1.0, 0.0),
+        "d": (0.0, -1.0, 0.0),
+        "u": (0.0, 0.0, 1.0),
+        "n": (0.0, 0.0, -1.0),
+    }
+    if parts[0] in axis_map and len(parts) in (1, 2):
+        step_m = float(parts[1]) if len(parts) == 2 else float(current_step_m)
+        ux, uy, uz = axis_map[parts[0]]
+        return ("delta", (ux * step_m, uy * step_m, uz * step_m))
+
+    if len(parts) == 3:
+        return ("goto", (float(parts[0]), float(parts[1]), float(parts[2])))
+
+    raise ValueError(f"Unrecognized command: '{raw}'")
+
+
+_PID_PRESETS: dict[str, dict[str, dict[str, int]]] = {
+    "stock": {
+        j: {"p": 16, "d": 32, "i": 0, "cw_dead": 1, "ccw_dead": 1}
+        for j in ARM_JOINTS
+    },
+    "firm": {
+        "shoulder_pan": {"p": 24, "d": 32, "i": 4, "cw_dead": 1, "ccw_dead": 1},
+        "shoulder_lift": {"p": 32, "d": 32, "i": 6, "cw_dead": 1, "ccw_dead": 1},
+        "elbow_flex": {"p": 32, "d": 32, "i": 6, "cw_dead": 1, "ccw_dead": 1},
+        "wrist_flex": {"p": 28, "d": 32, "i": 4, "cw_dead": 1, "ccw_dead": 1},
+        "wrist_roll": {"p": 16, "d": 32, "i": 0, "cw_dead": 1, "ccw_dead": 1},
+        "gripper": {"p": 16, "d": 32, "i": 0, "cw_dead": 1, "ccw_dead": 1},
+    },
+}
+
+
+def parse_pid_command(raw: str, motor_ids: dict[str, int]) -> tuple[str, Any]:
+    """Parse an interactive --pid inspector/tuner command."""
+    txt = raw.strip().lower()
+    if not txt or txt in {"r", "refresh"}:
+        return ("refresh", None)
+    if txt in {"q", "quit", "exit"}:
+        return ("quit", None)
+
+    parts = txt.split()
+    if parts[0] == "preset" and len(parts) == 2 and parts[1] in _PID_PRESETS:
+        return ("preset", _PID_PRESETS[parts[1]])
+    if parts[0] == "hold" and len(parts) in (1, 4):
+        xyz = (0.300, 0.000, 0.020) if len(parts) == 1 else (float(parts[1]), float(parts[2]), float(parts[3]))
+        return ("hold", xyz)
+
+    # Resolve target motor ID from joint name or numeric ID
+    id_to_joint = {int(mid): j for j, mid in motor_ids.items()}
+    if parts[0] in motor_ids:
+        target_id = int(motor_ids[parts[0]])
+    elif parts[0].isdigit() and int(parts[0]) in id_to_joint:
+        target_id = int(parts[0])
+    else:
+        raise ValueError(f"Unrecognized command or joint '{parts[0]}'.")
+
+    if len(parts) < 2:
+        raise ValueError("Provide values: e.g. 'shoulder_lift 32 32 6 1' or '2 p=32 i=6'")
+
+    updates: dict[str, int] = {}
+    if any("=" in tok for tok in parts[1:]):
+        for tok in parts[1:]:
+            if "=" not in tok:
+                raise ValueError(f"Expected key=val token, got '{tok}'")
+            k, v = tok.split("=", 1)
+            val = int(v)
+            if k in {"p", "d", "i"}:
+                updates[k] = max(0, min(254, val))
+            elif k in {"dead", "deadband"}:
+                updates["cw_dead"] = max(0, min(32, val))
+                updates["ccw_dead"] = max(0, min(32, val))
+            elif k in {"cw", "cw_dead"}:
+                updates["cw_dead"] = max(0, min(32, val))
+            elif k in {"ccw", "ccw_dead"}:
+                updates["ccw_dead"] = max(0, min(32, val))
+            else:
+                raise ValueError(f"Unknown PID field '{k}' (use p, d, i, dead, cw_dead, ccw_dead)")
+    else:
+        nums = [int(tok) for tok in parts[1:]]
+        if len(nums) > 4:
+            raise ValueError("Too many numbers (expected: <p> [<d> [<i> [<dead>]]]).")
+        keys = ("p", "d", "i", "dead")
+        for k, val in zip(keys, nums):
+            if k == "dead":
+                updates["cw_dead"] = max(0, min(32, val))
+                updates["ccw_dead"] = max(0, min(32, val))
+            else:
+                updates[k] = max(0, min(254, val))
+
+    return ("set", (target_id, id_to_joint[target_id], updates))
+
+
+def _print_pid_table(bus: FeetechArmBus, motor_ids: dict[str, int]) -> None:
+    print("\n=== STS3215 Power & PID Table ===")
+    print("  Joint          ID |  Volt  Temp | MaxTrq TrqLim |   P   D   I | Dead(CW/CCW)")
+    print("  " + "-" * 74)
+    for joint in ARM_JOINTS:
+        mid = motor_ids[joint]
+        info = bus.read_pid_and_power(mid)
+        v_warn = "!" if info["voltage_v"] < 6.8 else " "
+        print(
+            f"  {joint:14s} {mid:2d} | {info['voltage_v']:4.1f}V{v_warn} {info['temp_c']:3d}C | "
+            f"{info['max_torque']:6d} {info['torque_limit']:6d} | "
+            f"{info['p']:3d} {info['d']:3d} {info['i']:3d} | "
+            f"{info['cw_dead']:2d} / {info['ccw_dead']:2d}"
+        )
+
+
+def _run_pid_hold_test(
+    cfg: dict,
+    motor_ids: dict[str, int],
+    xyz: tuple[float, float, float],
+    *,
+    port_override: str | None = None,
+) -> None:
+    ik = SO101Kinematics(cfg["kinematics"])
+    limits = parse_joint_limits(cfg.get("arm"))
+    pitch_deg, cmd_joints = resolve_two_angle_jog_ik(ik, xyz[0], xyz[1], xyz[2], pitch_mode="auto", limits=limits)
+    arm_cfg = {**cfg["arm"], "port": port_override or cfg["arm"]["port"]}
+    print(f"\nRunning live torque-ON hold test at {xyz} (pitch={pitch_deg:.1f} deg)...")
+    with SafeSO101Arm(arm_cfg, dry_run=False) as arm:
+        try:
+            arm.move_home()
+            _move_xyz_safely(
+                arm, ik, xyz[0], xyz[1], xyz[2], pitch_deg=pitch_deg, gripper_pct=0.0, limits=limits, lift_first=True
+            )
+            time.sleep(0.6)
+            live = arm.get_current_pose_deg()
+            fk = ik.solve_fk(live)
+            print(f"  Req: ({xyz[0]:.4f}, {xyz[1]:.4f}, {xyz[2]:.4f})m | Enc FK: ({fk[0]:.4f}, {fk[1]:.4f}, {fk[2]:.4f})m")
+            assert arm._bus is not None
+            for joint in ARM_JOINTS:
+                err = live[joint] - cmd_joints[joint]
+                load = arm._bus.read_load(motor_ids[joint])
+                cur_ma = arm._bus.read_current_ma(motor_ids[joint])
+                print(
+                    f"  {joint:14s}: cmd={cmd_joints[joint]:7.2f} live={live[joint]:7.2f} "
+                    f"(err={err:+6.2f}) | load={load:+5d} cur={cur_ma:5.0f}mA"
+                )
+        finally:
+            try:
+                safe_j = _try_solve_ik_within_limits(ik, (xyz[0], xyz[1], xyz[2] + 0.05), 0.0, 0.0, pitch_deg, limits)
+                if safe_j is not None:
+                    arm.move_to_joints(safe_j, duration_s=0.7)
+            except Exception:
+                pass
+            arm.move_home()
+
+
+def _run_pid_tuner(
+    bus: FeetechArmBus,
+    cal: ArmCalibration | None,
+    cfg: dict,
+    motor_ids: dict[str, int],
+    *,
+    port_override: str | None = None,
+) -> None:
+    _ = cal
+    _print_pid_table(bus, motor_ids)
+    print(
+        "\nCommands: '<joint|id> <p> [<d> [<i> [<dead>]]]' (e.g. 'shoulder_lift 32 32 6 1') | "
+        "'2 p=32 i=6' | 'preset stock' / 'preset firm' | 'hold [x y z]' | 'r' refresh | 'q' quit"
+    )
+    while True:
+        try:
+            raw = input("[pid]> ")
+        except EOFError:
+            break
+        try:
+            action, payload = parse_pid_command(raw, motor_ids)
+        except ValueError as exc:
+            print(f"  {exc}")
+            continue
+
+        if action == "quit":
+            break
+        if action == "refresh":
+            _print_pid_table(bus, motor_ids)
+            continue
+        if action == "preset":
+            bus.set_torque(list(motor_ids.values()), enabled=False)
+            for joint, vals in payload.items():
+                bus.write_pid(motor_ids[joint], **vals)
+            print("  Applied preset to all 6 servos.")
+            _print_pid_table(bus, motor_ids)
+            continue
+        if action == "set":
+            mid, jname, updates = payload
+            bus.set_torque([mid], enabled=False)
+            bus.write_pid(mid, **updates)
+            print(f"  Updated {jname} (ID {mid}): {updates}")
+            _print_pid_table(bus, motor_ids)
+            continue
+        if action == "hold":
+            bus.close()
+            try:
+                _run_pid_hold_test(cfg, motor_ids, payload, port_override=port_override)
+            finally:
+                bus.open()
+                bus.set_torque(list(motor_ids.values()), enabled=False)
+            _print_pid_table(bus, motor_ids)
+
+
+def _move_xyz_safely(
+    arm: SafeSO101Arm,
+    ik: SO101Kinematics,
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    *,
+    pitch_deg: float,
+    gripper_pct: float,
+    limits: dict[str, tuple[float, float]],
+    lift_first: bool = True,
+) -> dict[str, float]:
+    if lift_first:
+        cur = arm.get_current_pose_deg()
+        cx, cy, cz = ik.solve_fk(cur)
+        transit_z = max(cz + 0.04, z_m + 0.045, 0.090)
+        lift_try = _try_solve_ik_within_limits(ik, (cx, cy, transit_z), gripper_pct, 0.0, -90.0, limits) or _try_solve_ik_within_limits(
+            ik, (cx, cy, transit_z), gripper_pct, 0.0, -20.0, limits
+        )
+        if lift_try is not None:
+            arm.move_to_joints(lift_try, duration_s=0.9)
+        hover_z = max(z_m + 0.045, 0.055)
+        hover = _try_solve_ik_within_limits(ik, (x_m, y_m, hover_z), gripper_pct, 0.0, pitch_deg, limits)
+        if hover is not None:
+            arm.move_to_joints(hover, duration_s=1.1)
+            z_wps = _build_vertical_z_steps(
+                ik,
+                x_m,
+                y_m,
+                hover_z,
+                z_m,
+                gripper_pct,
+                0.0,
+                pitch_deg,
+                limits,
+                step_m=0.008,
+                final_label="XYZ_TARGET",
+                mid_prefix="XYZ_Z_STEP",
+                total_duration_s=0.8,
+            )
+            if z_wps is not None:
+                for wp in z_wps:
+                    arm.move_to_joints(wp.joints_deg, duration_s=wp.duration_s)
+                return z_wps[-1].joints_deg
+
+    target_joints = ik.solve_ik(x_m, y_m, z_m, gripper_pct=gripper_pct, wrist_roll_deg=0.0, pitch_deg=pitch_deg)
+    arm.move_to_joints(target_joints, duration_s=0.30)
+    return target_joints
+
+
+def _print_xyz_telemetry(
+    ik: SO101Kinematics,
+    arm: SafeSO101Arm,
+    cal: ArmCalibration | None,
+    req_xyz: tuple[float, float, float],
+    cmd_xyz: tuple[float, float, float],
+    start_xyz: tuple[float, float, float],
+    cmd_joints: dict[str, float],
+    pitch_deg: float,
+    step_m: float,
+) -> None:
+    rx, ry, rz = req_xyz
+    cx, cy, cz = cmd_xyz
+    live_deg = arm.get_current_pose_deg()
+    fk_x, fk_y, fk_z = ik.solve_fk(live_deg)
+    live_ticks = joints_to_ticks(live_deg, cal) if cal is not None else {j: 0 for j in ARM_JOINTS}
+    dx_mm = (rx - start_xyz[0]) * 1000.0
+    dy_mm = (ry - start_xyz[1]) * 1000.0
+    dz_mm = (rz - start_xyz[2]) * 1000.0
+    r_m = math.hypot(rx, ry)
+    ang_deg = math.degrees(math.atan2(ry, rx)) if r_m > 1e-6 else 0.0
+
+    print(
+        f"\nReq XYZ: ({rx:.4f}, {ry:.4f}, {rz:.4f}) m | r={r_m:.4f}m ang={ang_deg:+.1f}deg "
+        f"| pitch={pitch_deg:.1f}deg | step={step_m:.3f}m ({step_m * 1000:.0f}mm)"
+    )
+    if abs(cx - rx) > 1e-5 or abs(cy - ry) > 1e-5 or abs(cz - rz) > 1e-5:
+        print(f"CmdComp: ({cx:.4f}, {cy:.4f}, {cz:.4f}) m (runtime radial sag + reach comp)")
+    print(
+        f"Enc FK : ({fk_x:.4f}, {fk_y:.4f}, {fk_z:.4f}) m | "
+        f"Adj from start: dx={dx_mm:+.1f}mm dy={dy_mm:+.1f}mm dz={dz_mm:+.1f}mm"
+    )
+    for joint in ARM_JOINTS:
+        unit = "%" if joint == "gripper" else "deg"
+        print(
+            f"  {joint:14s}: cmd={cmd_joints[joint]:7.2f} {unit:3s} | "
+            f"live={live_deg[joint]:7.2f} {unit:3s} (tick={live_ticks[joint]:4d})"
+        )
+
+
+def _read_xyz_command_line(prompt: str) -> str:
+    """Read one instant keypress on interactive TTYs (or full line after 'j'/'g', or from piped stdin)."""
+    if not sys.stdin.isatty():
+        return input(prompt)
+    try:
+        import termios
+        import tty
+    except ImportError:
+        return input(prompt)
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+    if ch in ("\n", "\r"):
+        sys.stdout.write("\n")
+        return ""
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    if ch == "\x04":
+        raise EOFError
+
+    low = ch.lower()
+    if low in {"j", "/", ":"}:
+        sys.stdout.write("\n")
+        return input("Enter XYZ jump ('x y z' in m) or command: ")
+    if low == "g":
+        sys.stdout.write("g ")
+        sys.stdout.flush()
+        rest = input()
+        return f"g {rest}"
+    sys.stdout.write(ch + "\n")
+    sys.stdout.flush()
+    return ch
+
+
+def _run_xyz_jog(
+    cfg: dict,
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    *,
+    pitch_mode: str = "auto",
+    step_m: float = 0.001,
+    gripper_pct: float = 0.0,
+    use_comp: bool = True,
+    dry_run: bool = False,
+) -> None:
+    kin_cfg = cfg["kinematics"]
+    ik = SO101Kinematics(kin_cfg)
+    limits = parse_joint_limits(cfg.get("arm"))
+    cur_step = float(step_m)
+    cur_grip = float(gripper_pct)
+    start_xyz = (float(x_m), float(y_m), float(z_m))
+    rx, ry, rz = start_xyz
+    active_kin = kin_cfg if use_comp else None
+
+    def _comp_xyz(tx: float, ty: float, tz: float) -> tuple[float, float, float]:
+        if active_kin is None:
+            return tx, ty, tz
+        cx_, cy_ = apply_radial_reach_comp_xy(tx, ty, active_kin)
+        cz_ = tz + compute_radial_sag_comp_m(tx, ty, active_kin)
+        return cx_, cy_, cz_
+
+    active_pitch, cmd_joints = resolve_two_angle_jog_ik(
+        ik, rx, ry, rz, pitch_mode=pitch_mode, gripper_pct=cur_grip, limits=limits, kin_cfg=active_kin
+    )
+    cx, cy, cz = _comp_xyz(rx, ry, rz)
+
+    with SafeSO101Arm(cfg["arm"], dry_run=dry_run) as arm:
+        cal = arm._calibration
+        arm.move_home()
+        cmd_joints = _move_xyz_safely(
+            arm, ik, cx, cy, cz, pitch_deg=active_pitch, gripper_pct=cur_grip, limits=limits, lift_first=True
+        )
+        _print_xyz_telemetry(ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step)
+        print(
+            "\nCommands (instant keypress, no Enter needed): "
+            "w/s (+/-X) a/d (+/-Y) u/n (+/-Z) | "
+            "1/5/0 (step 0.001/0.005/0.010m) | p (toggle -90/-20) | "
+            "g <pct>/o/c | j ('x y z' jump) | h/q (home & exit)"
+        )
+
+        try:
+            while True:
+                try:
+                    raw = _read_xyz_command_line(
+                        f"[xyz @ ({rx:.4f},{ry:.4f},{rz:.4f}) step={cur_step:.3f}m p={active_pitch:.0f}]> "
+                    )
+                except EOFError:
+                    break
+                if not raw.strip():
+                    continue
+                try:
+                    action, payload = parse_xyz_jog_command(raw, current_step_m=cur_step)
+                except ValueError as exc:
+                    print(f"  {exc}")
+                    continue
+
+                if action == "quit":
+                    break
+                if action == "step":
+                    cur_step = float(payload)
+                    print(f"  Step size -> {cur_step:.3f} m ({cur_step * 1000:.1f} mm)")
+                    continue
+
+                nx, ny, nz = rx, ry, rz
+                next_mode = pitch_mode
+                next_grip = cur_grip
+                lift_jump = False
+                if action == "delta":
+                    nx, ny, nz = rx + payload[0], ry + payload[1], rz + payload[2]
+                elif action == "goto":
+                    nx, ny, nz = payload[0], payload[1], payload[2]
+                    lift_jump = True
+                elif action == "toggle_pitch":
+                    next_mode = "-20" if active_pitch <= -89.9 else "-90"
+                elif action == "gripper":
+                    next_grip = float(payload)
+
+                try:
+                    new_pitch, new_joints = resolve_two_angle_jog_ik(
+                        ik, nx, ny, nz, pitch_mode=next_mode, gripper_pct=next_grip, limits=limits, kin_cfg=active_kin
+                    )
+                except ValueError as exc:
+                    print(f"  Unreachable: {exc}")
+                    continue
+
+                rx, ry, rz = nx, ny, nz
+                active_pitch = new_pitch
+                pitch_mode = next_mode
+                cur_grip = next_grip
+                cx, cy, cz = _comp_xyz(rx, ry, rz)
+                cmd_joints = _move_xyz_safely(
+                    arm,
+                    ik,
+                    cx,
+                    cy,
+                    cz,
+                    pitch_deg=active_pitch,
+                    gripper_pct=cur_grip,
+                    limits=limits,
+                    lift_first=lift_jump,
+                )
+                _print_xyz_telemetry(ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step)
+        finally:
+            try:
+                safe_z = max(cz + 0.05, 0.085)
+                lift_back = _try_solve_ik_within_limits(ik, (cx, cy, safe_z), cur_grip, 0.0, active_pitch, limits)
+                if lift_back is not None:
+                    arm.move_to_joints(lift_back, duration_s=0.7)
+            except Exception:
+                pass
+            arm.move_home()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Inspect SO-101 joint angles, calibration margins, and servo polarity (Torque OFF)."
@@ -381,24 +846,58 @@ def main() -> None:
         help="Override baseline load_delta rise (0..1000) for --test-grip.",
     )
     parser.add_argument(
-        "--measure-base-height",
-        action="store_true",
-        help="Measure kinematics.base_height_m from torque-OFF FK with tip touching z_ref (default z=0 mat).",
+        "--xyz",
+        nargs=3,
+        type=float,
+        default=None,
+        metavar=("X", "Y", "Z"),
+        help="Move arm to (X, Y, Z) meters using -90/-20 IK, print servo angles, and enter 0.001m micro-jog loop.",
     )
     parser.add_argument(
-        "--z-ref",
+        "--pitch",
+        choices=("auto", "-90", "-20"),
+        default="auto",
+        help="Pitch angle policy for --xyz (default: auto = -90 first, -20 fallback).",
+    )
+    parser.add_argument(
+        "--step",
+        type=float,
+        default=0.001,
+        help="Initial micro-jog step size in meters for --xyz (default: 0.001 = 1mm).",
+    )
+    parser.add_argument(
+        "--gripper",
         type=float,
         default=0.0,
-        help="Reference surface height in meters for --measure-base-height (default: 0.0).",
+        help="Initial gripper opening %% for --xyz (default: 0.0 closed tip).",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Run --xyz without moving physical servos.")
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Disable runtime radial_sag/reach compensation during --xyz (test raw uncompensated IK).",
     )
     parser.add_argument(
-        "--once",
+        "--pid",
         action="store_true",
-        help="Read one sample immediately without prompts (for --measure-base-height).",
+        help="Inspect servo voltage, temperature, and STS3215 PID/deadband registers with interactive tuning.",
     )
     args = parser.parse_args()
 
     cfg = load_hardware_config(args.config)
+    if args.xyz is not None:
+        _run_xyz_jog(
+            cfg,
+            args.xyz[0],
+            args.xyz[1],
+            args.xyz[2],
+            pitch_mode=args.pitch,
+            step_m=args.step,
+            gripper_pct=args.gripper,
+            use_comp=not args.raw,
+            dry_run=args.dry_run,
+        )
+        return
     if args.test_grip:
         _run_test_grip(cfg, threshold_override=args.threshold, delta_override=args.delta)
         return
@@ -424,14 +923,13 @@ def main() -> None:
         bus.set_torque(list(motor_ids.values()), enabled=False)
         if cal is not None:
             _run_audit(bus, cal)
-        if args.check_signs:
+        if args.pid:
+            _run_pid_tuner(bus, cal, cfg, motor_ids, port_override=args.port)
+        elif args.check_signs:
             _run_sign_wizard(bus, motor_ids)
         elif args.capture_home:
             assert cal is not None
             _run_capture_home(bus, cal, args.config)
-        elif args.measure_base_height:
-            assert cal is not None
-            _run_measure_base_height(bus, cal, cfg, args.config, z_ref_m=args.z_ref, once=args.once)
         elif args.calibrate_gripper:
             assert cal is not None
             _run_calibrate_gripper(bus, cal, args.config, low_cm=args.low_cm, high_cm=args.high_cm)

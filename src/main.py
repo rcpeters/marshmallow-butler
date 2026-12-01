@@ -3,22 +3,39 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import logging
+import math
 import threading
+from pathlib import Path
 from typing import Any, Iterator, Literal
+
+import cv2
 
 from src.brain.gemini_hydrogen import GeminiHydrogenBrain, PickDropAction, PlanResponse
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig
 from src.skills.calibration import MatCalibration
-from src.skills.ik_controller import SO101Kinematics, build_cup_safe_waypoints
+from src.skills.ik_controller import (
+    SO101Kinematics,
+    Waypoint,
+    build_cup_safe_waypoints,
+    parse_joint_limits,
+    resolve_cup_safe_plan,
+)
 from src.skills.pick_planner import (
     ResolvedActionTargets,
     annotate_action_overlay,
     compute_action_targets,
     resolve_action_contact_cfg,
     save_debug_overlay,
+)
+from src.skills.wrist_vision import (
+    check_pocket_occupied,
+    detect_target_in_wrist_frame,
+    grip_delta_to_base_xy,
+    resolve_wrist_servo_cfg,
 )
 from src.voice.audio_pipeline import WakeWordDetector, WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
@@ -37,7 +54,7 @@ class DrinkAssistantOrchestrator:
         cameras: DualCameraRig,
         arm: SafeSO101Arm,
         gatekeeper: VoiceGatekeeper | None = None,
-        verify_drops: bool = True,
+        verify_drops: bool | None = None,
         mode: Literal["cocoa", "toy"] = "cocoa",
     ) -> None:
         self.cfg = cfg
@@ -46,7 +63,12 @@ class DrinkAssistantOrchestrator:
         self.cameras = cameras
         self.arm = arm
         self.gatekeeper = gatekeeper
-        self.verify_drops = verify_drops
+        brain_cfg = cfg.get("brain") or {}
+        self.verify_drops = (
+            bool(brain_cfg.get("verify_drops", True))
+            if verify_drops is None
+            else bool(verify_drops)
+        )
         self.mode: Literal["cocoa", "toy"] = mode
         self.kinematics = SO101Kinematics(cfg["kinematics"])
 
@@ -56,6 +78,339 @@ class DrinkAssistantOrchestrator:
         print(f"[ROBOT] {message}")
         if self.gatekeeper is not None:
             self.gatekeeper.speak(message)
+
+    def _split_action_waypoints(self, waypoints: list[Waypoint]) -> tuple[list[Waypoint], list[Waypoint], list[Waypoint]]:
+        """Split a pick-and-drop sequence into pre-grasp, pick-and-lift, and transit-home stages."""
+        pre_idx = next((i for i, w in enumerate(waypoints) if w.label == "PRE_GRASP"), None)
+        transit_idx = next((i for i, w in enumerate(waypoints) if w.label == "TRANSIT_OVER_CUP"), None)
+        if pre_idx is None or transit_idx is None or transit_idx <= pre_idx:
+            return waypoints, [], []
+        return waypoints[: pre_idx + 1], waypoints[pre_idx + 1 : transit_idx], waypoints[transit_idx:]
+
+    def _wrist_nudge_pick_xy(
+        self,
+        action: PickDropAction,
+        t: ResolvedActionTargets,
+        waypoints: list[Waypoint],
+    ) -> tuple[ResolvedActionTargets, list[Waypoint], Any]:
+        """Run up to `max_nudge_passes` wrist captures/nudges at PRE_GRASP for closed-loop centering."""
+        ws = self.cfg["workspace"]
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t.cup_xyz[2],
+            "cup_drop_z_m": t.cup_drop_z_m,
+            "transit_z_m": t.transit_z_m,
+        }
+        scfg = resolve_wrist_servo_cfg(ws, pitch_deg=t.pick_pitch_deg)
+        if not scfg.get("enabled", False):
+            return t, waypoints, None
+
+        t_cur = t
+        rebuilt = waypoints
+        open_frame: Any = None
+        max_passes = max(1, int(scfg.get("max_nudge_passes", 2)))
+        min_shift = float(scfg.get("min_correction_m", 0.001))
+        max_shift = float(scfg.get("max_correction_m", 0.022))
+        debug_dir = Path(str(scfg.get("debug_dir", "data")))
+        debug_dir.mkdir(parents=True, exist_ok=True)
+
+        for pass_idx in range(max_passes):
+            try:
+                open_frame = self.cameras.capture_wrist()
+            except Exception as exc:
+                logger.debug("Wrist camera capture skipped at PRE_GRASP (%s)", exc)
+                break
+
+            det, vis = detect_target_in_wrist_frame(
+                open_frame,
+                self.cfg,
+                pitch_deg=t_cur.pick_pitch_deg,
+                prefer_bright=(self.mode == "cocoa"),
+            )
+            dbg_name = "wrist_servo_debug.jpg" if pass_idx == 0 else "wrist_servo_trim_debug.jpg"
+            cv2.imwrite(str(debug_dir / dbg_name), vis)
+            if not det.found:
+                logger.info(
+                    "Wrist centering (pass %d/%d): no foreground blob near jaws (%s); keeping current target.",
+                    pass_idx + 1,
+                    max_passes,
+                    det.reason,
+                )
+                break
+
+            px, py, pz = t_cur.pick_xyz
+            dx_m, dy_m = grip_delta_to_base_xy(
+                det.offset_grip_m[0],
+                det.offset_grip_m[1],
+                pan_rad=math.atan2(py, px),
+                wrist_roll_deg=t_cur.wrist_roll_deg,
+                kin_cfg=self.cfg.get("kinematics"),
+                toy_cfg=ws.get("toy_mode"),
+            )
+            shift_m = math.hypot(dx_m, dy_m)
+            if shift_m < min_shift:
+                logger.info(
+                    "Wrist centering (pass %d/%d): within %.1fmm of jaw center.",
+                    pass_idx + 1,
+                    max_passes,
+                    shift_m * 1000.0,
+                )
+                break
+            if shift_m > max_shift:
+                scale = max_shift / shift_m
+                dx_m, dy_m = dx_m * scale, dy_m * scale
+                shift_m = max_shift
+
+            nx, ny = px + dx_m, py + dy_m
+            try:
+                next_rebuilt = build_cup_safe_waypoints(
+                    ik=self.kinematics,
+                    pick_xyz=(nx, ny, pz),
+                    cup_xyz=t_cur.cup_xyz,
+                    item_type=action.item_type,
+                    workspace_cfg=effective_ws,
+                    home_pose_deg=self.arm.home_pose_deg,
+                    close_pct_override=t_cur.close_pct,
+                    open_pct_override=t_cur.open_pct,
+                    wrist_roll_deg=t_cur.wrist_roll_deg,
+                    joint_limits_deg=parse_joint_limits(self.cfg.get("arm")),
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Wrist nudge (%.1f, %.1f)mm out of IK reach (%s); keeping current.",
+                    dx_m * 1000.0,
+                    dy_m * 1000.0,
+                    exc,
+                )
+                break
+
+            rebuilt = next_rebuilt
+            nudge_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
+            if nudge_wp is not None:
+                logger.info(
+                    "Wrist centering nudge (%d/%d): dx=%+.1fmm dy=%+.1fmm (%.1fmm total)",
+                    pass_idx + 1,
+                    max_passes,
+                    dx_m * 1000.0,
+                    dy_m * 1000.0,
+                    shift_m * 1000.0,
+                )
+                self.arm.move_to_joints(nudge_wp.joints_deg, duration_s=0.45 if pass_idx == 0 else 0.35)
+
+            t_cur = replace(t_cur, pick_xyz=(nx, ny, pz))
+
+        return t_cur, rebuilt, open_frame
+
+    def _reacquire_action_from_overhead(
+        self,
+        prev_action: PickDropAction,
+        request_text: str = "",
+    ) -> tuple[PlanResponse, tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]] | None] | None:
+        """Clear arm home, capture fresh overhead frame, and relocate a dropped/nudged item."""
+        if self.brain is None:
+            return None
+        ws = self.cfg["workspace"]
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        self.arm.move_home()
+        try:
+            frame = self.cameras.capture_overhead()
+            overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
+            retry_query = request_text.strip() or f"pick the {prev_action.item_type} and put it in the cup"
+            new_plan = self.brain.plan_task(overhead_jpeg, retry_query, mode=self.mode)
+        except Exception as exc:
+            logger.warning("Overhead retry re-acquire failed (%s)", exc)
+            return None
+        if not isinstance(new_plan, PlanResponse):
+            return None
+        if not new_plan.feasible or not new_plan.actions:
+            return new_plan, None
+
+        picked = next(
+            (a for a in new_plan.actions if a.item_type == prev_action.item_type),
+            new_plan.actions[0],
+        )
+        t_new = compute_action_targets(self.cfg, self.calibration, picked, mode=self.mode)
+        if t_new.too_wide:
+            return new_plan, None
+        annotated = frame.copy()
+        annotate_action_overlay(
+            annotated,
+            1,
+            picked,
+            t_new.width_m * 1000.0,
+            self.calibration.image_width,
+            self.calibration.image_height,
+        )
+        save_debug_overlay(annotated)
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t_new.cup_xyz[2],
+            "cup_drop_z_m": t_new.cup_drop_z_m,
+            "transit_z_m": t_new.transit_z_m,
+        }
+        try:
+            plan_res = resolve_cup_safe_plan(
+                ik=self.kinematics,
+                pick_xyz=t_new.pick_xyz,
+                cup_xyz=t_new.cup_xyz,
+                item_type=picked.item_type,
+                workspace_cfg=effective_ws,
+                home_pose_deg=self.arm.home_pose_deg,
+                close_pct_override=t_new.close_pct,
+                open_pct_override=t_new.open_pct,
+                wrist_roll_deg=t_new.wrist_roll_deg,
+                joint_limits_deg=joint_limits,
+            )
+        except ValueError as exc:
+            logger.warning("Overhead retry target out of IK reach: %s", exc)
+            return new_plan, None
+        t_planned = replace(
+            t_new,
+            wrist_roll_deg=plan_res.wrist_roll_deg,
+            pick_pitch_deg=plan_res.pick_pitch_deg,
+            cup_pitch_deg=plan_res.cup_pitch_deg,
+        )
+        return new_plan, (picked, t_planned, plan_res.waypoints)
+
+    def _execute_action_with_wrist(
+        self,
+        action: PickDropAction,
+        t: ResolvedActionTargets,
+        waypoints: list[Waypoint],
+        contact_cfg: dict[str, Any],
+        request_text: str = "",
+    ) -> bool:
+        """Execute one pick-and-drop sequence with optional local wrist centering and pocket verification."""
+        ws = self.cfg["workspace"]
+        scfg = ws.get("wrist_servo") or {}
+        action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
+        if not scfg.get("enabled", False):
+            self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
+            return True
+
+        to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
+        if not pick_lift or not transit_home:
+            self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
+            return True
+
+        p20 = scfg.get("pitched_20")
+        has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
+        run_nudge = (t.pick_pitch_deg <= -89.9) or has_pitched_servo
+        self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
+        if run_nudge:
+            t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
+        else:
+            logger.info(
+                "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): pitched_20 wrist servo disabled; checking pocket at upright LIFT_CLEAR.",
+                t.pick_pitch_deg,
+                t.cup_pitch_deg,
+            )
+            t_cur, rebuilt, open_frame = t, waypoints, None
+
+        _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+        grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+
+        max_regrabs = int(scfg.get("max_regrab_attempts", 1))
+        debug_dir = Path(str(scfg.get("debug_dir", "data")))
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        reacquired = False
+        held = True
+        if scfg.get("verify_pocket", True) and max_regrabs > 0:
+            held = False
+            for attempt in range(max_regrabs):
+                try:
+                    closed_frame = self.cameras.capture_wrist()
+                except Exception as exc:
+                    logger.debug("Wrist pocket check skipped (%s)", exc)
+                    held = True
+                    break
+                chk, vis_chk = check_pocket_occupied(
+                    closed_frame,
+                    self.cfg,
+                    reference_open_bgr=open_frame,
+                    prefer_bright=(self.mode == "cocoa"),
+                )
+                cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
+
+                tactile_held = bool(grip_res and grip_res.contact_detected)
+                if chk.occupied or tactile_held:
+                    logger.info("Wrist pocket check OK (fill=%.2f, tactile=%s).", chk.fill_ratio, tactile_held)
+                    held = True
+                    break
+
+                logger.warning(
+                    "Wrist check: jaws appear empty (fill=%.2f, retry %d/%d); re-acquiring target.",
+                    chk.fill_ratio,
+                    attempt + 1,
+                    max_regrabs,
+                )
+                reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
+                if reacq is not None:
+                    new_plan, resolved_new = reacq
+                    if resolved_new is None:
+                        self._speak(
+                            new_plan.spoken_reply
+                            or f"I lost sight of the {action.item_type} after retrying — could you place it back in view?"
+                        )
+                        return False
+                    reacquired = True
+                    action, t_cur, rebuilt = resolved_new
+                    action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
+                    p20 = scfg.get("pitched_20")
+                    has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
+                    run_nudge = (t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo
+                    to_pre, _, _ = self._split_action_waypoints(rebuilt)
+                    self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
+                    if run_nudge:
+                        t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
+                    _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+                    grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+                    continue
+
+                pre_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
+                if pre_wp is None:
+                    break
+                self.arm.move_to_joints(pre_wp.joints_deg, duration_s=0.7)
+                if run_nudge:
+                    t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
+                _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+                grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+                held = True
+
+            if reacquired and not held:
+                try:
+                    final_closed = self.cameras.capture_wrist()
+                except Exception:
+                    held = True
+                else:
+                    chk2, vis_chk2 = check_pocket_occupied(
+                        final_closed,
+                        self.cfg,
+                        reference_open_bgr=open_frame,
+                        prefer_bright=(self.mode == "cocoa"),
+                    )
+                    cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk2)
+                    tactile_held = bool(grip_res and grip_res.contact_detected)
+                    held = bool(chk2.occupied or tactile_held)
+                    if held:
+                        logger.info("Retry wrist pocket check OK (fill=%.2f, tactile=%s).", chk2.fill_ratio, tactile_held)
+                    else:
+                        logger.warning(
+                            "Retry wrist check still empty (fill=%.2f); aborting cup drop and returning home.",
+                            chk2.fill_ratio,
+                        )
+                        self.arm.move_home()
+                        self._speak(
+                            f"Sorry, I couldn't get a clean grip on that {action.item_type} on the retry."
+                        )
+                        return False
+
+        if grip_res is not None:
+            for wp in transit_home:
+                if wp.label in {"TRANSIT_OVER_CUP", "DESCEND_TO_CUP_DROP"}:
+                    wp.joints_deg["gripper"] = grip_res.final_pct
+        self.arm.execute_waypoints(transit_home, contact_cfg=action_contact)
+        return True
 
     def _execute_plan(
         self,
@@ -81,7 +436,7 @@ class DrinkAssistantOrchestrator:
 
             logger.info(
                 "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
-                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s",
+                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_h=%smm drop_z=%.3f",
                 idx,
                 len(plan.actions),
                 self.mode,
@@ -101,6 +456,8 @@ class DrinkAssistantOrchestrator:
                 t.gnd_cup_xy[0],
                 t.gnd_cup_xy[1],
                 tuple(round(v, 3) for v in t.cup_xyz),
+                action.cup_height_mm if action.cup_height_mm is not None else "cfg",
+                t.cup_drop_z_m,
             )
             if t.too_wide:
                 if annotated is not None:
@@ -117,19 +474,27 @@ class DrinkAssistantOrchestrator:
             save_debug_overlay(annotated)
 
         contact_cfg = ws.get("gripper_profiles", {}).get("contact_detection") or {}
-        planned_trajectories = []
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
         for action, t in resolved_list:
             try:
-                waypoints = build_cup_safe_waypoints(
+                effective_ws = {
+                    **ws,
+                    "cup_rim_z_m": t.cup_xyz[2],
+                    "cup_drop_z_m": t.cup_drop_z_m,
+                    "transit_z_m": t.transit_z_m,
+                }
+                plan_res = resolve_cup_safe_plan(
                     ik=self.kinematics,
                     pick_xyz=t.pick_xyz,
                     cup_xyz=t.cup_xyz,
                     item_type=action.item_type,
-                    workspace_cfg=ws,
+                    workspace_cfg=effective_ws,
                     home_pose_deg=self.arm.home_pose_deg,
                     close_pct_override=t.close_pct,
                     open_pct_override=t.open_pct,
                     wrist_roll_deg=t.wrist_roll_deg,
+                    joint_limits_deg=joint_limits,
                 )
             except ValueError as exc:
                 logger.warning("Target out of safe IK reach: %s", exc)
@@ -138,7 +503,20 @@ class DrinkAssistantOrchestrator:
                     "Could you nudge it a touch closer?"
                 )
                 return False
-            planned_trajectories.append((action, waypoints))
+            t_planned = replace(
+                t,
+                wrist_roll_deg=plan_res.wrist_roll_deg,
+                pick_pitch_deg=plan_res.pick_pitch_deg,
+                cup_pitch_deg=plan_res.cup_pitch_deg,
+            )
+            if plan_res.pick_pitch_deg > -89.9 or plan_res.cup_pitch_deg > -89.9:
+                logger.info(
+                    "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
+                    plan_res.pick_pitch_deg,
+                    plan_res.cup_pitch_deg,
+                    plan_res.wrist_roll_deg,
+                )
+            planned_trajectories.append((action, t_planned, plan_res.waypoints))
 
         joke_thread: threading.Thread | None = None
         if self.gatekeeper is not None and planned_trajectories:
@@ -158,14 +536,18 @@ class DrinkAssistantOrchestrator:
             )
             joke_thread.start()
 
+        success = True
         try:
-            for action, waypoints in planned_trajectories:
-                action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
-                self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
+            for action, t, waypoints in planned_trajectories:
+                if not self._execute_action_with_wrist(
+                    action, t, waypoints, contact_cfg=contact_cfg, request_text=request_text
+                ):
+                    success = False
+                    break
         finally:
             if joke_thread is not None:
                 joke_thread.join(timeout=20.0)
-        return True
+        return success
 
     def _encode_brain_jpeg(self, frame: Any, kind: Literal["plan", "verify"]) -> bytes:
         brain_cfg = self.cfg.get("brain", {})
@@ -232,7 +614,10 @@ class DrinkAssistantOrchestrator:
                 return False
 
             if not self.verify_drops:
-                self._speak(plan.spoken_reply)
+                reply = (plan.spoken_reply or "").strip()
+                if not reply or reply.lower().startswith(("i'll ", "i will ", "let me ", "i'm going to ")):
+                    reply = "There you are, all done!"
+                self._speak(reply)
                 return True
 
             try:
@@ -304,7 +689,11 @@ def handle_voice_transcript(
     if decision is not None:
         logger.info("Fast-matched command -> %s", decision)
     else:
-        decision = gatekeeper.evaluate_transcript(text, mode=orchestrator.mode)
+        try:
+            decision = gatekeeper.evaluate_transcript(text, mode=orchestrator.mode)
+        except Exception as exc:
+            logger.warning("Local Gemma gatekeeper request failed (%s); ignoring transcript.", exc)
+            return False
     if decision.mode_switch in ("cocoa", "toy"):
         orchestrator.mode = decision.mode_switch
         logger.info("Switched assistant mode -> %s", orchestrator.mode)
@@ -428,7 +817,7 @@ def main() -> None:
             cameras=cameras,
             arm=arm,
             gatekeeper=gatekeeper,
-            verify_drops=not args.no_verify,
+            verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
             mode=initial_mode,
         )
         if args.mode == "voice":

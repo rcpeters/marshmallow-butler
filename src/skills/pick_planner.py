@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -16,15 +17,20 @@ from src.skills.calibration import (
     resolve_toy_pick_heights,
 )
 from src.skills.ik_controller import (
+    ARM_JOINTS,
+    SO101Kinematics,
     compute_close_pct_for_width,
     compute_open_pct_for_width,
     compute_wrist_roll_deg,
+    parse_joint_limits,
+    resolve_cup_safe_plan,
 )
+from src.skills.wrist_vision import grip_delta_to_base_xy
 
 
 @dataclass(frozen=True)
 class ResolvedActionTargets:
-    """Resolved 3D pick/cup coordinates, jaw sizing, and roll for one PickDropAction."""
+    """Resolved 3D pick/cup coordinates, jaw sizing, roll, and pitch angles for one action."""
 
     pick_xyz: tuple[float, float, float]
     cup_xyz: tuple[float, float, float]
@@ -39,6 +45,103 @@ class ResolvedActionTargets:
     wrist_roll_deg: float
     open_jaw_limit_m: float
     too_wide: bool
+    pick_pitch_deg: float = -90.0
+    cup_pitch_deg: float = -90.0
+    cup_drop_z_m: float = 0.092
+    transit_z_m: float = 0.110
+
+
+def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
+    """Return signed Z compensation (meters) around `sag_ref_r_m` for servo/base flex across reach."""
+    ref_r = float(kin_cfg.get("sag_ref_r_m", 0.20))
+    dr = math.hypot(x_m, y_m) - ref_r
+    if dr >= 0.0:
+        slope = float(kin_cfg.get("radial_sag_m_per_m", 0.0))
+        return slope * dr if slope > 0.0 else 0.0
+    inner_slope = float(kin_cfg.get("radial_sag_inner_m_per_m", 0.0))
+    return inner_slope * dr if inner_slope > 0.0 else 0.0
+
+
+def apply_radial_reach_comp_xy(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> tuple[float, float]:
+    """Extend radial XY slightly beyond `sag_ref_r_m` to offset outer-reach link/TPU flex."""
+    slope = float(kin_cfg.get("radial_reach_comp_m_per_m", 0.0))
+    ref_r = float(kin_cfg.get("sag_ref_r_m", 0.20))
+    r = math.hypot(x_m, y_m)
+    if slope <= 0.0 or r <= ref_r or r <= 1e-6:
+        return x_m, y_m
+    dr = slope * (r - ref_r)
+    scale = (r + dr) / r
+    return x_m * scale, y_m * scale
+
+
+def compute_pitched_pocket_offset_xy(
+    x_m: float,
+    y_m: float,
+    pitch_deg: float,
+    width_m: float,
+    pitched_cfg: dict[str, Any],
+    max_radius_m: float | None = None,
+) -> tuple[float, float]:
+    """Advance jaw-tip XY along +R for pitched picks so the recessed TPU pocket centers on the item."""
+    if pitch_deg <= -89.9:
+        return x_m, y_m
+    inset_m = float(pitched_cfg.get("grip_pocket_inset_m", 0.0))
+    r = math.hypot(x_m, y_m)
+    if inset_m <= 0.0 or r <= 1e-6:
+        return x_m, y_m
+    max_inset_m = float(pitched_cfg.get("max_grip_pocket_inset_m", max(inset_m, 0.018)))
+    jaw_ahead_m = min(max_inset_m, max(inset_m, 0.5 * max(0.0, float(width_m)) + 0.002))
+    dr = jaw_ahead_m * max(0.0, math.cos(math.radians(float(pitch_deg))))
+    r_target = r + dr
+    if max_radius_m is not None:
+        r_target = min(r_target, float(max_radius_m) - 1e-4)
+    if r_target <= r:
+        return x_m, y_m
+    scale = r_target / r
+    return x_m * scale, y_m * scale
+
+
+def compute_fixed_jaw_clearance_xy(
+    x_m: float,
+    y_m: float,
+    pitch_deg: float,
+    width_m: float,
+    pitched_cfg: dict[str, Any],
+    *,
+    wrist_roll_deg: float = 0.0,
+) -> tuple[float, float]:
+    """Shift pitched pick target toward +Y_grip (CCW/left) so the fixed jaw clears the item before closing."""
+    if pitch_deg <= -89.9:
+        return x_m, y_m
+    base_clear = float(pitched_cfg.get("fixed_jaw_clearance_m", 0.0))
+    if base_clear <= 0.0 or math.hypot(x_m, y_m) <= 1e-6:
+        return x_m, y_m
+    max_clear = float(pitched_cfg.get("max_fixed_jaw_clearance_m", max(base_clear, 0.016)))
+    clear_m = min(max_clear, max(base_clear, 0.5 * max(0.0, float(width_m)) + 0.003))
+    dx_m, dy_m = grip_delta_to_base_xy(0.0, clear_m, math.atan2(y_m, x_m), wrist_roll_deg)
+    return x_m + dx_m, y_m + dy_m
+
+
+def resolve_cup_heights(
+    cup_height_mm: int | None,
+    workspace_cfg: dict[str, Any],
+) -> tuple[float, float, float]:
+    """Resolve (cup_rim_z_m, cup_drop_z_m, transit_z_m) from Gemini estimate or config fallback."""
+    default_rim_z = float(workspace_cfg["cup_rim_z_m"])
+    default_drop_z = float(workspace_cfg["cup_drop_z_m"])
+    default_transit_z = float(workspace_cfg["transit_z_m"])
+
+    if not bool(workspace_cfg.get("use_estimated_cup_height", True)) or cup_height_mm is None:
+        return default_rim_z, default_drop_z, default_transit_z
+
+    rim_z = max(0.030, min(0.160, float(cup_height_mm) / 1000.0))
+    drop_clearance = float(
+        workspace_cfg.get("cup_drop_clearance_m", max(0.010, default_drop_z - default_rim_z))
+    )
+    transit_clearance = float(workspace_cfg.get("cup_transit_clearance_m", 0.022))
+    drop_z = rim_z + max(0.010, drop_clearance)
+    transit_z = max(default_transit_z, rim_z + max(0.022, transit_clearance))
+    return rim_z, drop_z, transit_z
 
 
 def compute_action_targets(
@@ -69,7 +172,16 @@ def compute_action_targets(
     gx_p, gy_p, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=0.0)
     gx_c, gy_c, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=0.0)
     px, py, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=z_visual)
-    cup_xyz = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=float(ws["cup_rim_z_m"]))
+    px_cmd, py_cmd = apply_radial_reach_comp_xy(px, py, kin_cfg)
+    z_pick = z_pick + compute_radial_sag_comp_m(px, py, kin_cfg)
+    cup_rim_z, cup_drop_z, transit_z = resolve_cup_heights(action.cup_height_mm, ws)
+    cx, cy, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=cup_rim_z)
+    cx_cmd, cy_cmd = apply_radial_reach_comp_xy(cx, cy, kin_cfg)
+    cup_sag = compute_radial_sag_comp_m(cx, cy, kin_cfg)
+    cup_rim_z += cup_sag
+    cup_drop_z += cup_sag
+    transit_z += cup_sag
+    cup_xyz = (cx_cmd, cy_cmd, cup_rim_z)
 
     pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
         calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
@@ -99,13 +211,78 @@ def compute_action_targets(
         close_pct = float(profiles[action.item_type]["close_pct"])
 
     wrist_roll_deg = (
-        compute_wrist_roll_deg(pinch_angle_rad, (px, py), kin_cfg, toy_cfg)
+        compute_wrist_roll_deg(pinch_angle_rad, (px_cmd, py_cmd), kin_cfg, toy_cfg)
         if (mode == "toy" and toy_cfg.get("use_wrist_roll", True))
         else 0.0
     )
 
+    pick_pitch_deg = -90.0
+    cup_pitch_deg = -90.0
+    pitched_cfg = ws.get("pitched_reach") or {}
+    if bool(pitched_cfg.get("enabled", False)):
+        try:
+            home_default = {j: 0.0 for j in ARM_JOINTS}
+            effective_ws = {
+                **ws,
+                "cup_rim_z_m": cup_rim_z,
+                "cup_drop_z_m": cup_drop_z,
+                "transit_z_m": transit_z,
+            }
+            ik = SO101Kinematics(kin_cfg)
+            joint_limits = parse_joint_limits(cfg.get("arm"))
+            home_pose = (cfg.get("arm") or {}).get("home_pose_deg") or home_default
+
+            def _solve(pick_xyz: tuple[float, float, float]) -> Any:
+                return resolve_cup_safe_plan(
+                    ik=ik,
+                    pick_xyz=pick_xyz,
+                    cup_xyz=cup_xyz,
+                    item_type=action.item_type,
+                    workspace_cfg=effective_ws,
+                    home_pose_deg=home_pose,
+                    close_pct_override=close_pct,
+                    open_pct_override=open_pct,
+                    wrist_roll_deg=wrist_roll_deg,
+                    joint_limits_deg=joint_limits,
+                )
+
+            plan_res = _solve((px_cmd, py_cmd, z_pick))
+            pick_pitch_deg = plan_res.pick_pitch_deg
+            cup_pitch_deg = plan_res.cup_pitch_deg
+            wrist_roll_deg = plan_res.wrist_roll_deg
+
+            if pick_pitch_deg > -89.9:
+                px_ext, py_ext = compute_pitched_pocket_offset_xy(
+                    px_cmd,
+                    py_cmd,
+                    pick_pitch_deg,
+                    width_m,
+                    pitched_cfg,
+                    max_radius_m=float(kin_cfg["workspace_radius_max_m"]),
+                )
+                px_ext, py_ext = compute_fixed_jaw_clearance_xy(
+                    px_ext,
+                    py_ext,
+                    pick_pitch_deg,
+                    width_m,
+                    pitched_cfg,
+                    wrist_roll_deg=wrist_roll_deg,
+                )
+                if math.hypot(px_ext - px_cmd, py_ext - py_cmd) > 1e-6:
+                    try:
+                        ext_res = _solve((px_ext, py_ext, z_pick))
+                        if ext_res.pick_pitch_deg > -89.9:
+                            px_cmd, py_cmd = px_ext, py_ext
+                            pick_pitch_deg = ext_res.pick_pitch_deg
+                            cup_pitch_deg = ext_res.cup_pitch_deg
+                            wrist_roll_deg = ext_res.wrist_roll_deg
+                    except ValueError:
+                        pass
+        except ValueError:
+            pass
+
     return ResolvedActionTargets(
-        pick_xyz=(px, py, z_pick),
+        pick_xyz=(px_cmd, py_cmd, z_pick),
         cup_xyz=cup_xyz,
         gnd_pick_xy=(gx_p, gy_p),
         gnd_cup_xy=(gx_c, gy_c),
@@ -118,6 +295,10 @@ def compute_action_targets(
         wrist_roll_deg=wrist_roll_deg,
         open_jaw_limit_m=open_jaw_limit_m,
         too_wide=too_wide,
+        pick_pitch_deg=pick_pitch_deg,
+        cup_pitch_deg=cup_pitch_deg,
+        cup_drop_z_m=cup_drop_z,
+        transit_z_m=transit_z,
     )
 
 
