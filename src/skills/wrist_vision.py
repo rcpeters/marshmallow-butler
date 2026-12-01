@@ -127,7 +127,14 @@ def detect_target_in_wrist_frame(
     if ignore_dark or use_bright:
         non_dark = lab[lab[..., 0] >= jaw_dark_l]
         if len(non_dark) >= int(0.35 * lab.shape[0] * lab.shape[1]):
-            bg_lab = np.median(non_dark, axis=0)
+            if use_bright:
+                # In bright-target mode, anchor bg_lab on the unshadowed mat band (~65th percentile L)
+                # so cast jaw shadows occupying 35-50% of the ROI never pull bg_l down and turn sunlit mat into a false blob
+                l65 = float(np.percentile(non_dark[:, 0], 65.0))
+                unshadowed = non_dark[np.abs(non_dark[:, 0] - l65) <= 10.0]
+                bg_lab = np.median(unshadowed, axis=0) if len(unshadowed) >= 30 else np.median(non_dark, axis=0)
+            else:
+                bg_lab = np.median(non_dark, axis=0)
         else:
             bg_lab = np.median(lab.reshape(-1, 3), axis=0)
     else:

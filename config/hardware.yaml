@@ -69,6 +69,10 @@ workspace:
     z_step_m: 0.008               # 8mm Cartesian -Z/+Z step interpolation (eliminates XY arc push)
     min_wrist_z_m: 0.055          # Minimum wrist axle Z height above tabletop mat (meters)
     approach_up_m: 0.050          # Vertical hover height above pick_z before pure -Z descent (meters)
+    grip_pocket_inset_m: 0.012    # TPU jaw pocket sits ~12mm behind closed tips -> extend -20 deg tips to far edge
+    max_grip_pocket_inset_m: 0.018 # Cap radial pocket extension for extra-wide items
+    fixed_jaw_clearance_m: 0.012  # Shift -20 deg picks +12mm CCW (+Y_grip) so non-moving left jaw clears item
+    max_fixed_jaw_clearance_m: 0.016
 
   # Height targets in SO-101 base frame (meters, z=0 is tabletop mat surface)
   pre_grasp_offset_m: 0.052   # 0.003 + 0.052 = 0.055m hover matching calibrate_wrist -90 deg
@@ -148,16 +152,17 @@ workspace:
     pocket_fill_threshold: 0.14
     max_regrab_attempts: 1
     debug_dir: "data"
-    # Dedicated calibration for -20 deg outer reaches (`calibrate_mat.py --calibrate-wrist --pitch -20`, dot=+0.26)
+    # -20 deg wrist servo disabled: low -20 camera sees jaw shadow (L~133) + Coral Red seam at v~450,
+    # while undistorted 6-marker overhead homography (k1=-0.24) already lands within ~1-2mm.
     pitched_20:
-      enabled: true
+      enabled: false
       ignore_dark_jaws: true
       lab_contrast_min: 11.5
-      pinch_uv: [316, 404]    # Closed-tip [283,404] shifted +33px (~11mm) toward moving jaw so fixed jaw clears
+      pinch_uv: [322, 398]    # Closed-tip [282,398] shifted +40px (~11mm) toward moving jaw so fixed jaw clears
       roi_radius_px: [135, 95]
-      mm_per_px: 0.3313
-      u_axis_to_grip: [-0.148, -1.011]
-      v_axis_to_grip: [-0.971, -0.118]
+      mm_per_px: 0.2712
+      u_axis_to_grip: [-0.122, -0.985]
+      v_axis_to_grip: [-1.007, -0.041]
 
 cameras:
   overhead:

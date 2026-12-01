@@ -174,11 +174,11 @@ Because shoulder/base flex and servo droop shift smoothly from leaning backward 
   - Place a bright mini marshmallow directly under the closed gripper tip when prompted.
   - Inspect `data/wrist_calib_ref.jpg`, `data/wrist_calib_x.jpg`, `data/wrist_calib_y.jpg`, check `abs(dot) < 0.45`, and update `pinch_uv`, `mm_per_px`, `u_axis_to_grip`, `v_axis_to_grip` under `workspace.wrist_servo` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml).
   - *(Fixed-jaw clearance rule: shift `pinch_uv[0]` toward the open moving jaw so the fixed jaw descends beside the marshmallow rather than on top of it.)*
-- [ ] **7.2 Calibrate `-20°` outer-reach wrist servo profile (`workspace.wrist_servo.pitched_20`)**
+- [ ] **7.2 Calibrate `-20°` outer-reach wrist servo profile (`workspace.wrist_servo.pitched_20`) *(optional)***
   ```bash
   docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --calibrate-wrist --pitch -20
   ```
-  Paste the printed `pinch_uv`, `mm_per_px`, `u_axis_to_grip`, `v_axis_to_grip` under `workspace.wrist_servo.pitched_20` and set **`enabled: true`**.
+  Place the target under the closed tip; the script automatically shifts the printed `pinch_uv` into the TPU gripping pocket (`workspace.pitched_reach.grip_pocket_inset_m: 0.012` m, `~11 mm` along `+R`) so the jaw tips extend to the far edge of the marshmallow instead of pinching short. Keep `pitched_20.enabled: false` if your lighting/mat seam causes fixed-jaw shadow false locks — outer `-20°` picks already apply `grip_pocket_inset_m` (`+R` pocket) and `fixed_jaw_clearance_m: 0.012` (`+Y_grip` CCW non-moving jaw clearance) automatically on top of the undistorted overhead homography.
 
 ---
 

@@ -775,3 +775,92 @@ def test_locate_marshmallow_xyz_debug_helper() -> None:
     assert res["found"] is True
     scale = 1.0 - 0.012 / 0.56
     assert res["xyz"] == pytest.approx((0.100 * scale, -0.173 * scale, 0.003), abs=1e-4)
+
+
+def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
+    """-90 deg picks keep tip at item center; -20 deg pitched picks shift tips +R to far edge & +Y_grip for fixed jaw."""
+    from src.skills.pick_planner import (
+        compute_action_targets,
+        compute_fixed_jaw_clearance_xy,
+        compute_pitched_pocket_offset_xy,
+    )
+
+    pitched_cfg = {
+        "enabled": True,
+        "fallback_pitch_deg": -20.0,
+        "cup_fallback_pitch_deg": -20.0,
+        "pure_z_descent": True,
+        "z_step_m": 0.008,
+        "min_wrist_z_m": 0.055,
+        "approach_up_m": 0.050,
+        "grip_pocket_inset_m": 0.012,
+        "max_grip_pocket_inset_m": 0.018,
+        "fixed_jaw_clearance_m": 0.012,
+        "max_fixed_jaw_clearance_m": 0.016,
+    }
+    # Helpers directly: -90 deg stays put; -20 deg moves +R into pocket and +Y_grip (CCW/left) to clear fixed jaw
+    assert compute_pitched_pocket_offset_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
+    assert compute_fixed_jaw_clearance_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
+    px_out, py_out = compute_pitched_pocket_offset_xy(0.26, -0.15, -20.0, 0.017, pitched_cfg, max_radius_m=0.42)
+    assert math.hypot(px_out, py_out) == pytest.approx(
+        math.hypot(0.26, -0.15) + 0.012 * math.cos(math.radians(-20.0)), abs=1e-4
+    )
+    cx_max, cy_max = compute_pitched_pocket_offset_xy(0.415, 0.0, -20.0, 0.020, pitched_cfg, max_radius_m=0.42)
+    assert math.hypot(cx_max, cy_max) == pytest.approx(0.4199, abs=1e-4)
+    assert compute_fixed_jaw_clearance_xy(0.32, 0.0, -20.0, 0.017, pitched_cfg) == pytest.approx((0.32, 0.012))
+
+    # Full compute_action_targets: inner -90 deg pick has no pocket shift, outer -20 deg extends +R
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    kin_two = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+    }
+    ws_two = {**_sample_workspace_cfg(), "transit_z_m": 0.115, "pitched_reach": pitched_cfg}
+    cfg = {"kinematics": kin_two, "workspace": ws_two}
+
+    inner = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 180],
+        pick_box=[0, 172, 16, 188],
+        grasp_p1=[8, 172],
+        grasp_p2=[8, 188],
+        estimated_height_mm=14,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    outer = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 320],
+        pick_box=[0, 312, 16, 328],
+        grasp_p1=[8, 312],
+        grasp_p2=[8, 328],
+        estimated_height_mm=14,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    t_in = compute_action_targets(cfg, cal, inner)
+    t_out = compute_action_targets(cfg, cal, outer)
+    ws_no_inset = {
+        **ws_two,
+        "pitched_reach": {**pitched_cfg, "grip_pocket_inset_m": 0.0, "fixed_jaw_clearance_m": 0.0},
+    }
+    cfg_no_inset = {"kinematics": kin_two, "workspace": ws_no_inset}
+    t_in_base = compute_action_targets(cfg_no_inset, cal, inner)
+    t_out_base = compute_action_targets(cfg_no_inset, cal, outer)
+    assert t_in.pick_pitch_deg == pytest.approx(-90.0)
+    assert t_out.pick_pitch_deg == pytest.approx(-20.0)
+    assert t_in.pick_xyz == pytest.approx(t_in_base.pick_xyz, abs=1e-6)
+    assert t_out.pick_xyz[0] - t_out_base.pick_xyz[0] == pytest.approx(
+        0.012 * math.cos(math.radians(-20.0)), abs=1e-4
+    )
+    assert t_out.pick_xyz[1] - t_out_base.pick_xyz[1] == pytest.approx(0.012, abs=1e-4)

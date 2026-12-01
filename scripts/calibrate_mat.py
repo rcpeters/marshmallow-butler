@@ -554,14 +554,25 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     v_axis = [round(inv[0][1] / mm_per_px, 3), round(inv[1][1] / mm_per_px, 3)]
     dot = u_axis[0] * v_axis[0] + u_axis[1] * v_axis[1]
 
-    pinch_xy = [round(d0.centroid_uv[0]), round(d0.centroid_uv[1])]
+    pocket_note = ""
+    pinch_u, pinch_v = d0.centroid_uv[0], d0.centroid_uv[1]
+    if is_pitched_20:
+        pocket_inset = float((ws.get("pitched_reach") or {}).get("grip_pocket_inset_m", 0.012))
+        pocket_r_m = pocket_inset * math.cos(math.radians(pitch_deg))
+        if pocket_r_m > 0.0:
+            # Shifting robot tip +pocket_r_m along +X moves stationary target by -(ux, vx)*pocket_r_m in image
+            pinch_u -= ux * pocket_r_m
+            pinch_v -= vx * pocket_r_m
+            pocket_note = f"  # shifted +{pocket_r_m * 1000.0:.1f}mm (+R) into jaw pocket behind closed tips"
+
+    pinch_xy = [round(pinch_u), round(pinch_v)]
     target_section = "workspace.wrist_servo.pitched_20" if is_pitched_20 else "workspace.wrist_servo"
     print(f"\n=== Paste into config/hardware.yaml under `{target_section}` (debug -> data/wrist_calib_*.jpg) ===")
     if is_pitched_20:
         print("  enabled: true")
         print("  ignore_dark_jaws: true")
         print("  roi_radius_px: [135, 95]")
-    print(f"  pinch_uv: {pinch_xy}")
+    print(f"  pinch_uv: {pinch_xy}{pocket_note}")
     print(f"  mm_per_px: {mm_per_px:.4f}")
     print(f"  u_axis_to_grip: {u_axis}")
     print(f"  v_axis_to_grip: {v_axis}  # dot={dot:+.2f}")
