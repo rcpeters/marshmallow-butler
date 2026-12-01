@@ -269,7 +269,7 @@ class SafeSO101Arm:
                 continue
 
             if locked_grip_pct is not None and (
-                wp.label.startswith(("LIFT_VERTICAL", "LIFT_CLEAR", "DESCEND_TO_CUP"))
+                wp.label.startswith(("LIFT_VERTICAL", "LIFT_CLEAR", "DESCEND_TO_CUP", "CUP_DETOUR"))
                 or wp.label == "TRANSIT_OVER_CUP"
             ):
                 joints["gripper"] = locked_grip_pct

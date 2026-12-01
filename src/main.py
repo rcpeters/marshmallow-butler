@@ -17,6 +17,7 @@ from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig
 from src.skills.calibration import MatCalibration
+from src.skills.cup_fence import CupFenceViolation, check_joint_segment_cup_fence, resolve_cup_fence_spec
 from src.skills.ik_controller import (
     SO101Kinematics,
     Waypoint,
@@ -28,6 +29,7 @@ from src.skills.pick_planner import (
     ResolvedActionTargets,
     annotate_action_overlay,
     compute_action_targets,
+    mark_rejected_pick_overlay,
     resolve_action_contact_cfg,
     save_debug_overlay,
 )
@@ -174,7 +176,17 @@ class DrinkAssistantOrchestrator:
                     open_pct_override=t_cur.open_pct,
                     wrist_roll_deg=t_cur.wrist_roll_deg,
                     joint_limits_deg=parse_joint_limits(self.cfg.get("arm")),
+                    cup_radius_m=t_cur.cup_radius_m,
+                    cup_fence_xy=t_cur.cup_fence_xy,
                 )
+            except CupFenceViolation as exc:
+                logger.warning(
+                    "Wrist nudge (%.1f, %.1f)mm blocked by cup fence (%s); keeping current target.",
+                    dx_m * 1000.0,
+                    dy_m * 1000.0,
+                    exc,
+                )
+                break
             except ValueError as exc:
                 logger.warning(
                     "Wrist nudge (%.1f, %.1f)mm out of IK reach (%s); keeping current.",
@@ -184,8 +196,28 @@ class DrinkAssistantOrchestrator:
                 )
                 break
 
+            cur_pre = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
+            nudge_wp = next((w for w in next_rebuilt if w.label == "PRE_GRASP"), None)
+            fspec = resolve_cup_fence_spec(
+                t_cur.cup_fence_xy,
+                t_cur.cup_xyz[2],
+                effective_ws,
+                cup_radius_m=t_cur.cup_radius_m,
+            )
+            if cur_pre is not None and nudge_wp is not None and fspec is not None:
+                c_step = check_joint_segment_cup_fence(
+                    self.kinematics, cur_pre.joints_deg, nudge_wp.joints_deg, fspec, allow_drop_mouth=False
+                )
+                if c_step < 0.0:
+                    logger.warning(
+                        "Wrist nudge spline (%.1f, %.1f)mm dips into cup fence (%.1fmm); keeping current target.",
+                        dx_m * 1000.0,
+                        dy_m * 1000.0,
+                        c_step * 1000.0,
+                    )
+                    break
+
             rebuilt = next_rebuilt
-            nudge_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
             if nudge_wp is not None:
                 logger.info(
                     "Wrist centering nudge (%d/%d): dx=%+.1fmm dy=%+.1fmm (%.1fmm total)",
@@ -260,6 +292,8 @@ class DrinkAssistantOrchestrator:
                 open_pct_override=t_new.open_pct,
                 wrist_roll_deg=t_new.wrist_roll_deg,
                 joint_limits_deg=joint_limits,
+                cup_radius_m=t_new.cup_radius_m,
+                cup_fence_xy=t_new.cup_fence_xy,
             )
         except ValueError as exc:
             logger.warning("Overhead retry target out of IK reach: %s", exc)
@@ -407,10 +441,62 @@ class DrinkAssistantOrchestrator:
 
         if grip_res is not None:
             for wp in transit_home:
-                if wp.label in {"TRANSIT_OVER_CUP", "DESCEND_TO_CUP_DROP"}:
+                if wp.label.startswith(("TRANSIT_OVER_CUP", "DESCEND_TO_CUP", "CUP_DETOUR")):
                     wp.joints_deg["gripper"] = grip_res.final_pct
         self.arm.execute_waypoints(transit_home, contact_cfg=action_contact)
         return True
+
+    def _request_alternate_pick(
+        self,
+        frame: Any,
+        request_text: str,
+        target_item_type: str,
+        rejected: list[tuple[PickDropAction, ResolvedActionTargets, str, str]],
+    ) -> PickDropAction | None:
+        """Mask blocked picks with red Xs on the current frame and ask Gemini for a valid alternate."""
+        if frame is None or self.brain is None:
+            return None
+        replan_img = frame.copy()
+        for r_idx, (r_act, r_t, r_tag, _) in enumerate(rejected, start=1):
+            mark_rejected_pick_overlay(
+                replan_img,
+                r_act,
+                self.calibration.image_width,
+                self.calibration.image_height,
+                label=f"X:{r_tag}",
+            )
+            if r_tag == "FENCE":
+                annotate_action_overlay(
+                    replan_img,
+                    r_idx,
+                    r_act,
+                    None,
+                    self.calibration.image_width,
+                    self.calibration.image_height,
+                    calibration=self.calibration,
+                    targets=r_t,
+                    fence_status="BLOCKED",
+                )
+        bad_pts = [a.pick_point for a, _, _, _ in rejected]
+        last_reason = rejected[-1][3]
+        base_req = request_text.strip() or f"put a {target_item_type} in the cup"
+        alt_query = (
+            f"{base_req}. IMPORTANT: Do NOT pick the blocked {target_item_type}(s) crossed out with a red X "
+            f"at {bad_pts} ({last_reason}). Choose a DIFFERENT visible {target_item_type} well clear of the cup "
+            "and handle inside the colored reach zones; set feasible=false only if no clear alternative exists."
+        )
+        try:
+            jpeg = self._encode_brain_jpeg(replan_img, "plan")
+            alt_plan = self.brain.plan_task(jpeg, alt_query, mode=self.mode)
+        except Exception as exc:
+            logger.warning("Alternate-pick replan failed (%s)", exc)
+            return None
+        if not isinstance(alt_plan, PlanResponse) or not alt_plan.feasible or not alt_plan.actions:
+            return None
+        for cand in alt_plan.actions:
+            if not any(math.hypot(cand.pick_point[0] - b[0], cand.pick_point[1] - b[1]) <= 22.0 for b in bad_pts):
+                return cand
+        return alt_plan.actions[0]
 
     def _execute_plan(
         self,
@@ -420,103 +506,194 @@ class DrinkAssistantOrchestrator:
     ) -> bool:
         ws = self.cfg["workspace"]
         annotated = frame.copy() if frame is not None else None
-        resolved_list: list[tuple[PickDropAction, ResolvedActionTargets]] = []
-
-        for idx, action in enumerate(plan.actions, start=1):
-            t = compute_action_targets(self.cfg, self.calibration, action, mode=self.mode)
-            if annotated is not None:
-                annotate_action_overlay(
-                    annotated,
-                    idx,
-                    action,
-                    t.width_m * 1000.0,
-                    self.calibration.image_width,
-                    self.calibration.image_height,
-                )
-
-            logger.info(
-                "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
-                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_h=%smm drop_z=%.3f",
-                idx,
-                len(plan.actions),
-                self.mode,
-                action.item_type,
-                t.pick_px[0],
-                t.pick_px[1],
-                t.gnd_pick_xy[0],
-                t.gnd_pick_xy[1],
-                tuple(round(v, 3) for v in t.pick_xyz),
-                t.width_m * 1000.0,
-                action.estimated_height_mm,
-                t.wrist_roll_deg,
-                t.open_pct,
-                t.close_pct,
-                t.cup_px[0],
-                t.cup_px[1],
-                t.gnd_cup_xy[0],
-                t.gnd_cup_xy[1],
-                tuple(round(v, 3) for v in t.cup_xyz),
-                action.cup_height_mm if action.cup_height_mm is not None else "cfg",
-                t.cup_drop_z_m,
-            )
-            if t.too_wide:
-                if annotated is not None:
-                    save_debug_overlay(annotated)
-                self._speak(
-                    f"That item looks about {t.width_m * 1000.0:.0f} millimeters wide, "
-                    f"which is wider than my {t.open_jaw_limit_m * 1000.0:.0f} millimeter open gripper!"
-                )
-                return False
-
-            resolved_list.append((action, t))
-
-        if annotated is not None:
-            save_debug_overlay(annotated)
-
         contact_cfg = ws.get("gripper_profiles", {}).get("contact_detection") or {}
         joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        max_alt_picks = max(0, int((ws.get("cup_fencing") or {}).get("max_alternate_picks", 2)))
+        rejected: list[tuple[PickDropAction, ResolvedActionTargets, str, str]] = []
         planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
-        for action, t in resolved_list:
-            try:
-                effective_ws = {
-                    **ws,
-                    "cup_rim_z_m": t.cup_xyz[2],
-                    "cup_drop_z_m": t.cup_drop_z_m,
-                    "transit_z_m": t.transit_z_m,
-                }
-                plan_res = resolve_cup_safe_plan(
-                    ik=self.kinematics,
-                    pick_xyz=t.pick_xyz,
-                    cup_xyz=t.cup_xyz,
-                    item_type=action.item_type,
-                    workspace_cfg=effective_ws,
-                    home_pose_deg=self.arm.home_pose_deg,
-                    close_pct_override=t.close_pct,
-                    open_pct_override=t.open_pct,
-                    wrist_roll_deg=t.wrist_roll_deg,
-                    joint_limits_deg=joint_limits,
-                )
-            except ValueError as exc:
-                logger.warning("Target out of safe IK reach: %s", exc)
-                self._speak(
-                    "Pardon me, either the cup or that item is slightly beyond my arm's reach. "
-                    "Could you nudge it a touch closer?"
-                )
-                return False
-            t_planned = replace(
-                t,
-                wrist_roll_deg=plan_res.wrist_roll_deg,
-                pick_pitch_deg=plan_res.pick_pitch_deg,
-                cup_pitch_deg=plan_res.cup_pitch_deg,
-            )
-            if plan_res.pick_pitch_deg > -89.9 or plan_res.cup_pitch_deg > -89.9:
+        last_speak_error = ""
+
+        for idx, initial_action in enumerate(plan.actions, start=1):
+            cand_action: PickDropAction | None = initial_action
+            slot_resolved = False
+            for alt_try in range(max_alt_picks + 1):
+                if cand_action is None:
+                    break
+                if any(
+                    math.hypot(cand_action.pick_point[0] - ra.pick_point[0], cand_action.pick_point[1] - ra.pick_point[1])
+                    <= 22.0
+                    for ra, _, _, _ in rejected
+                ):
+                    logger.warning("Alternate pick repeated already-rejected point %s.", cand_action.pick_point)
+                    break
+
+                t = compute_action_targets(self.cfg, self.calibration, cand_action, mode=self.mode)
                 logger.info(
-                    "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
-                    plan_res.pick_pitch_deg,
-                    plan_res.cup_pitch_deg,
-                    plan_res.wrist_roll_deg,
+                    "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
+                    "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
+                    idx,
+                    len(plan.actions),
+                    self.mode,
+                    cand_action.item_type,
+                    t.pick_px[0],
+                    t.pick_px[1],
+                    t.gnd_pick_xy[0],
+                    t.gnd_pick_xy[1],
+                    tuple(round(v, 3) for v in t.pick_xyz),
+                    t.width_m * 1000.0,
+                    cand_action.estimated_height_mm,
+                    t.wrist_roll_deg,
+                    t.open_pct,
+                    t.close_pct,
+                    t.cup_px[0],
+                    t.cup_px[1],
+                    t.gnd_cup_xy[0],
+                    t.gnd_cup_xy[1],
+                    tuple(round(v, 3) for v in t.cup_xyz),
+                    t.cup_radius_m * 1000.0,
+                    t.cup_fence_radius_m * 1000.0,
+                    cand_action.cup_height_mm if cand_action.cup_height_mm is not None else "cfg",
+                    t.cup_drop_z_m,
                 )
-            planned_trajectories.append((action, t_planned, plan_res.waypoints))
+
+                reject_tag = ""
+                reject_reason = ""
+                speak_msg = ""
+                can_replan = True
+                plan_res = None
+                if t.too_wide:
+                    reject_tag = "WIDE"
+                    reject_reason = f"wider than {t.open_jaw_limit_m * 1000.0:.0f}mm open gripper"
+                    speak_msg = (
+                        f"That item looks about {t.width_m * 1000.0:.0f} millimeters wide, "
+                        f"which is wider than my {t.open_jaw_limit_m * 1000.0:.0f} millimeter open gripper!"
+                    )
+                else:
+                    try:
+                        effective_ws = {
+                            **ws,
+                            "cup_rim_z_m": t.cup_xyz[2],
+                            "cup_drop_z_m": t.cup_drop_z_m,
+                            "transit_z_m": t.transit_z_m,
+                        }
+                        plan_res = resolve_cup_safe_plan(
+                            ik=self.kinematics,
+                            pick_xyz=t.pick_xyz,
+                            cup_xyz=t.cup_xyz,
+                            item_type=cand_action.item_type,
+                            workspace_cfg=effective_ws,
+                            home_pose_deg=self.arm.home_pose_deg,
+                            close_pct_override=t.close_pct,
+                            open_pct_override=t.open_pct,
+                            wrist_roll_deg=t.wrist_roll_deg,
+                            joint_limits_deg=joint_limits,
+                            cup_radius_m=t.cup_radius_m,
+                            cup_fence_xy=t.cup_fence_xy,
+                        )
+                    except CupFenceViolation as exc:
+                        logger.warning("Target blocked by cup fence: %s", exc)
+                        reject_tag = "FENCE"
+                        reject_reason = "too close to the cup safety fence"
+                        speak_msg = (
+                            "That treat is tucked right against the cup safety fence. "
+                            "Could you nudge it a couple centimeters away from the cup?"
+                        )
+                    except ValueError as exc:
+                        logger.warning("Target out of safe IK reach: %s", exc)
+                        reject_tag = "REACH"
+                        if "Cup target" in str(exc):
+                            can_replan = False
+                            reject_reason = "cup position is outside safe arm IK reach"
+                            speak_msg = (
+                                "The cup looks slightly out of reach at that angle and height. "
+                                "Could you slide the cup a touch into range?"
+                            )
+                        else:
+                            reject_reason = "outside safe arm IK reach"
+                            speak_msg = (
+                                "Pardon me, either the cup or that item is slightly beyond my arm's reach. "
+                                "Could you nudge it a touch closer?"
+                            )
+
+                if plan_res is None:
+                    rejected.append((cand_action, t, reject_tag, reject_reason))
+                    last_speak_error = speak_msg
+                    if can_replan and alt_try < max_alt_picks and frame is not None and self.brain is not None:
+                        logger.info("Searching for an alternate valid pick after %s block (%d/%d)...", reject_tag, alt_try + 1, max_alt_picks)
+                        cand_action = self._request_alternate_pick(
+                            frame, request_text, cand_action.item_type, rejected
+                        )
+                        continue
+                    break
+
+                fence_status = "DETOUR" if plan_res.detour_applied else None
+                if annotated is not None:
+                    annotate_action_overlay(
+                        annotated,
+                        idx,
+                        cand_action,
+                        t.width_m * 1000.0,
+                        self.calibration.image_width,
+                        self.calibration.image_height,
+                        calibration=self.calibration,
+                        targets=t,
+                        fence_status=fence_status,
+                    )
+                if plan_res.min_cup_clearance_m is not None:
+                    logger.info(
+                        "Cup fence min clearance: +%.1fmm (detour=%s)",
+                        plan_res.min_cup_clearance_m * 1000.0,
+                        plan_res.detour_applied,
+                    )
+                t_planned = replace(
+                    t,
+                    wrist_roll_deg=plan_res.wrist_roll_deg,
+                    pick_pitch_deg=plan_res.pick_pitch_deg,
+                    cup_pitch_deg=plan_res.cup_pitch_deg,
+                )
+                if plan_res.pick_pitch_deg > -89.9 or plan_res.cup_pitch_deg > -89.9:
+                    logger.info(
+                        "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
+                        plan_res.pick_pitch_deg,
+                        plan_res.cup_pitch_deg,
+                        plan_res.wrist_roll_deg,
+                    )
+                planned_trajectories.append((cand_action, t_planned, plan_res.waypoints))
+                slot_resolved = True
+                break
+
+            if not slot_resolved and not planned_trajectories:
+                break
+
+        if annotated is not None:
+            for r_idx, (r_act, r_t, r_tag, _) in enumerate(rejected, start=1):
+                mark_rejected_pick_overlay(
+                    annotated,
+                    r_act,
+                    self.calibration.image_width,
+                    self.calibration.image_height,
+                    label=f"X:{r_tag}",
+                )
+                if r_tag == "FENCE" and not planned_trajectories:
+                    annotate_action_overlay(
+                        annotated,
+                        r_idx,
+                        r_act,
+                        r_t.width_m * 1000.0,
+                        self.calibration.image_width,
+                        self.calibration.image_height,
+                        calibration=self.calibration,
+                        targets=r_t,
+                        fence_status="BLOCKED",
+                    )
+            save_debug_overlay(annotated)
+
+        if not planned_trajectories:
+            self._speak(
+                last_speak_error
+                or "Pardon me, either the cup or that item is slightly beyond my arm's reach. Could you nudge it a touch closer?"
+            )
+            return False
 
         joke_thread: threading.Thread | None = None
         if self.gatekeeper is not None and planned_trajectories:

@@ -35,6 +35,19 @@ class SafePickDropPlan:
     pick_pitch_deg: float
     cup_pitch_deg: float
     wrist_roll_deg: float
+    detour_applied: bool = False
+    min_cup_clearance_m: float | None = None
+
+
+@dataclass(frozen=True)
+class ArmLinkGeometry:
+    """World 3D joint positions and dorsal wrist-camera center computed from forward kinematics."""
+
+    shoulder: tuple[float, float, float]
+    elbow: tuple[float, float, float]
+    wrist: tuple[float, float, float]
+    tip: tuple[float, float, float]
+    camera: tuple[float, float, float]
 
 
 DEFAULT_JOINT_LIMITS_DEG: dict[str, tuple[float, float]] = {
@@ -162,31 +175,70 @@ class SO101Kinematics:
             pitch_deg=-90.0,
         )
 
-    def solve_fk(self, joints_deg: dict[str, float]) -> tuple[float, float, float]:
-        """Compute gripper-tip (x, y, z) meters in the SO-101 base frame from joint angles."""
+    def solve_link_geometry(
+        self,
+        joints_deg: dict[str, float],
+        *,
+        cam_along_m: float = 0.045,
+        cam_up_m: float = 0.035,
+    ) -> ArmLinkGeometry:
+        """Compute 3D positions of shoulder, elbow, wrist axle, jaw tip, and wrist camera."""
         raw_deg = {
             j: (float(joints_deg[j]) - self.offsets[j]) / self.signs[j]
-            for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex")
+            for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
         }
         pan_rad = math.radians(raw_deg["shoulder_pan"])
         theta1 = (math.pi / 2.0) - math.radians(raw_deg["shoulder_lift"]) - self.dogleg_rad
         elbow_rad = math.radians(raw_deg["elbow_flex"]) - self.dogleg_rad
         theta2 = theta1 - elbow_rad
         theta3 = theta2 - math.radians(raw_deg["wrist_flex"])
+        roll_rad = math.radians(raw_deg["wrist_roll"])
 
-        r = (
-            self.shoulder_offset_x_m
-            + self.upper_arm_m * math.cos(theta1)
-            + self.forearm_m * math.cos(theta2)
-            + self.wrist_to_tip_m * math.cos(theta3)
+        cp, sp = math.cos(pan_rad), math.sin(pan_rad)
+
+        def to_world(r: float, z: float) -> tuple[float, float, float]:
+            return (r * cp, r * sp, z)
+
+        r_sh, z_sh = self.shoulder_offset_x_m, self.base_height_m
+        r_el = r_sh + self.upper_arm_m * math.cos(theta1)
+        z_el = z_sh + self.upper_arm_m * math.sin(theta1)
+        r_wr = r_el + self.forearm_m * math.cos(theta2)
+        z_wr = z_el + self.forearm_m * math.sin(theta2)
+        r_tip = r_wr + self.wrist_to_tip_m * math.cos(theta3)
+        z_tip = z_wr + self.wrist_to_tip_m * math.sin(theta3)
+
+        shoulder = to_world(r_sh, z_sh)
+        elbow = to_world(r_el, z_el)
+        wrist = to_world(r_wr, z_wr)
+        tip = to_world(r_tip, z_tip)
+
+        # Forward axis d along wrist->tip and dorsal normal n (rotated CW around d by raw wrist_roll)
+        c3, s3 = math.cos(theta3), math.sin(theta3)
+        d_vec = (c3 * cp, c3 * sp, s3)
+        n0 = (-s3 * cp, -s3 * sp, c3)
+        y_local = (sp, -cp, 0.0)
+        cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+        n_cam = (
+            cr * n0[0] + sr * y_local[0],
+            cr * n0[1] + sr * y_local[1],
+            cr * n0[2] + sr * y_local[2],
         )
-        z = (
-            self.base_height_m
-            + self.upper_arm_m * math.sin(theta1)
-            + self.forearm_m * math.sin(theta2)
-            + self.wrist_to_tip_m * math.sin(theta3)
+        camera = (
+            wrist[0] + cam_along_m * d_vec[0] + cam_up_m * n_cam[0],
+            wrist[1] + cam_along_m * d_vec[1] + cam_up_m * n_cam[1],
+            wrist[2] + cam_along_m * d_vec[2] + cam_up_m * n_cam[2],
         )
-        return (r * math.cos(pan_rad), r * math.sin(pan_rad), z)
+        return ArmLinkGeometry(
+            shoulder=shoulder,
+            elbow=elbow,
+            wrist=wrist,
+            tip=tip,
+            camera=camera,
+        )
+
+    def solve_fk(self, joints_deg: dict[str, float]) -> tuple[float, float, float]:
+        """Compute gripper-tip (x, y, z) meters in the SO-101 base frame from joint angles."""
+        return self.solve_link_geometry({**joints_deg, "wrist_roll": joints_deg.get("wrist_roll", 0.0)}).tip
 
 
 def compute_close_pct_for_width(
@@ -667,41 +719,39 @@ def _solve_cup_waypoints(
                     ],
                 )
 
-        fallback_p = float(cup_fallback)
-        cup_drop_eff = max(cup_drop_z, cup_rim_z + 0.014)
-        cup_transit_eff = max(transit_z, cup_rim_z + 0.025)
-        min_cup_wrist_z = cup_rim_z + 0.045
-        t_cup = _try_solve_ik_within_limits(
-            ik, (cx, cy, cup_transit_eff), close_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
-        )
-        d_cup = _try_solve_ik_within_limits(
-            ik, (cx, cy, cup_drop_eff), close_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
-        )
-        r_cup = _try_solve_ik_within_limits(
-            ik, (cx, cy, cup_drop_eff), open_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
-        )
-        ret_cup = _try_solve_ik_within_limits(
-            ik, (cx, cy, cup_transit_eff), open_pct, 0.0, fallback_p, limits, min_wrist_z_m=min_cup_wrist_z
-        )
-        if t_cup is not None and d_cup is not None and r_cup is not None and ret_cup is not None:
+        def _try_pitched_cup_stage(p_deg: float, drop_z_cand: float, transit_z_cand: float, min_wz: float | None) -> tuple[float, list[Waypoint]] | None:
+            t_cup = _try_solve_ik_within_limits(
+                ik, (cx, cy, transit_z_cand), close_pct, 0.0, p_deg, limits, min_wrist_z_m=min_wz
+            )
+            d_cup = _try_solve_ik_within_limits(
+                ik, (cx, cy, drop_z_cand), close_pct, 0.0, p_deg, limits, min_wrist_z_m=min_wz
+            )
+            r_cup = _try_solve_ik_within_limits(
+                ik, (cx, cy, drop_z_cand), open_pct, 0.0, p_deg, limits, min_wrist_z_m=min_wz
+            )
+            ret_cup = _try_solve_ik_within_limits(
+                ik, (cx, cy, transit_z_cand), open_pct, 0.0, p_deg, limits, min_wrist_z_m=min_wz
+            )
+            if t_cup is None or d_cup is None or r_cup is None or ret_cup is None:
+                return None
             drop_wps = _build_vertical_z_steps(
                 ik,
                 cx,
                 cy,
-                cup_transit_eff,
-                cup_drop_eff,
+                transit_z_cand,
+                drop_z_cand,
                 close_pct,
                 0.0,
-                fallback_p,
+                p_deg,
                 limits,
                 step_m=z_step_m,
-                min_wrist_z_m=min_cup_wrist_z,
+                min_wrist_z_m=min_wz,
                 final_label="DESCEND_TO_CUP_DROP",
                 mid_prefix="DESCEND_TO_CUP_STEP",
                 total_duration_s=0.8,
             ) or [Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.8)]
             return (
-                round(fallback_p, 1),
+                round(p_deg, 1),
                 [
                     Waypoint("TRANSIT_OVER_CUP", t_cup),
                     *drop_wps,
@@ -709,9 +759,30 @@ def _solve_cup_waypoints(
                     Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.8),
                 ],
             )
-        ik.solve_ik(cx, cy, cup_drop_eff, gripper_pct=close_pct, wrist_roll_deg=0.0, pitch_deg=fallback_p)
+
+        fallback_p = float(cup_fallback)
+        cup_drop_eff = max(cup_drop_z, cup_rim_z + 0.014)
+        cup_transit_eff = max(transit_z, cup_rim_z + 0.025)
+        min_cup_wrist_z = cup_rim_z + 0.045
+        stage = _try_pitched_cup_stage(fallback_p, cup_drop_eff, cup_transit_eff, min_cup_wrist_z)
+        if stage is not None:
+            return stage
+
+        # Tall cups inside the inner Green zone (~0.14-0.21m) can clip wrist_flex at -90 deg
+        # while placing the wrist behind shoulder at -20 deg: rescue with steep (-85..-35 deg) drop pitch.
+        for steep_p in (-85.0, -82.5, -80.0, -75.0, -70.0, -65.0, -60.0, -55.0, -50.0, -45.0, -35.0):
+            stage = _try_pitched_cup_stage(steep_p, cup_drop_eff, cup_transit_eff, min_cup_wrist_z)
+            if stage is not None:
+                return stage
+
+        try:
+            ik.solve_ik(cx, cy, cup_drop_eff, gripper_pct=close_pct, wrist_roll_deg=0.0, pitch_deg=fallback_p)
+        except ValueError as exc:
+            raise ValueError(
+                f"Cup target ({cx:.3f}, {cy:.3f}, {cup_drop_eff:.3f})m unreachable: {exc}"
+            ) from exc
         raise ValueError(
-            f"Cup target ({cx:.3f}, {cy:.3f}, {cup_drop_eff:.3f})m exceeds two-angle (-90/{fallback_p:.0f}deg) IK limits."
+            f"Cup target ({cx:.3f}, {cy:.3f}, {cup_drop_eff:.3f})m exceeds two-angle (-90/{fallback_p:.0f}deg) and steep IK limits."
         )
 
     top_transit = _solve_transit_pose(ik, (cx, cy), transit_z, close_pct, wrist_roll_deg, top_limits)
@@ -795,6 +866,9 @@ def resolve_cup_safe_plan(
     open_pct_override: float | None = None,
     wrist_roll_deg: float = 0.0,
     joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    cup_radius_m: float | None = None,
+    cup_fence_xy: tuple[float, float] | None = None,
+    enforce_fence: bool = True,
 ) -> SafePickDropPlan:
     """Resolve collision-safe waypoints, using auto-pitch fallback when top-down reach runs out."""
     px, py, pz = pick_xyz
@@ -989,11 +1063,27 @@ def resolve_cup_safe_plan(
     if cup_pitch_deg > -89.9:
         effective_roll = 0.0
 
+    full_wps = [*pick_stage, *cup_stage, Waypoint("RETURN_HOME", dict(home_pose_deg), duration_s=1.8)]
+    detour_applied = False
+    min_clearance: float | None = None
+    if enforce_fence:
+        from src.skills.cup_fence import enforce_cup_fence, resolve_cup_fence_spec
+
+        fence_xy = cup_fence_xy if cup_fence_xy is not None else (cup_xyz[0], cup_xyz[1])
+        spec = resolve_cup_fence_spec(fence_xy, cup_rim_z, workspace_cfg, cup_radius_m=cup_radius_m)
+        if spec is not None:
+            fres = enforce_cup_fence(ik, full_wps, home_pose_deg, spec, limits)
+            full_wps = fres.waypoints
+            detour_applied = fres.detour_applied
+            min_clearance = fres.min_clearance_m
+
     return SafePickDropPlan(
-        waypoints=[*pick_stage, *cup_stage, Waypoint("RETURN_HOME", dict(home_pose_deg), duration_s=1.8)],
+        waypoints=full_wps,
         pick_pitch_deg=pick_pitch_deg,
         cup_pitch_deg=cup_pitch_deg,
         wrist_roll_deg=effective_roll,
+        detour_applied=detour_applied,
+        min_cup_clearance_m=min_clearance,
     )
 
 
@@ -1008,6 +1098,9 @@ def build_cup_safe_waypoints(
     open_pct_override: float | None = None,
     wrist_roll_deg: float = 0.0,
     joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    cup_radius_m: float | None = None,
+    cup_fence_xy: tuple[float, float] | None = None,
+    enforce_fence: bool = True,
 ) -> list[Waypoint]:
     """Build a collision-safe pick-and-drop sequence that clears the cup rim."""
     return resolve_cup_safe_plan(
@@ -1021,4 +1114,7 @@ def build_cup_safe_waypoints(
         open_pct_override=open_pct_override,
         wrist_roll_deg=wrist_roll_deg,
         joint_limits_deg=joint_limits_deg,
+        cup_radius_m=cup_radius_m,
+        cup_fence_xy=cup_fence_xy,
+        enforce_fence=enforce_fence,
     ).waypoints

@@ -185,7 +185,7 @@ Because shoulder/base flex and servo droop shift smoothly from leaning backward 
 ## Step 8 — Cup Height & End-to-End Verification
 
 - [ ] **8.1 Check default fallback cup rim height & dynamic cup height clearances**
-  Gemini estimates `cup_height_mm` dynamically for parallax + transit; measure your fallback cup rim height in meters (e.g. `0.078`), update `workspace.cup_rim_z_m`, and verify `cup_drop_clearance_m` (`0.028` m) and `cup_transit_clearance_m` (`0.035` m).
+  Gemini estimates `cup_height_mm` dynamically for parallax + transit; measure your fallback cup rim height in meters (e.g. `0.078`), update `workspace.cup_rim_z_m`, and verify `cup_drop_clearance_m` (`0.014` m) and `cup_transit_clearance_m` (`0.035` m).
 - [ ] **8.2 Dry/pre-grasp Gemini pointing check**
   ```bash
   docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp

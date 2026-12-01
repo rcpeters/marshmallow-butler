@@ -86,9 +86,28 @@ workspace:
   use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
   cup_rim_z_m: 0.078          # Fallback cup rim height above mat (meters)
   transit_z_m: 0.115          # Minimum transit height (auto-raised to cup_rim_z + cup_transit_clearance_m)
-  cup_drop_z_m: 0.106         # Fallback drop height (2.8cm above 7.8cm rim center)
-  cup_drop_clearance_m: 0.028 # Drop 2.8cm above rim so jaws release cleanly above the rim
+  cup_drop_z_m: 0.092         # Fallback drop height (1.4cm above 7.8cm rim center)
+  cup_drop_clearance_m: 0.014 # Drop 1.4cm above rim so jaws release closer to the mug opening
   cup_transit_clearance_m: 0.035 # Transit 3.5cm above rim
+
+  # 3D cup collision fence (checks upper arm, forearm, jaws, & wrist camera along spline transitions)
+  cup_fencing:
+    enabled: true
+    default_cup_radius_m: 0.050
+    min_cup_radius_m: 0.035
+    max_cup_radius_m: 0.085
+    cup_margin_xy_m: 0.012
+    cup_margin_z_m: 0.015
+    drop_rim_clearance_m: 0.005
+    cam_rim_clearance_m: 0.015
+    upper_arm_radius_m: 0.022
+    forearm_radius_m: 0.022
+    gripper_closed_radius_m: 0.018
+    gripper_open_radius_m: 0.034
+    wrist_camera_along_m: 0.045
+    wrist_camera_up_m: 0.035
+    wrist_camera_radius_m: 0.032
+    spline_samples_per_segment: 24
 
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:

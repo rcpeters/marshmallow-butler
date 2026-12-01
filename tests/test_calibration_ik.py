@@ -864,3 +864,332 @@ def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
         0.012 * math.cos(math.radians(-20.0)), abs=1e-4
     )
     assert t_out.pick_xyz[1] - t_out_base.pick_xyz[1] == pytest.approx(0.012, abs=1e-4)
+
+
+def test_cup_fencing_link_fk_detours_and_refusal(tmp_path, monkeypatch) -> None:
+    """Cup fencing validates arm links + camera sphere across splines, injects detours, and refuses too-close items."""
+    from unittest.mock import MagicMock
+    from src.brain.gemini_hydrogen import PlanResponse
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.cup_fence import CupFenceViolation, check_joint_segment_cup_fence, resolve_cup_fence_spec
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+
+    # 1. Link geometry & dorsal wrist-camera sphere at -90 deg (+R) and -20 deg (+Z above wrist)
+    j90 = ik.solve_ik(0.20, 0.0, 0.010, gripper_pct=0.0, pitch_deg=-90.0)
+    g90 = ik.solve_link_geometry(j90, cam_along_m=0.045, cam_up_m=0.035)
+    assert g90.tip == pytest.approx((0.20, 0.0, 0.010), abs=1e-5)
+    assert g90.camera[0] > g90.wrist[0] + 0.030  # dorsal normal faces +R when pointing -90 deg
+    assert g90.elbow[2] > g90.wrist[2]
+
+    j20 = ik.solve_ik(0.30, 0.0, 0.010, gripper_pct=0.0, pitch_deg=-20.0)
+    g20 = ik.solve_link_geometry(j20, cam_along_m=0.045, cam_up_m=0.035)
+    assert g20.camera[2] > g20.wrist[2] + 0.015  # dorsal normal tilts upward (+Z) at -20 deg
+
+    # 2. Tall mug beside pick triggers spline violation without detour and recovers cleanly via detour
+    ws_fence = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.110,
+        "cup_drop_z_m": 0.138,
+        "transit_z_m": 0.145,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.050,
+            "cup_margin_xy_m": 0.025,
+            "cup_margin_z_m": 0.025,
+            "wrist_camera_along_m": 0.045,
+            "wrist_camera_up_m": 0.035,
+            "wrist_camera_radius_m": 0.040,
+            "spline_samples_per_segment": 20,
+        },
+    }
+    plan_detour = resolve_cup_safe_plan(
+        ik,
+        (0.18, 0.14, 0.005),
+        (0.20, -0.01, 0.110),
+        "marshmallow",
+        ws_fence,
+        home,
+        cup_radius_m=0.050,
+        cup_fence_xy=(0.20, -0.01),
+    )
+    assert plan_detour.min_cup_clearance_m is not None
+    assert plan_detour.min_cup_clearance_m >= 0.0
+    assert plan_detour.detour_applied is True
+    assert any("DETOUR" in w.label for w in plan_detour.waypoints)
+
+    # Confirm returned waypoint sequence satisfies full cosine spline clearance at every step
+    spec = resolve_cup_fence_spec((0.20, -0.01), 0.110, ws_fence, cup_radius_m=0.050)
+    assert spec is not None
+    prev_q = dict(home)
+    for wp in plan_detour.waypoints:
+        allow_drop = wp.label in {"TRANSIT_OVER_CUP", "DESCEND_TO_CUP_DROP", "RELEASE_IN_CUP", "RETRACT_ABOVE_CUP"}
+        assert check_joint_segment_cup_fence(ik, prev_q, wp.joints_deg, spec, allow_drop_mouth=allow_drop) >= -1e-6
+        prev_q = wp.joints_deg
+
+    # 3. Marshmallow tucked behind tall cup (forearm passes through mug) or inside fence refuses before moving arm
+    for bad_pick in ((0.35, 0.01, 0.005), (0.23, -0.01, 0.005)):
+        with pytest.raises(CupFenceViolation) as exc_info:
+            resolve_cup_safe_plan(
+                ik,
+                bad_pick,
+                (0.20, -0.01, 0.110),
+                "marshmallow",
+                ws_fence,
+                home,
+                cup_radius_m=0.050,
+                cup_fence_xy=(0.20, -0.01),
+            )
+        assert exc_info.value.item_too_close is True
+
+    # 4. End-to-end orchestrator + cup_box + blocked debug overlay & zero motor commands
+    cal_dist = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.50], [-0.001, 0.0, 0.50], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+        lens_k1=-0.20,
+        lens_focal_px=750.0,
+    )
+    u_rt, v_rt = cal_dist.base_xyz_to_pixel(0.22, -0.05, z_target_m=0.05)
+    bx, by, _ = cal_dist.pixel_to_base_xyz(u_rt, v_rt, z_target_m=0.05)
+    assert (bx, by) == pytest.approx((0.22, -0.05), abs=0.002)
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.50], [-0.001, 0.0, 0.50], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cfg_orch = {
+        "arm": {"home_pose_deg": home, "joint_limits_deg": DEFAULT_JOINT_LIMITS_DEG},
+        "kinematics": kin_cfg,
+        "workspace": {
+            **_sample_workspace_cfg(),
+            "cup_rim_z_m": 0.078,
+            "cup_drop_z_m": 0.106,
+            "transit_z_m": 0.115,
+            "pitched_reach": ws_fence["pitched_reach"],
+            "cup_fencing": ws_fence["cup_fencing"],
+            "wrist_servo": {"enabled": False},
+        },
+        "brain": {},
+    }
+    arm_mock = MagicMock()
+    arm_mock.home_pose_deg = home
+    gk_mock = MagicMock()
+    orch = DrinkAssistantOrchestrator(cfg_orch, cal, MagicMock(), MagicMock(), arm_mock, gk_mock)
+    monkeypatch.chdir(tmp_path)
+    blocked_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[230, 480],  # x~0.268, y=0.020
+                pick_box=[222, 472, 238, 488],
+                grasp_p1=[222, 480],
+                grasp_p2=[238, 480],
+                estimated_height_mm=14,
+                cup_point=[175, 480],   # x_rim~0.280, y_rim~0.017 (1.2cm from pick -> fenced!)
+                cup_box=[125, 420, 225, 540],
+                cup_height_mm=78,
+            )
+        ],
+    )
+    ok = orch._execute_plan(blocked_plan, frame=np.zeros((1000, 1000, 3), dtype=np.uint8))
+    assert ok is False
+    arm_mock.execute_waypoints.assert_not_called()
+    gk_mock.speak.assert_called_once()
+    assert "fence" in gk_mock.speak.call_args.args[0].lower()
+
+    # 5. Runtime wrist nudge guard refuses an inward shift that crosses into cup fence
+    from dataclasses import replace
+    from src.skills.pick_planner import compute_action_targets
+    from unittest.mock import patch
+
+    edge_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[215, 380],  # x~0.282, y~0.119
+        pick_box=[207, 372, 223, 388],
+        grasp_p1=[207, 380],
+        grasp_p2=[223, 380],
+        estimated_height_mm=14,
+        cup_point=[175, 500],   # x_rim~0.280, y=0.000
+        cup_box=[125, 440, 225, 560],
+        cup_height_mm=78,
+    )
+    cfg_nudge = {
+        **cfg_orch,
+        "workspace": {
+            **cfg_orch["workspace"],
+            "wrist_servo": {"enabled": True, "max_nudge_passes": 1, "min_correction_m": 0.001, "max_correction_m": 0.05},
+        },
+    }
+    orch_nudge = DrinkAssistantOrchestrator(cfg_nudge, cal, MagicMock(), MagicMock(), arm_mock, gk_mock)
+    t_edge = compute_action_targets(cfg_nudge, cal, edge_action)
+    t_edge = replace(t_edge, cup_xyz=(t_edge.pick_xyz[0], t_edge.pick_xyz[1] - 0.135, t_edge.cup_xyz[2]), cup_fence_xy=(t_edge.pick_xyz[0], t_edge.pick_xyz[1] - 0.135))
+    wp_edge = build_cup_safe_waypoints(ik, t_edge.pick_xyz, t_edge.cup_xyz, "marshmallow", cfg_nudge["workspace"], home, cup_radius_m=0.050, cup_fence_xy=t_edge.cup_fence_xy)
+    orch_nudge.cameras.capture_wrist.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+    with patch("src.main.detect_target_in_wrist_frame") as mock_det, patch(
+        "src.main.grip_delta_to_base_xy", return_value=(0.0, -0.045)
+    ):
+        mock_det.return_value = (MagicMock(found=True, offset_grip_m=(0.0, -0.045), reason="ok"), np.zeros((480, 640, 3), dtype=np.uint8))
+        t_after, _, _ = orch_nudge._wrist_nudge_pick_xy(edge_action, t_edge, wp_edge)
+    assert t_after.pick_xyz == pytest.approx(t_edge.pick_xyz)
+    arm_mock.move_to_joints.assert_not_called()
+
+
+def test_orchestrator_replans_alternate_pick_when_first_is_fenced(tmp_path, monkeypatch) -> None:
+    """When first chosen treat fails cup fence, _execute_plan masks it with a red X and replans to a clear treat."""
+    from unittest.mock import MagicMock
+    from src.brain.gemini_hydrogen import PlanResponse
+    from src.main import DrinkAssistantOrchestrator
+
+    monkeypatch.chdir(tmp_path)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.50], [-0.001, 0.0, 0.50], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cfg = {
+        "arm": {"home_pose_deg": home, "joint_limits_deg": DEFAULT_JOINT_LIMITS_DEG},
+        "kinematics": kin_cfg,
+        "workspace": {
+            **_sample_workspace_cfg(),
+            "cup_rim_z_m": 0.078,
+            "cup_drop_z_m": 0.106,
+            "transit_z_m": 0.115,
+            "pitched_reach": {
+                "enabled": True,
+                "fallback_pitch_deg": -20.0,
+                "cup_fallback_pitch_deg": -20.0,
+                "pure_z_descent": True,
+                "z_step_m": 0.008,
+                "min_wrist_z_m": 0.055,
+                "approach_up_m": 0.050,
+            },
+            "cup_fencing": {
+                "enabled": True,
+                "default_cup_radius_m": 0.050,
+                "cup_margin_xy_m": 0.012,
+                "cup_margin_z_m": 0.015,
+                "wrist_camera_along_m": 0.045,
+                "wrist_camera_up_m": 0.035,
+                "wrist_camera_radius_m": 0.032,
+                "max_alternate_picks": 2,
+            },
+            "wrist_servo": {"enabled": False},
+        },
+        "brain": {"plan_image_max_width": 800, "plan_jpeg_quality": 78},
+    }
+
+    fenced_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[230, 480],
+        pick_box=[222, 472, 238, 488],
+        grasp_p1=[222, 480],
+        grasp_p2=[238, 480],
+        estimated_height_mm=14,
+        cup_point=[175, 480],
+        cup_box=[125, 420, 225, 540],
+        cup_height_mm=78,
+    )
+    clear_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[290, 340],  # x~0.21, y~0.16 (well clear of cup)
+        pick_box=[282, 332, 298, 348],
+        grasp_p1=[282, 340],
+        grasp_p2=[298, 340],
+        estimated_height_mm=14,
+        cup_point=[175, 480],
+        cup_box=[125, 420, 225, 540],
+        cup_height_mm=78,
+    )
+    brain_mock = MagicMock()
+    brain_mock.plan_task.return_value = PlanResponse(
+        feasible=True, spoken_reply="All set!", actions=[clear_action]
+    )
+    cams_mock = MagicMock()
+    cams_mock.encode_jpeg.return_value = b"masked_jpg"
+    arm_mock = MagicMock()
+    arm_mock.home_pose_deg = home
+    gk_mock = MagicMock()
+    gk_mock.generate_item_joke.return_value = "Here comes a clear marshmallow!"
+
+    orch = DrinkAssistantOrchestrator(cfg, cal, brain_mock, cams_mock, arm_mock, gk_mock)
+    ok = orch._execute_plan(
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[fenced_action]),
+        frame=np.zeros((1000, 1000, 3), dtype=np.uint8),
+        request_text="put a marshmallow in the cup",
+    )
+    assert ok is True
+    brain_mock.plan_task.assert_called_once()
+    assert "[230, 480]" in brain_mock.plan_task.call_args.args[1]
+    assert arm_mock.execute_waypoints.called
+    gk_mock.speak.assert_called_once_with("Here comes a clear marshmallow!")
+    assert (tmp_path / "data" / "last_plan_debug.png").exists()
+
+    # Tall mug in inner Green zone (r~0.184m, h=95mm): -90 clips wrist_flex & -20 hits shoulder, so steep -80deg rescues cleanly
+    ws_tall_inner = {**cfg["workspace"], "cup_rim_z_m": 0.094, "cup_drop_z_m": 0.122, "transit_z_m": 0.130}
+    plan_tall_inner = resolve_cup_safe_plan(
+        SO101Kinematics(kin_cfg),
+        (0.209, 0.080, 0.004),
+        (0.144, -0.114, 0.094),
+        "marshmallow",
+        ws_tall_inner,
+        home,
+        cup_radius_m=0.057,
+        cup_fence_xy=(0.144, -0.114),
+    )
+    assert plan_tall_inner.pick_pitch_deg == pytest.approx(-90.0)
+    assert -85.0 <= plan_tall_inner.cup_pitch_deg <= -70.0
+    assert plan_tall_inner.min_cup_clearance_m is not None
+    assert plan_tall_inner.min_cup_clearance_m >= 0.0

@@ -51,6 +51,30 @@ class MatCalibration:
         y_true = cam_y + (y_ground - cam_y) * scale
         return float(x_true), float(y_true), float(z_target_m)
 
+    def base_xyz_to_pixel(self, x_m: float, y_m: float, z_target_m: float = 0.0) -> tuple[float, float]:
+        """Project base-frame (x, y, z) meters back to distorted image pixel (u, v)."""
+        cam_x, cam_y, cam_z = self.camera_position_m
+        if cam_z <= z_target_m:
+            raise ValueError(f"Camera height {cam_z:.3f}m must exceed target height {z_target_m:.3f}m.")
+        scale = 1.0 - (z_target_m / cam_z)
+        x_ground = cam_x + (x_m - cam_x) / scale
+        y_ground = cam_y + (y_m - cam_y) / scale
+        h_inv = np.linalg.inv(self.homography)
+        uv_und = h_inv @ np.array([x_ground, y_ground, 1.0], dtype=np.float64)
+        if abs(uv_und[2]) < 1e-9:
+            raise ValueError("Inverse homography projection hit degenerate w=0.")
+        uu = float(uv_und[0] / uv_und[2])
+        vv = float(uv_und[1] / uv_und[2])
+        if abs(self.lens_k1) <= 1e-6 or self.image_width <= 0 or self.image_height <= 0:
+            return uu, vv
+        cam_k = _default_camera_matrix(self.image_width, self.image_height, self.lens_focal_px)
+        f = float(cam_k[0, 0])
+        cx, cy = float(cam_k[0, 2]), float(cam_k[1, 2])
+        xn = (uu - cx) / f
+        yn = (vv - cy) / f
+        factor = 1.0 + float(self.lens_k1) * (xn * xn + yn * yn)
+        return float(cx + f * xn * factor), float(cy + f * yn * factor)
+
     def save(self, path: str | Path = "config/calibration.yaml") -> None:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

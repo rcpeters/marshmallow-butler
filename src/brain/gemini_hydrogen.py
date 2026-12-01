@@ -48,6 +48,15 @@ class PickDropAction(BaseModel):
         max_length=2,
         description="Normalized [y, x] (0-1000) center of the cup opening.",
     )
+    cup_box: list[int] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description=(
+            "Optional normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing the full "
+            "cup rim, body, and handle so arm clearance can fence the cup footprint."
+        ),
+    )
     cup_height_mm: int | None = Field(
         default=None,
         ge=30,
@@ -66,9 +75,11 @@ class PickDropAction(BaseModel):
             raise ValueError(f"Point {pts} must be in normalized [0, 1000] range.")
         return pts
 
-    @field_validator("pick_box")
+    @field_validator("pick_box", "cup_box")
     @classmethod
-    def _validate_normalized_box(cls, box: list[int]) -> list[int]:
+    def _validate_normalized_box(cls, box: list[int] | None) -> list[int] | None:
+        if box is None:
+            return None
         ymin, xmin, ymax, xmax = box
         if not (0 <= ymin <= ymax <= 1000 and 0 <= xmin <= xmax <= 1000):
             raise ValueError(f"Box {box} must satisfy 0 <= ymin <= ymax <= 1000 and 0 <= xmin <= xmax <= 1000.")
@@ -149,7 +160,9 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis.
    - estimated_height_mm: approximate physical height in millimeters above the mat.
    - cup_point: center of the open top rim of the target cup.
+   - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
+6. When choosing among multiple identical visible treats, prefer ones clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
@@ -167,7 +180,9 @@ Given an overhead camera image of the workspace and a user's request:
    - grasp_p1, grasp_p2: two opposite outer edges across the object's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
    - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 25 for tall block).
    - cup_point: center of the open top rim of the target cup.
+   - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
+6. When choosing among multiple identical visible treats, prefer ones clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.

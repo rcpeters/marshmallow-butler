@@ -49,6 +49,10 @@ class ResolvedActionTargets:
     cup_pitch_deg: float = -90.0
     cup_drop_z_m: float = 0.092
     transit_z_m: float = 0.110
+    cup_radius_m: float = 0.050
+    cup_fence_xy: tuple[float, float] = (0.0, 0.0)
+    cup_fence_radius_m: float = 0.075
+    cup_fence_height_m: float = 0.103
 
 
 def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
@@ -183,6 +187,21 @@ def compute_action_targets(
     transit_z += cup_sag
     cup_xyz = (cx_cmd, cy_cmd, cup_rim_z)
 
+    fcfg = ws.get("cup_fencing") or {}
+    r_def = float(fcfg.get("default_cup_radius_m", 0.050))
+    if action.cup_box is not None:
+        cw_m, cl_m = estimate_box_dimensions_m(calibration, action.cup_box, z_visual_m=0.5 * cup_rim_z)
+        cup_radius_raw = 0.5 * max(cw_m, cl_m)
+    else:
+        cup_radius_raw = r_def
+    cup_radius_m = max(
+        float(fcfg.get("min_cup_radius_m", 0.035)),
+        min(float(fcfg.get("max_cup_radius_m", 0.085)), cup_radius_raw),
+    )
+    cup_fence_xy = (cx, cy)
+    cup_fence_radius_m = cup_radius_m + float(fcfg.get("cup_margin_xy_m", 0.025))
+    cup_fence_height_m = cup_rim_z + float(fcfg.get("cup_margin_z_m", 0.025))
+
     pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
         calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
     )
@@ -244,6 +263,7 @@ def compute_action_targets(
                     open_pct_override=open_pct,
                     wrist_roll_deg=wrist_roll_deg,
                     joint_limits_deg=joint_limits,
+                    enforce_fence=False,
                 )
 
             plan_res = _solve((px_cmd, py_cmd, z_pick))
@@ -299,6 +319,10 @@ def compute_action_targets(
         cup_pitch_deg=cup_pitch_deg,
         cup_drop_z_m=cup_drop_z,
         transit_z_m=transit_z,
+        cup_radius_m=cup_radius_m,
+        cup_fence_xy=cup_fence_xy,
+        cup_fence_radius_m=cup_fence_radius_m,
+        cup_fence_height_m=cup_fence_height_m,
     )
 
 
@@ -309,8 +333,14 @@ def annotate_action_overlay(
     width_mm: float | None,
     width_px: int,
     height_px: int,
+    *,
+    calibration: MatCalibration | None = None,
+    targets: ResolvedActionTargets | None = None,
+    fence_status: str | None = None,
 ) -> None:
-    """Draw pick_box, grasp axis, pick_point, and cup_point onto an annotated debug frame."""
+    """Draw pick_box, grasp axis, pick_point, cup_point, and optional cup fence onto debug frame."""
+    import numpy as np
+
     u0, v0, u1, v1 = norm_box_to_pixels(action.pick_box, width_px, height_px)
     u_pick, v_pick = norm_yx_to_pixel(action.pick_point, width_px, height_px)
     u_g1, v_g1 = norm_yx_to_pixel(action.grasp_p1, width_px, height_px)
@@ -330,14 +360,70 @@ def annotate_action_overlay(
         (0, 255, 0),
         2,
     )
+    if action.cup_box is not None:
+        cu0, cv0, cu1, cv1 = norm_box_to_pixels(action.cup_box, width_px, height_px)
+        cv2.rectangle(annotated, (int(cu0), int(cv0)), (int(cu1), int(cv1)), (255, 165, 0), 1)
+    if (
+        calibration is not None
+        and targets is not None
+        and targets.cup_fence_radius_m > 0.0
+        and hasattr(calibration, "base_xyz_to_pixel")
+    ):
+        try:
+            cx_f, cy_f = targets.cup_fence_xy
+            z_f = min(targets.cup_xyz[2], calibration.camera_position_m[2] - 0.05)
+            pts_uv: list[list[int]] = []
+            for k in range(36):
+                ang = 2.0 * math.pi * k / 36.0
+                try:
+                    fu, fv = calibration.base_xyz_to_pixel(
+                        cx_f + targets.cup_fence_radius_m * math.cos(ang),
+                        cy_f + targets.cup_fence_radius_m * math.sin(ang),
+                        z_target_m=z_f,
+                    )
+                    pts_uv.append([int(round(fu)), int(round(fv))])
+                except ValueError:
+                    pass
+            if len(pts_uv) >= 8:
+                ring_color = (0, 0, 255) if fence_status == "BLOCKED" else (0, 80, 255)
+                cv2.polylines(annotated, [np.array(pts_uv, dtype=np.int32)], True, ring_color, 2)
+        except (TypeError, ValueError, AttributeError):
+            pass
+
     cv2.circle(annotated, (int(u_cup), int(v_cup)), 12, (255, 165, 0), 2)
+    cup_tag = f"{idx}:cup" + (f" [{fence_status}]" if fence_status else "")
     cv2.putText(
         annotated,
-        f"{idx}:cup",
+        cup_tag,
         (int(u_cup) + 12, int(v_cup)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.6,
-        (255, 165, 0),
+        (0, 0, 255) if fence_status == "BLOCKED" else (255, 165, 0),
+        2,
+    )
+
+
+def mark_rejected_pick_overlay(
+    image: Any,
+    action: PickDropAction,
+    width_px: int,
+    height_px: int,
+    label: str = "SKIP",
+) -> None:
+    """Cross out a rejected pick_box with a bold red X so replanning and debug views skip it."""
+    u0, v0, u1, v1 = norm_box_to_pixels(action.pick_box, width_px, height_px)
+    x0, y0 = max(0, int(round(u0)) - 4), max(0, int(round(v0)) - 4)
+    x1, y1 = min(width_px - 1, int(round(u1)) + 4), min(height_px - 1, int(round(v1)) + 4)
+    cv2.rectangle(image, (x0, y0), (x1, y1), (0, 0, 255), 2)
+    cv2.line(image, (x0, y0), (x1, y1), (0, 0, 255), 3)
+    cv2.line(image, (x0, y1), (x1, y0), (0, 0, 255), 3)
+    cv2.putText(
+        image,
+        label,
+        (x0, max(16, y0 - 5)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (0, 0, 255),
         2,
     )
 
