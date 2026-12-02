@@ -1,4 +1,4 @@
-"""Offline tests for Mr. S More gatekeeper, Whisper/Kokoro/KWS protocols, and voice orchestration."""
+"""Offline tests for Mr. S More gatekeeper, Whisper/Kokoro protocols, and voice orchestration."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from src.skills.calibration import MatCalibration
 from src.voice.audio_pipeline import (
     build_asr_audio_message,
     build_asr_create_payload,
-    extract_kws_match,
     parse_asr_ws_event,
 )
 from src.voice.gatekeeper import (
@@ -105,10 +104,6 @@ def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
         "done",
         "put a marshmallow in",
     )
-
-    kws_res = {"result": {"classification": {"Hey Arduino": 0.91, "noise": 0.09}}}
-    assert extract_kws_match(kws_res, "hey_arduino", 0.80) == ("Hey Arduino", pytest.approx(0.91))
-    assert extract_kws_match(kws_res, "hey_arduino", 0.95) is None
 
     orch = MagicMock()
     orch.mode = "cocoa"

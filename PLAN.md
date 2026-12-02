@@ -3,14 +3,14 @@
 > **Status:** Milestone 1 Implemented & Verified on Hardware — **Mr. S More** (Cocoa Butler + Toy Mode)  
 > **Primary Goal:** Let people ask **Mr. S More** out loud for a **marshmallow**, **sugar cube**, or (in Toy Mode) small tabletop object and have the **SO-101** pick it up, tell an item-specific joke while moving, and drop it into a **cup — with zero training**.  
 > **Hardware:** Arduino VENTUNO Q + SO-101 Follower (+ optional Leader) Arm + 2× USB Webcams + `reSpeaker XVF3800` Mic + USB Speaker  
-> **AI Stack:** **Local Edge Voice Front-End** (`docker-compose.yml` running NPU-optimized Whisper ASR `audio-analytics:1.0.5`, **Gemma 4 E2B** `llamacpp-npu-runner:0.13.2`, Kokoro TTS `bm_george`, & optional Edge Impulse KWS) -> **Milestone 1 Cloud Spatial Brain** (**Gemini 4 Hydrogen**, `gemini-4-hydrogen`, + SO-101 IK) | **Milestone 2 (Optional Hybrid Upgrade):** Local LeRobot VLA on the VENTUNO Q's 40-TOPS Hexagon NPU.
+> **AI Stack:** **Local Edge Voice Front-End** (`docker-compose.yml` running NPU-optimized Whisper ASR `audio-analytics:1.0.5`, **Gemma 4 E2B** `llamacpp-npu-runner:0.13.2`, & Kokoro TTS `bm_george`) -> **Milestone 1 Cloud Spatial Brain** (**Gemini 4 Hydrogen**, `gemini-4-hydrogen`, + SO-101 IK) | **Milestone 2 (Optional Hybrid Upgrade):** Local LeRobot VLA on the VENTUNO Q's 40-TOPS Hexagon NPU.
 
 ---
 
 ## 1. Milestone 1 — Zero-Shot Sugar Cube & Marshmallow Assistant
 
 ### User Experience Flow (Local Voice Front-End + Cloud Spatial Brain)
-1. **Startup & Always-On Listening (Edge Containers):** On startup, `llamacpp-models-runner` (`gemma-4-E2B_q4_0-it`) and `kokoro-tts` (`bm_george`, `en-gb`) warm up and **Mr. S More** announces himself aloud. `Whisper ASR` (`audio-analytics-runner`, `whisper-small-quantized`) streams continuously from `plughw:CARD=Array,DEV=0` (or optionally waits for `"Hey Arduino"` via `ei-keyword-spot-runner` with `--wake-word`).
+1. **Startup & Always-On Listening (Edge Containers):** On startup, `llamacpp-models-runner` (`gemma-4-E2B_q4_0-it`) and `kokoro-tts` (`bm_george`, `en-gb`) warm up and **Mr. S More** announces himself aloud. `Whisper ASR` (`audio-analytics-runner`, `whisper-small-quantized`) streams continuously from `plughw:CARD=Array,DEV=0`.
 2. **Deterministic Gate + Local Gemma (`llamacpp-models-runner`):**
    - Background small talk is ignored (`reply=""`) unless the speaker addresses **Mr. S More** (or ASR variants like `"Mr. S'more"`, `"Mr. More"`) or asks for an item/mode switch.
    - Explicit phrases (*"More marshmallow"*, *"Mr S More marshmallow"*, *"switch to toy mode"*) match via a `<1 ms` fast path; natural sentences, jokes, and conversation route to local **Gemma 4 E2B**.
@@ -56,9 +56,9 @@
 > **Workflow Accelerator & Access Note:** Google's **Antigravity Robotics Plugin** (`antigravity-plugins-official/plugin/robotics`, available to Google AI Pro / Ultra subscribers) pairs directly with `gemini-4-hydrogen` to streamline SO-101 bring-up, 3D perception, collision-free motion planning, visual servoing, and MuJoCo sim2real testing before deploying the runtime to the Arduino VENTUNO Q. Standalone Python scripts on the VENTUNO Q only need `google-genai` + a Gemini API key.
 >
 > **Important Modality & Latency Note for `gemini-4-hydrogen`:**
-> - **Voice & Audio Flow:** `gemini-4-hydrogen` accepts audio/images/text in standard turns (no Live API / native audio output). Because our local Docker Compose voice containers (reusing App Lab's `keyword_spotting`, Whisper `asr`, local Gemma `llm`, and Kokoro/Piper `tts` images/models) handle speech locally on the VENTUNO Q, `gemini-4-hydrogen` receives clean parsed text + camera frames and stays focused purely on vision + spatial planning.
+> - **Voice & Audio Flow:** `gemini-4-hydrogen` accepts audio/images/text in standard turns (no Live API / native audio output). Because our local Docker Compose voice containers (reusing App Lab's Whisper `asr`, local Gemma `llm`, and Kokoro/Piper `tts` images/models) handle speech locally on the VENTUNO Q, `gemini-4-hydrogen` receives clean parsed text + camera frames and stays focused purely on vision + spatial planning.
 > - **Thinking Latency:** `gemini-4-hydrogen` supports `thinking_level` (`low`, `medium`, `high` [default], `xhigh`). Use `low` or `medium` for snappy pick-and-drop & verification turns so people aren't left waiting on extra reasoning tokens.
-> - **On-Demand API Lifecycle (Zero Idle Streaming):** We do **not** stream video frames continuously to the cloud. While idle, zero API calls are made (only the local KWS/Whisper/Gemma stack listens). Each confirmed request triggers only **2–3 discrete single-frame turns**: (1) Plan & Locate from one stationary overhead snapshot, (optional) wrist fine-centering snapshot, and (2) Post-Drop Visual Verification after the arm clears the view.
+> - **On-Demand API Lifecycle (Zero Idle Streaming):** We do **not** stream video frames continuously to the cloud. While idle, zero API calls are made (only the local Whisper/Gemma stack listens). Each confirmed request triggers only **2–3 discrete single-frame turns**: (1) Plan & Locate from one stationary overhead snapshot, (optional) wrist fine-centering snapshot, and (2) Post-Drop Visual Verification after the arm clears the view.
 
 ---
 
@@ -74,7 +74,6 @@ flowchart TB
 
     subgraph VQ["Arduino VENTUNO Q (Docker Compose — ventuno-net)"]
         subgraph VOICE["Local Edge Voice Containers"]
-            KWS["ei-keyword-spot-runner :1337\n(Optional --wake-word 'Hey Arduino')"]
             ASR["audio-analytics-runner :8085\n(Whisper small quantized via WS /stream)"]
             GEMMA["llamacpp-models-runner :9999\n(Gemma 4 E2B Q4_0 on Hexagon NPU)"]
             TTS["kokoro-tts :9100\n(bm_george en-gb WAV /speak)"]
@@ -99,7 +98,6 @@ flowchart TB
     end
 
     USER --> RESPEAKER --> MIC
-    MIC -. "if --wake-word" .-> KWS -. "trigger" .-> ASR
     MIC --> ASR
     ASR -- "transcript.text.done" --> GATE
     GATE -- "small talk ignored" --> SILENT["Silent (0 ms LLM)"]
@@ -246,7 +244,7 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
 ### Phase 4 — Milestone 1: Local Voice Gatekeeper + `Gemini 4 Hydrogen` Execution Loop
 1. Configure `.env` (never commit to git), including `GEMINI_API_KEY` plus persistent `/dev/serial/by-id/...`, `/dev/v4l/by-id/...`, and ALSA `plughw:CARD=...,DEV=0` devices.
 2. **Start the Pre-Wired Voice Stack (`docker-compose.yml`):**
-   - `docker-compose.yml` already includes the VENTUNO Q NPU/audio services (`llamacpp-models-runner` serving `gemma-4-E2B_q4_0-it`, `audio-analytics-runner` serving `whisper-small-quantized`, `kokoro-tts` speaking `bm_george` `en-gb`, and optional `wakeword`-profile `ei-keyword-spot-runner`).
+   - `docker-compose.yml` already includes the VENTUNO Q NPU/audio services (`llamacpp-models-runner` serving `gemma-4-E2B_q4_0-it`, `audio-analytics-runner` serving `whisper-small-quantized`, and `kokoro-tts` speaking `bm_george` `en-gb`).
    - Run Arduino App Lab's voice assistant once on a fresh board if the base images/models aren't pulled yet, then launch with:
      ```bash
      docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts
@@ -326,7 +324,7 @@ so101-ventuno-q/
 ├── src/
 │   ├── config.py             # Hardware YAML loader + comment-preserving YAML numeric updater
 │   ├── voice/
-│   │   ├── audio_pipeline.py # ALSA capture (`arecord`), Whisper WebSocket client & optional KWS
+│   │   ├── audio_pipeline.py # ALSA capture (`arecord`) & Whisper WebSocket client
 │   │   ├── prompts.py        # Mr. S More prompts, small-talk guard, fast-path & joke helpers
 │   │   └── gatekeeper.py     # Gemma NPU client, Kokoro TTS + ALSA unmute guard & re-entrant mic mute lock
 │   ├── hardware/
@@ -355,7 +353,7 @@ so101-ventuno-q/
 └── tests/
     ├── test_calibration_ik.py # ArUco calibration, parallax math, IK/FK, cup fencing/detours, alternate pick & PDF mat tests
     ├── test_hardware.py       # Feetech servo, EEPROM PID parser/writer, gripper, tactile profile & YAML tests
-    ├── test_voice.py          # Mr. S More gating, Whisper/Kokoro/KWS protocols & mute tests
+    ├── test_voice.py          # Mr. S More gating, Whisper/Kokoro protocols & mute tests
     └── test_wrist_vision.py   # Dual-pitch wrist servo, Cocoa seam guard & pocket verification tests
 ```
 
@@ -369,7 +367,7 @@ so101-ventuno-q/
 | 2 | **AI Control Stack** | ✅ Locked | **M1:** **Gemini 4 Hydrogen** (`gemini-4-hydrogen`) + Antigravity Robotics plugin (perception, collision-free planning, visual servoing, MuJoCo sim2real) on VENTUNO Q; **M2 (optional):** Local LeRobot VLA on NPU |
 | 3 | **SO-101 Arms** | ✅ Locked | **Leader + Follower pair** |
 | 4 | **Cameras** | ✅ Locked | **2× USB Webcams** (1× overhead mat view + 1× wrist view) |
-| 5 | **User Input Interface** | ✅ Locked | **Local Voice Stack** (App Lab NPU containers: KWS + Whisper ASR + local Gemma gatekeeper + Kokoro/Piper TTS) triggering Gemini 4 Hydrogen |
+| 5 | **User Input Interface** | ✅ Locked | **Local Voice Stack** (App Lab NPU containers: Whisper ASR + local Gemma gatekeeper + Kokoro/Piper TTS) triggering Gemini 4 Hydrogen |
 | 6 | **Servo Power Supplies** | ✅ Confirmed | Separate, labeled PSUs for **Leader** and **Follower** arms |
 | 7 | **Runtime Packaging** | ✅ Locked | **Single Docker Compose workflow (`docker-compose.yml`)** for Phases 2–4: App Lab's `ghcr.io/arduino/app-bricks/` NPU voice containers + lean `feetech-servo-sdk` `robot-controller` container (persistent `./config` mounts + direct `devices:` passthrough) |
 

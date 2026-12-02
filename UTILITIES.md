@@ -31,7 +31,7 @@ Run all utilities from the repo root on your VENTUNO Q using the `robot-tools` c
 | **Verify Single Marker** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --verify-marker 1` | Move closed gripper tip over marker `1` to verify alignment |
 | **Gemini Pre-Grasp Test** | `docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp [--toy-mode]` | Point with `gemini-4-hydrogen` and hover 5 cm above target item |
 | **Locate Marshmallow XYZ** | `docker compose run --rm robot-tools python3 scripts/locate_marshmallow.py [--loop]` | Capture overhead frame, ask Gemini for marshmallow `(x, y, z)` (`0` arm motion, no cup needed), and save `data/locate_marshmallow_debug.png` |
-| **Voice Stack Startup & Run** | `docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts && docker compose run --rm robot-tools python3 -m src.main --mode voice` | Start local Gemma, Whisper ASR, and Kokoro (`bm_george`) and run Mr. S More (`--stdin`, `--wake-word`, `--toy-mode`, `--dry-run`) |
+| **Voice Stack Startup & Run** | `docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts && docker compose run --rm robot-tools python3 -m src.main --mode voice` | Start local Gemma, Whisper ASR, and Kokoro (`bm_george`) and run Mr. S More (`--stdin`, `--toy-mode`, `--dry-run`) |
 
 ---
 

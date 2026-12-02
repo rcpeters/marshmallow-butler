@@ -8,7 +8,7 @@ import logging
 import math
 import threading
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Literal
 
 import cv2
 
@@ -39,7 +39,7 @@ from src.skills.wrist_vision import (
     grip_delta_to_base_xy,
     resolve_wrist_servo_cfg,
 )
-from src.voice.audio_pipeline import WakeWordDetector, WhisperASRClient
+from src.voice.audio_pipeline import WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
 
 logger = logging.getLogger(__name__)
@@ -888,37 +888,13 @@ def handle_voice_transcript(
     return True
 
 
-def _iter_live_transcripts(
-    voice_cfg: dict[str, Any],
-    gatekeeper: VoiceGatekeeper,
-    stop_event: threading.Event,
-    wake_word: bool,
-) -> Iterator[str]:
-    """Yield transcribed room utterances from Whisper ASR (optionally gated by KWS)."""
-    asr = WhisperASRClient(voice_cfg)
-    if not wake_word:
-        yield from asr.iter_utterances(lambda: gatekeeper.is_muted, stop_event=stop_event)
-        return
-
-    detector = WakeWordDetector(voice_cfg)
-    window_s = float(voice_cfg.get("kws_window_s", 12.0))
-    while not stop_event.is_set():
-        if detector.wait_for_trigger(lambda: gatekeeper.is_muted, stop_event):
-            logger.info("Listening for command (%.0fs window)...", window_s)
-            utterance = asr.listen_once(lambda: gatekeeper.is_muted, stop_event, timeout_s=window_s)
-            if utterance:
-                yield utterance
-
-
 def run_voice_loop(
     orchestrator: DrinkAssistantOrchestrator,
     gatekeeper: VoiceGatekeeper,
     use_stdin: bool = False,
-    wake_word: bool | None = None,
 ) -> None:
     """Listen via live Whisper ASR (or stdin), gate with local Gemma, and dispatch."""
     voice_cfg = orchestrator.cfg["voice"]
-    use_wake_word = bool(voice_cfg.get("wake_word_enabled", False)) if wake_word is None else wake_word
     gatekeeper.warmup_tts()
     gatekeeper.warmup_llm()
     ready_greeting = (
@@ -942,11 +918,12 @@ def run_voice_loop(
     print(
         f"Voice gatekeeper active (mic={voice_cfg.get('capture_device', 'default')}, "
         f"speaker={voice_cfg.get('playback_device', 'default')}, "
-        f"wake_word={use_wake_word}, mode={orchestrator.mode}). Listening..."
+        f"mode={orchestrator.mode}). Listening..."
     )
+    asr = WhisperASRClient(voice_cfg)
     stop_event = threading.Event()
     try:
-        for transcript in _iter_live_transcripts(voice_cfg, gatekeeper, stop_event, use_wake_word):
+        for transcript in asr.iter_utterances(lambda: gatekeeper.is_muted, stop_event=stop_event):
             handle_voice_transcript(orchestrator, gatekeeper, transcript)
     except KeyboardInterrupt:
         pass
@@ -961,7 +938,6 @@ def main() -> None:
     parser.add_argument("--mode", choices=["cli", "voice"], default="cli")
     parser.add_argument("--toy-mode", action="store_true", help="Start in general Toy Mode instead of Cocoa Mode.")
     parser.add_argument("--stdin", action="store_true", help="In voice mode, read transcripts from stdin instead of mic/Whisper ASR.")
-    parser.add_argument("--wake-word", action="store_true", help="Require 'Hey Arduino' KWS trigger before opening Whisper ASR.")
     parser.add_argument("--dry-run", action="store_true", help="Plan and solve IK without moving hardware.")
     parser.add_argument("--no-verify", action="store_true", help="Skip post-drop Gemini verification.")
     args = parser.parse_args()
@@ -1003,7 +979,6 @@ def main() -> None:
                 orchestrator,
                 gatekeeper,
                 use_stdin=args.stdin,
-                wake_word=True if args.wake_word else None,
             )
         else:
             run_cli(orchestrator)

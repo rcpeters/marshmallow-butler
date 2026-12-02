@@ -1,4 +1,4 @@
-"""Local Whisper ASR streaming client, ALSA capture, and optional Edge Impulse KWS wake word."""
+"""Local Whisper ASR streaming client and ALSA capture."""
 
 from __future__ import annotations
 
@@ -10,11 +10,9 @@ import queue
 import subprocess
 import threading
 import time
-from collections import deque
 from typing import Any, Callable, Iterator
 
 import httpx
-import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
@@ -89,32 +87,6 @@ def parse_asr_ws_event(raw_message: str | dict[str, Any], expected_session_id: s
     return None
 
 
-def extract_kws_match(
-    result: dict[str, Any] | None,
-    target_label: str = "hey_arduino",
-    confidence: float = 0.80,
-) -> tuple[str, float] | None:
-    """Check Edge Impulse `/api/features` JSON for a keyword match above `confidence`."""
-    if not result:
-        return None
-    classification = result.get("result", {}).get("classification")
-    if not isinstance(classification, dict):
-        return None
-
-    norm_target = target_label.strip().lower().replace(" ", "_")
-    best_label: str | None = None
-    best_score = 0.0
-    for label, raw_score in classification.items():
-        score = float(raw_score)
-        norm_label = str(label).strip().lower().replace(" ", "_")
-        if norm_target != "*" and norm_label != norm_target:
-            continue
-        if score >= confidence and score > best_score:
-            best_label = str(label)
-            best_score = score
-    return (best_label, best_score) if best_label is not None else None
-
-
 class AlsaMicCapture:
     """Continuous `arecord` raw `S16_LE` PCM capture subprocess."""
 
@@ -178,64 +150,6 @@ class AlsaMicCapture:
 
     def __exit__(self, *_args: object) -> None:
         self.stop()
-
-
-class WakeWordDetector:
-    """Optional Edge Impulse HTTP KWS client (`ei-keyword-spot-runner:1337`)."""
-
-    def __init__(self, voice_cfg: dict[str, Any]) -> None:
-        self.kws_api_url = str(voice_cfg.get("kws_api_url", "http://ei-keyword-spot-runner:1337")).rstrip("/")
-        self.target_label = str(voice_cfg.get("kws_label", "hey_arduino"))
-        self.confidence = float(voice_cfg.get("kws_confidence", 0.80))
-        self.capture_device = str(voice_cfg.get("capture_device", "plughw:CARD=Array,DEV=0"))
-        self.sample_rate = int(voice_cfg.get("sample_rate", 16000))
-        self.channels = int(voice_cfg.get("channels", 1))
-        self.debounce_s = float(voice_cfg.get("kws_debounce_s", 2.0))
-
-    def wait_for_trigger(
-        self,
-        is_muted: Callable[[], bool],
-        stop_event: threading.Event,
-    ) -> bool:
-        """Listen on ALSA mic until the wake word is spotted or `stop_event` is set."""
-        with httpx.Client(timeout=5.0) as client:
-            info_resp = client.get(f"{self.kws_api_url}/api/info")
-            info_resp.raise_for_status()
-            params = info_resp.json().get("modelParameters", {})
-            window_samples = int(params.get("input_features_count", self.sample_rate))
-            slide_samples = max(1600, int(window_samples * 0.4))
-            ring: deque[int] = deque(maxlen=window_samples)
-            new_samples = 0
-
-            with AlsaMicCapture(
-                device=self.capture_device,
-                sample_rate=self.sample_rate,
-                channels=self.channels,
-                chunk_ms=100,
-            ) as mic:
-                last_trigger = 0.0
-                while not stop_event.is_set():
-                    pcm = mic.read_chunk()
-                    if is_muted():
-                        ring.clear()
-                        new_samples = 0
-                        continue
-                    samples = np.frombuffer(pcm, dtype=np.int16).tolist()
-                    ring.extend(samples)
-                    new_samples += len(samples)
-                    if len(ring) < window_samples or new_samples < slide_samples:
-                        continue
-                    new_samples = 0
-
-                    resp = client.post(f"{self.kws_api_url}/api/features", json={"features": list(ring)})
-                    if resp.status_code != 200:
-                        continue
-                    match = extract_kws_match(resp.json(), self.target_label, self.confidence)
-                    now = time.monotonic()
-                    if match and (now - last_trigger) >= self.debounce_s:
-                        logger.info("Wake word detected: %s (%.2f)", match[0], match[1])
-                        return True
-        return False
 
 
 class WhisperASRClient:
@@ -415,40 +329,6 @@ class WhisperASRClient:
             session_stop.set()
             reader_thread.join(timeout=2.0)
             await asyncio.to_thread(self._close_session, session_id)
-
-    def listen_once(
-        self,
-        is_muted: Callable[[], bool],
-        stop_event: threading.Event,
-        timeout_s: float = 12.0,
-    ) -> str | None:
-        """Capture one spoken utterance after a wake-word trigger."""
-        out_queue: queue.Queue[str] = queue.Queue()
-        local_stop = threading.Event()
-
-        def _worker() -> None:
-            try:
-                asyncio.run(self._run_session(is_muted, local_stop, out_queue, max_duration_s=timeout_s))
-            except Exception as exc:
-                logger.warning("ASR single-utterance session failed: %s", exc)
-
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-        deadline = time.monotonic() + timeout_s
-        try:
-            while not stop_event.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                try:
-                    return out_queue.get(timeout=min(0.25, remaining))
-                except queue.Empty:
-                    if not t.is_alive():
-                        return out_queue.get_nowait() if not out_queue.empty() else None
-        finally:
-            local_stop.set()
-            t.join(timeout=3.0)
-        return None
 
     def iter_utterances(
         self,

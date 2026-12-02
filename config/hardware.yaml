@@ -242,9 +242,4 @@ voice:
   playback_device: "${ALSA_PLAYBACK_DEVICE:-plughw:CARD=Device,DEV=0}"
   sample_rate: 16000
   channels: 1
-  wake_word_enabled: false
-  kws_api_url: "${KWS_API_URL:-http://ei-keyword-spot-runner:1337}"
-  kws_label: "hey_arduino"
-  kws_confidence: 0.80
-  kws_window_s: 12.0
   mute_padding_s: 0.25
