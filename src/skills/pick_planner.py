@@ -431,12 +431,13 @@ def mark_rejected_pick_overlay(
 def resolve_action_contact_cfg(
     contact_cfg: dict[str, Any] | None,
     item_type: str,
-    mode: Literal["cocoa", "toy"],
+    mode: Literal["cocoa", "toy"] = "cocoa",
 ) -> dict[str, Any] | None:
-    """Resolve STS3215 tactile contact parameters for one item_type and mode."""
+    """Resolve STS3215 tactile contact parameters for one item_type (mode kept for signature compatibility)."""
+    del mode
     if not contact_cfg or not contact_cfg.get("enabled", False):
         return None
-    if mode == "toy" and item_type == "marshmallow":
+    if item_type == "marshmallow":
         soft_cfg = contact_cfg.get("toy_soft_profile") or {}
         if soft_cfg.get("enabled", False):
             return {**contact_cfg, **soft_cfg, "enabled": True}

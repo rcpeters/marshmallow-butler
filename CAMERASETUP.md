@@ -43,7 +43,7 @@ Our height-parallax math in [src/skills/calibration.py](file:///c:/Users/info/Do
 ## 3. Wrist Camera Setup
 
 - **Mounting:** Attach rigidly just behind the gripper mount pointing slightly downward between the compliant TPU jaws so both jaw tips stay visible in the `640×480` MJPG view.
-- **Dual-Angle Profiles (`-90°` & `-20°`):** Calibrate both `workspace.wrist_servo` (`--pitch -90` at `(0.175, 0)`) and `workspace.wrist_servo.pitched_20` (`--pitch -20` at `(0.300, 0)`) via `scripts/calibrate_mat.py --calibrate-wrist` (see [CALIBRATION.md](CALIBRATION.md)). In Cocoa Mode, wrist vision applies a bright/low-chroma treat guard so white marshmallows stay locked cleanly across colored mat seams.
+- **Dual-Angle Profiles (`-90°` & `-20°`):** Calibrate both `workspace.wrist_servo` (`--pitch -90` at `(0.200, 0)`) and `workspace.wrist_servo.pitched_20` (`--pitch -20` at `(0.300, 0)`) via `scripts/calibrate_mat.py --calibrate-wrist` (see [CALIBRATION.md](CALIBRATION.md)). In Cocoa Mode, wrist vision applies a bright/low-chroma treat guard so white marshmallows stay locked cleanly across colored mat seams.
 - **Cable routing:** Leave a smooth, strain-relieved loop along the forearm so `wrist_roll` (`[-40°, +140°]` in Toy Mode) and `wrist_flex` never tug the USB connector or snag on the cup.
 - **USB bandwidth:** Plug the **`1280×720` overhead webcam** into a **direct VENTUNO Q USB 3.0 port** when possible, and put the `640×480` wrist camera, SO-101 serial adapter, and audio devices on a **powered USB 3.0 hub**.
 

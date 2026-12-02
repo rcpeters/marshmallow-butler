@@ -471,7 +471,7 @@ def run_wrist_calibrate(cfg: dict[str, Any], args: argparse.Namespace) -> None:
     pitch_deg = float(getattr(args, "pitch", -90.0))
     is_pitched_20 = pitch_deg > -89.9
     pre_open_pct = 25.0
-    x0 = 0.300 if is_pitched_20 else 0.175
+    x0 = 0.300 if is_pitched_20 else 0.200
     y0 = 0.0
     ws = cfg.get("workspace") or {}
     pick_z_marsh = float((ws.get("item_pick_z_m") or {}).get("marshmallow", 0.005))

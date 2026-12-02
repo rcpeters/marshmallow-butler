@@ -182,11 +182,12 @@ def test_toy_mode_soft_tactile_profile_resolution() -> None:
             "squeeze_extra_pct": 6.0,
         },
     }
-    assert resolve_action_contact_cfg(contact_cfg, "marshmallow", "cocoa") is None
+    cocoa_soft = resolve_action_contact_cfg(contact_cfg, "marshmallow", "cocoa")
+    assert cocoa_soft is not None
+    assert cocoa_soft["load_delta"] == 40
+    assert cocoa_soft["load_threshold"] == 250
     toy_soft = resolve_action_contact_cfg(contact_cfg, "marshmallow", "toy")
-    assert toy_soft is not None
-    assert toy_soft["load_delta"] == 40
-    assert toy_soft["load_threshold"] == 250
+    assert toy_soft == cocoa_soft
     rigid = resolve_action_contact_cfg(contact_cfg, "rigid_object", "toy")
     assert rigid is not None
     assert rigid["load_delta"] == 90

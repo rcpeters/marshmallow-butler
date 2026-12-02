@@ -565,8 +565,8 @@ def generate_workspace_pdf(
                     cmds.append(f"{px:.2f} {py:.2f} l")
                 cmds.append("S [] 0 d")
 
-            # Subtle low-contrast wrist-calibration alignment target at (0.175, 0.0)
-            wcx, wcy = pt(0.175, 0.0)
+            # Subtle low-contrast wrist-calibration alignment target at (0.200, 0.0)
+            wcx, wcy = pt(0.200, 0.0)
             wc_r = 4.0 * PT_PER_MM
             cmds.append("0.74 0.64 0.64 RG 0.5 w [] 0 d")
             cmds.append(f"{wcx - wc_r:.2f} {wcy:.2f} m {wcx + wc_r:.2f} {wcy:.2f} l S")
@@ -589,7 +589,7 @@ def generate_workspace_pdf(
                 cmds.append(f"0.95 0.54 0.72 rg 0.65 0.15 0.40 RG 0.7 w {lx:.2f} {ly - 27:.2f} 7.00 7.00 re B")
                 cup_note = f" | Teal dash: -20 cup <= ~{pitched_cup_r_cm:.0f} cm" if pitched_cup_poly else ""
                 draw_text(lx + 11, ly - 26, f"PINK: -20 Pitched Pick <= ~{pitched_r_cm:.0f} cm (roll=0){cup_note}", font="F1", size=6.6, rgb=(0.50, 0.10, 0.30))
-            draw_text(lx, ly - 35, "Tip: Use matte tape outside Green/Red/Pink zones; wrist calib dots at (0.175,0) & (0.300,0)", font="F1", size=5.9, rgb=(0.35, 0.35, 0.35))
+            draw_text(lx, ly - 35, "Tip: Use matte tape outside Green/Red/Pink zones; wrist calib dots at (0.200,0) & (0.300,0)", font="F1", size=5.9, rgb=(0.35, 0.35, 0.35))
 
             cx_tip, cy_tip = pt(-0.025, -0.135)
             draw_text(cx_tip, cy_tip, "BEST CUP SPOT: Right side (-Y) inside Green/Teal Zone", font="F2", size=7.2, rgb=(0.14, 0.38, 0.18))
