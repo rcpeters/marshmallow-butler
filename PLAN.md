@@ -17,10 +17,11 @@
    - On dispatch, a concise confirmation (*"Right away!"*) plays via **Kokoro TTS** (`plughw:CARD=Device,DEV=0`) **in parallel** with overhead camera capture and **Gemini 4 Hydrogen** planning. *(Mic intake stays muted with re-entrant reference counting while TTS speaks and servos move.)*
 3. **Visual Reasoning & Planning (Cloud):** The **overhead webcam** captures the workspace and sends the image + request to **Gemini 4 Hydrogen** (`gemini-4-hydrogen`, via `google-genai`):
    - Enforces mode safety (**Cocoa Mode** for edible drink treats only; **Toy Mode** via `--toy-mode` or *"switch to toy mode"* for small tabletop items) and speaks aloud if the cup or item isn't visible or is too wide/out of reach.
-   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, `cup_point`, and `cup_height_mm`.
-4. **Motion, Item Joke & Tactile Grip (Edge):**
-   - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) ArUco homography** + dynamic `cup_height_mm` camera parallax, the VENTUNO Q plans **strictly two-angle (`-90°` primary / `-20°` extended fallback) trajectories** for both pick and cup stages: vertical `-90°` inside top-down reach (Green `-90°` safe pick & transit `12–22.1 cm`; Red `-90°` pick only `22.1–28 cm`) and `-20°` fallback (`wrist_roll=0°`) for outer Pink reach (`28–42 cm`) or elevated cup drops. Both pick angles position `PRE_GRASP` directly over `(px, py)`, descend in pure **`-Z` Cartesian `8 mm` micro-steps**, and lift via **`+Z` Cartesian steps (`LIFT_VERTICAL`)** before any cross-angle pitch transition at high `LIFT_CLEAR` clearance.
-   - At `PRE_GRASP` (`-90°` via `wrist_servo`, or `-20°` via `wrist_servo.pitched_20`), local OpenCV (`src/skills/wrist_vision.py`) runs a closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores Green/Red/Pink mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once if the jaws closed empty.
+   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, `cup_point`, `cup_box` (cup + handle footprint), and `cup_height_mm`. Prompts prefer items clear of the cup walls/handle (`>= ~10 cm` from the rim) and ignore items crossed out with a red `X`.
+4. **Motion, Cup Fencing, Item Joke & Tactile Grip (Edge):**
+   - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) lens-undistorted (`lens_k1`) ArUco homography** + dynamic height parallax, the VENTUNO Q plans **two-angle (`-90°` primary / `-20°` extended fallback) trajectories** for picking (plus steep `-85°..-35°` inner-cup pitch rescue when tall close-in mugs clip `wrist_flex` at `-90°` while `-20°` hits the shoulder). Both pick angles position `PRE_GRASP` directly over the target (with `-20°` `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y_grip` offsets), descend in pure **`-Z` Cartesian `8 mm` micro-steps**, and lift via **`+Z` Cartesian steps (`LIFT_VERTICAL`)**.
+   - **3D Cup Fencing & Alternate-Pick Fallback (`src/skills/cup_fence.py`):** Before any servo moves, every cosine-interpolated transition (`HOME -> pick -> cup -> RETURN_HOME`) and runtime wrist-servo nudge is sampled against the cup keep-out cylinder (derived from `cup_box` with `default_cup_radius_m` fallback + `cup_margin_xy_m: 12 mm`, `cup_margin_z_m: 15 mm`). `SO101Kinematics.solve_link_geometry` checks 3D `upper_arm`, `forearm`, and `gripper` (width-interpolated by `gripper_pct`) capsules plus the dorsal `wrist_camera` sphere (`along=0.045 m, up=0.035 m, r=0.032 m`), allowing mouth entry only above `cup_rim_z` during drop moves and injecting `CUP_DETOUR_*` / `HOME_DETOUR_*` overfly or pan-around waypoints if any sweep clips the fence. If an item itself sits inside the fence or out of reach, `DrinkAssistantOrchestrator` crosses it out (`X:FENCE` / `X:REACH`) on the same overhead frame, draws the ground keep-out ring on `data/last_plan_debug.png`, and re-asks Gemini for another clear treat (up to `max_alternate_picks: 2`) before failing politely.
+   - At `PRE_GRASP` (`-90°` via `wrist_servo`), local OpenCV (`src/skills/wrist_vision.py`) runs a fence-guarded closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores Green/Red/Pink mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once from overhead if the jaws closed empty.
    - While the arm moves, a background thread generates and speaks a kid-friendly **item-specific joke** (e.g., a fox joke when grabbing a toy fox, a marshmallow joke for marshmallows).
    - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and Toy Mode plushies (`toy_soft_profile`) use STS3215 load/current/stall tactile contact sensing; Cocoa Mode marshmallows use proportional width-based `close_pct`.
 5. **Verification & Spoken Wrap-Up:** An optional post-drop camera check (`brain.verify_drops: true`, skipped when `brain.verify_drops: false` or `--no-verify`) lets Gemini 4 Hydrogen confirm success, and Kokoro TTS delivers the final wrap-up.
@@ -35,7 +36,7 @@
     - `sugar_cube` (~12–18 mm, rigid): narrower close target, moderate torque limit.
     - `marshmallow` (~15–35 mm, soft): wider close target, low torque limit so it doesn't squish.
   - *(Hygiene & hot-drink note: if people drink from the cup, use washable food-grade silicone finger covers or wrapped items, and set the drop height **above** any liquid line so the gripper never touches coffee/cocoa.)*
-- **Cup Rim Clearance (`cup_height_mm`, `cup_drop_clearance_m`, `cup_transit_clearance_m`):** Gemini estimates `cup_height_mm` per request (falling back to `workspace.cup_rim_z_m` + `workspace.transit_z_m`) and adds `cup_drop_clearance_m` (`28 mm`) / `cup_transit_clearance_m` (`35 mm`) so lateral transit stays safely above tall cups without colliding with the rim.
+- **Cup Rim Clearance & 3D Cup Fencing (`cup_box`, `cup_height_mm`, `workspace.cup_fencing`):** Gemini estimates `cup_height_mm` and `cup_box` per request (falling back to `workspace.cup_rim_z_m` and `default_cup_radius_m`), releasing **`14 mm`** (`cup_drop_clearance_m: 0.014`) above the rim after transiting **`>= 35 mm`** (`cup_transit_clearance_m: 0.035`) above it. Meanwhile, `src/skills/cup_fence.py` validates sampled cosine splines for all arm links and the dorsal wrist-camera sphere, inserting pan/lift detours (`CUP_DETOUR_*` / `HOME_DETOUR_*`) and switching to another clear treat via red-`X` replanning when an item sits too close to the mug.
 - **2D-to-3D Without a Depth Camera (Parallax Correction):**
   - Print the **6-marker ArUco mat** (`data/WORKSPACE_PRINT.pdf`, `DICT_4X4_50` IDs `1–6`, `4+` visible occlusion-tolerant fit) aligned to `(0, 0)` at Motor 1 pan horn.
   - Mount the **overhead webcam high and roughly centered** (~55–75 cm above the mat) aimed down/~15° forward across the `+X` zones.
@@ -268,14 +269,15 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
            "grasp_p2": [540, 334],
            "estimated_height_mm": 18,
            "cup_point": [420, 680],
+           "cup_box": [355, 610, 485, 740],
            "cup_height_mm": 85
          }
        ]
      }
      ```
-     *(If `feasible` is `false` or target coordinates fall outside safe IK reach, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
+     *(Every action passes 3D link + wrist-camera cup-fence validation before servo motion; fenced/unreachable picks trigger up to 2 red-`X` alternate re-queries on the same overhead frame, and if no clear treat fits, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
 4. **Cup-Safe Pick-and-Drop Sequence (per action, with concurrent item joke):**
-   - `PRE_GRASP` directly over `(px, py)` (closed-loop wrist centering at `-90°` or `-20°`) -> Cartesian `-Z` `DESCEND_TO_ITEM` (`wrist_roll` aligned in Toy Mode at `-90°`, `3/4` height bite for `< 6 cm` objects) -> `GRASP` (width-based `close_pct` for Cocoa marshmallows; STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and Toy Mode plushies via `toy_soft_profile`) -> Cartesian `+Z` `LIFT_VERTICAL` -> `LIFT_CLEAR` (plus `check_pocket_occupied` retry if empty) -> `TRANSIT_OVER_CUP` (`-90°` or `-20°` cup stage) -> `DESCEND_TO_CUP_DROP` -> `RELEASE` -> `RETRACT_FROM_CUP` -> `RETURN_HOME`.
+   - Optional `CUP_DETOUR_*` -> `PRE_GRASP` (fence-guarded `-90°` wrist centering or calibrated `-20°` pocket/fixed-jaw offset) -> Cartesian `-Z` `DESCEND_TO_ITEM` -> `GRASP` (width-based `close_pct` for Cocoa marshmallows; STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and Toy Mode plushies via `toy_soft_profile`) -> Cartesian `+Z` `LIFT_VERTICAL` -> `LIFT_CLEAR` (plus `check_pocket_occupied` retry if empty) -> optional `CUP_DETOUR_*` -> `TRANSIT_OVER_CUP` (`-90°`, `-20°`, or steep `-85°..-35°` inner-cup rescue) -> `DESCEND_TO_CUP_DROP` (`+14 mm` above rim) -> `RELEASE_IN_CUP` -> `RETRACT_ABOVE_CUP` -> optional `HOME_DETOUR_*` -> `RETURN_HOME`.
 5. **Visual Verification & Spoken Wrap-Up:** Optionally capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (disabled via `brain.verify_drops: false` in `config/hardware.yaml` or `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
 
 ---
@@ -302,6 +304,7 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
+├── PICKUPOVERVIEW.md         # Brief 5-stage walkthrough of a marshmallow pick-and-drop
 ├── CALIBRATION.md            # Step-by-step zero-to-production arm, mat & wrist calibration guide
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
@@ -333,9 +336,10 @@ so101-ventuno-q/
 │   ├── brain/
 │   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa/Toy planning, cup_height_mm & verify)
 │   ├── skills/
-│   │   ├── calibration.py    # 6-marker ArUco homography (4+ fit), dynamic height-parallax, box & height helpers
-│   │   ├── ik_controller.py  # SO-101 two-angle (-90/-20) IK/FK, radial sag/reach comp, Cartesian Z steps & cup-safe plans
-│   │   ├── pick_planner.py   # Action target resolution, debug overlays & tactile profile lookup
+│   │   ├── calibration.py    # 6-marker ArUco homography (4+ fit, lens_k1 undistort), dynamic parallax & pixel back-projection
+│   │   ├── cup_fence.py      # 3D multi-link + wrist-camera cup cylinder SDF validation & automatic detour synthesis
+│   │   ├── ik_controller.py  # SO-101 IK/FK (+ solve_link_geometry), radial sag/reach comp, Cartesian Z steps & cup-safe plans
+│   │   ├── pick_planner.py   # Action target resolution, -20 deg pocket/jaw offsets, ground fence overlays & red-X replan masks
 │   │   └── wrist_vision.py   # Dual-angle wrist_servo centering (Cocoa bright-treat seam guard) & pocket verification
 │   └── main.py               # Orchestrator bridging Mr. S More -> Gemini 4 Hydrogen -> Wrist Vision -> SO-101
 ├── scripts/
@@ -349,7 +353,7 @@ so101-ventuno-q/
 │   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates marshmallow (no arm motion)
 │   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
 └── tests/
-    ├── test_calibration_ik.py # ArUco calibration, parallax math, two-angle IK/FK & PDF mat tests
+    ├── test_calibration_ik.py # ArUco calibration, parallax math, IK/FK, cup fencing/detours, alternate pick & PDF mat tests
     ├── test_hardware.py       # Feetech servo, EEPROM PID parser/writer, gripper, tactile profile & YAML tests
     ├── test_voice.py          # Mr. S More gating, Whisper/Kokoro/KWS protocols & mute tests
     └── test_wrist_vision.py   # Dual-pitch wrist servo, Cocoa seam guard & pocket verification tests

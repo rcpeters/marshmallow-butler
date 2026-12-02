@@ -30,6 +30,9 @@ flowchart LR
 
 ## Quick Start
 
+- **[CALIBRATION.md](CALIBRATION.md):** Step-by-step zero-to-production calibration checklist (servo wrap audit, `measure_base_height.py`, 6-marker mat, `--xyz` micro-jog, and `-90°`/`-20°` wrist servo)
+- **[CAMERASETUP.md](CAMERASETUP.md):** Practical overhead/wrist camera placement, `15°` tilt height/FOV guidelines, lighting, and `by-id` pinning
+
 ```bash
 cp .env.example .env   # Add GEMINI_API_KEY and verify pinned by-id / ALSA CARD= devices
 docker compose build robot-controller
@@ -37,7 +40,7 @@ docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts
 docker compose run --rm robot-tools python3 -m src.main --mode voice
 ```
 
-Use `--toy-mode` to start in Toy Mode, `--no-verify` to skip the post-drop check, or `--mode cli` for typed commands.
+Use `--toy-mode` to start in Toy Mode or `--mode cli` for typed commands.
 
 ---
 
@@ -45,8 +48,6 @@ Use `--toy-mode` to start in Toy Mode, `--no-verify` to skip the post-drop check
 
 - **[PICKUPOVERVIEW.md](PICKUPOVERVIEW.md):** Brief 5-stage walkthrough of a marshmallow pick-and-drop (overhead planning, 3D mapping, cup fencing, wrist centering, and cup release)
 - **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, two-angle `-90°` / `-20°` IK flow, schemas, and phased setup
-- **[CALIBRATION.md](CALIBRATION.md):** Step-by-step zero-to-production calibration checklist (servo wrap audit, `measure_base_height.py`, 6-marker mat, `--xyz` micro-jog, and `-90°`/`-20°` wrist servo)
-- **[CAMERASETUP.md](CAMERASETUP.md):** Practical overhead/wrist camera placement, `15°` tilt height/FOV guidelines, lighting, and `by-id` pinning
 - **[UTILITIES.md](UTILITIES.md):** Servo/arm calibration, `--pid` EEPROM tuning, `--xyz` micro-jog, gripper tactile tuning, ArUco mat alignment, and device pinning
 - **[config/hardware.yaml](config/hardware.yaml):** Link geometry, home pose, gripper profiles, and voice/ALSA settings
 - **[requirements.txt](requirements.txt):** Python runtime and test dependencies
