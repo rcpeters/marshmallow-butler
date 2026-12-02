@@ -2,6 +2,8 @@
 
 A tabletop robotics project powered by an **Arduino VENTUNO Q** and a **LeRobot SO-101** arm. Ask **Mr. S More** out loud for a marshmallow (or switch to **Toy Mode** for small desk toys), and he filters out room small talk, spots the item and cup, cracks an item-specific joke in a British butler voice while picking it up, drops it cleanly over the rim, and checks his work.
 
+[![Watch a video](https://img.youtube.com/vi/PHbg4TAIscQ/default.jpg)](https://youtu.be/PHbg4TAIscQ)
+
 ---
 
 ## How the Stack Flows
@@ -41,6 +43,7 @@ Use `--toy-mode` to start in Toy Mode, `--no-verify` to skip the post-drop check
 
 ## Deep Docs & Guides
 
+- **[PICKUPOVERVIEW.md](PICKUPOVERVIEW.md):** Brief 5-stage walkthrough of a marshmallow pick-and-drop (overhead planning, 3D mapping, cup fencing, wrist centering, and cup release)
 - **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, two-angle `-90°` / `-20°` IK flow, schemas, and phased setup
 - **[CALIBRATION.md](CALIBRATION.md):** Step-by-step zero-to-production calibration checklist (servo wrap audit, `measure_base_height.py`, 6-marker mat, `--xyz` micro-jog, and `-90°`/`-20°` wrist servo)
 - **[CAMERASETUP.md](CAMERASETUP.md):** Practical overhead/wrist camera placement, `15°` tilt height/FOV guidelines, lighting, and `by-id` pinning
