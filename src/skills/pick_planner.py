@@ -53,6 +53,12 @@ class ResolvedActionTargets:
     cup_fence_xy: tuple[float, float] = (0.0, 0.0)
     cup_fence_radius_m: float = 0.075
     cup_fence_height_m: float = 0.103
+    is_bowl_pick: bool = False
+    bowl_rim_z_m: float | None = None
+    bowl_radius_m: float | None = None
+    bowl_fence_xy: tuple[float, float] | None = None
+    bowl_fence_radius_m: float | None = None
+    item_top_z_m: float | None = None
 
 
 def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
@@ -163,7 +169,30 @@ def compute_action_targets(
     u_pick, v_pick = norm_yx_to_pixel(action.pick_point, calibration.image_width, calibration.image_height)
     u_cup, v_cup = norm_yx_to_pixel(action.cup_point, calibration.image_width, calibration.image_height)
 
-    if mode == "toy" and toy_cfg.get("use_estimated_height", True):
+    bcfg = ws.get("bowl_picking") or {}
+    is_bowl_pick = (action.bowl_box is not None) or (action.bowl_rim_height_mm is not None)
+    bowl_rim_z_m: float | None = None
+    bowl_radius_m: float | None = None
+    bowl_fence_xy: tuple[float, float] | None = None
+    bowl_fence_radius_m: float | None = None
+    item_top_z_m: float | None = None
+
+    if is_bowl_pick:
+        default_bowl_rim = float(bcfg.get("default_bowl_rim_z_m", 0.080))
+        bowl_rim_raw = (
+            max(0.020, min(0.160, float(action.bowl_rim_height_mm) / 1000.0))
+            if action.bowl_rim_height_mm is not None
+            else default_bowl_rim
+        )
+        if action.item_top_z_mm is not None:
+            item_top_z_m = max(0.008, min(0.150, float(action.item_top_z_mm) / 1000.0))
+        else:
+            item_top_z_m = max(0.015, bowl_rim_raw * 0.65)
+        z_visual = item_top_z_m
+        bite_depth_m = float(bcfg.get("bite_depth_m", 0.012))
+        min_bowl_floor = float(bcfg.get("min_bowl_pick_z_m", 0.008))
+        z_pick = max(min_bowl_floor, item_top_z_m - bite_depth_m)
+    elif mode == "toy" and toy_cfg.get("use_estimated_height", True):
         z_visual, z_pick = resolve_toy_pick_heights(
             action.estimated_height_mm,
             toy_cfg=toy_cfg,
@@ -188,6 +217,31 @@ def compute_action_targets(
     cup_xyz = (cx_cmd, cy_cmd, cup_rim_z)
 
     fcfg = ws.get("cup_fencing") or {}
+    if is_bowl_pick:
+        r_b_def = float(bcfg.get("default_bowl_radius_m", 0.065))
+        if action.bowl_box is not None:
+            bu0, bv0, bu1, bv1 = norm_box_to_pixels(
+                action.bowl_box, calibration.image_width, calibration.image_height
+            )
+            bx, by, _ = calibration.pixel_to_base_xyz(
+                0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1), z_target_m=0.5 * bowl_rim_raw
+            )
+            bw_m, bl_m = estimate_box_dimensions_m(
+                calibration, action.bowl_box, z_visual_m=0.5 * bowl_rim_raw
+            )
+            bowl_r_raw = 0.5 * max(bw_m, bl_m)
+        else:
+            bx, by = px, py
+            bowl_r_raw = r_b_def
+        bowl_radius_m = max(
+            float(bcfg.get("min_bowl_radius_m", 0.040)),
+            min(float(bcfg.get("max_bowl_radius_m", 0.120)), bowl_r_raw),
+        )
+        bowl_fence_xy = (bx, by)
+        bowl_margin_xy = float(bcfg.get("bowl_margin_xy_m", 0.002))
+        bowl_fence_radius_m = bowl_radius_m + bowl_margin_xy
+        bowl_rim_z_m = bowl_rim_raw + compute_radial_sag_comp_m(bx, by, kin_cfg)
+        transit_z = max(transit_z, bowl_rim_z_m + float(bcfg.get("rim_transit_clearance_m", 0.035)))
     r_def = float(fcfg.get("default_cup_radius_m", 0.050))
     if action.cup_box is not None:
         cw_m, cl_m = estimate_box_dimensions_m(calibration, action.cup_box, z_visual_m=0.5 * cup_rim_z)
@@ -251,7 +305,12 @@ def compute_action_targets(
             joint_limits = parse_joint_limits(cfg.get("arm"))
             home_pose = (cfg.get("arm") or {}).get("home_pose_deg") or home_default
 
-            def _solve(pick_xyz: tuple[float, float, float]) -> Any:
+            def _solve(
+                pick_xyz: tuple[float, float, float],
+                *,
+                open_override: float = open_pct,
+                close_override: float = close_pct,
+            ) -> Any:
                 return resolve_cup_safe_plan(
                     ik=ik,
                     pick_xyz=pick_xyz,
@@ -259,10 +318,13 @@ def compute_action_targets(
                     item_type=action.item_type,
                     workspace_cfg=effective_ws,
                     home_pose_deg=home_pose,
-                    close_pct_override=close_pct,
-                    open_pct_override=open_pct,
+                    close_pct_override=close_override,
+                    open_pct_override=open_override,
                     wrist_roll_deg=wrist_roll_deg,
                     joint_limits_deg=joint_limits,
+                    bowl_rim_z_m=bowl_rim_z_m,
+                    bowl_radius_m=bowl_radius_m,
+                    bowl_fence_xy=bowl_fence_xy,
                     enforce_fence=False,
                 )
 
@@ -271,7 +333,20 @@ def compute_action_targets(
             cup_pitch_deg = plan_res.cup_pitch_deg
             wrist_roll_deg = plan_res.wrist_roll_deg
 
-            if pick_pitch_deg > -89.9:
+            if pick_pitch_deg > -89.9 and not is_bowl_pick:
+                z_pick_ext = z_pick + max(0.0, float(pitched_cfg.get("pick_z_offset_m", 0.0)))
+                cand_open = open_pct
+                cand_close = close_pct
+                if profiles.get("use_width_estimate", False) and pitched_cfg.get("open_clearance_m") is not None:
+                    cand_open = compute_open_pct_for_width(
+                        width_m,
+                        profiles,
+                        clearance_m=float(pitched_cfg["open_clearance_m"]),
+                        max_open_pct=max_open_pct,
+                    )
+                    cand_close = compute_close_pct_for_width(
+                        width_m, {**profiles, "open_pct": cand_open}, action.item_type
+                    )
                 px_ext, py_ext = compute_pitched_pocket_offset_xy(
                     px_cmd,
                     py_cmd,
@@ -288,11 +363,20 @@ def compute_action_targets(
                     pitched_cfg,
                     wrist_roll_deg=wrist_roll_deg,
                 )
-                if math.hypot(px_ext - px_cmd, py_ext - py_cmd) > 1e-6:
+                if (
+                    math.hypot(px_ext - px_cmd, py_ext - py_cmd) > 1e-6
+                    or abs(z_pick_ext - z_pick) > 1e-6
+                    or abs(cand_open - open_pct) > 1e-6
+                ):
                     try:
-                        ext_res = _solve((px_ext, py_ext, z_pick))
+                        ext_res = _solve(
+                            (px_ext, py_ext, z_pick_ext),
+                            open_override=cand_open,
+                            close_override=cand_close,
+                        )
                         if ext_res.pick_pitch_deg > -89.9:
-                            px_cmd, py_cmd = px_ext, py_ext
+                            px_cmd, py_cmd, z_pick = px_ext, py_ext, z_pick_ext
+                            open_pct, close_pct = cand_open, cand_close
                             pick_pitch_deg = ext_res.pick_pitch_deg
                             cup_pitch_deg = ext_res.cup_pitch_deg
                             wrist_roll_deg = ext_res.wrist_roll_deg
@@ -323,6 +407,12 @@ def compute_action_targets(
         cup_fence_xy=cup_fence_xy,
         cup_fence_radius_m=cup_fence_radius_m,
         cup_fence_height_m=cup_fence_height_m,
+        is_bowl_pick=is_bowl_pick,
+        bowl_rim_z_m=bowl_rim_z_m,
+        bowl_radius_m=bowl_radius_m,
+        bowl_fence_xy=bowl_fence_xy,
+        bowl_fence_radius_m=bowl_fence_radius_m,
+        item_top_z_m=item_top_z_m,
     )
 
 
@@ -360,6 +450,48 @@ def annotate_action_overlay(
         (0, 255, 0),
         2,
     )
+    if action.bowl_box is not None:
+        bu0, bv0, bu1, bv1 = norm_box_to_pixels(action.bowl_box, width_px, height_px)
+        cv2.rectangle(annotated, (int(bu0), int(bv0)), (int(bu1), int(bv1)), (220, 60, 220), 1)
+        b_tag = f"bowl(rim={action.bowl_rim_height_mm}mm)" if action.bowl_rim_height_mm is not None else "bowl"
+        cv2.putText(
+            annotated,
+            b_tag,
+            (int(bu0), max(18, int(bv0) - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (220, 60, 220),
+            2,
+        )
+    if (
+        calibration is not None
+        and targets is not None
+        and targets.is_bowl_pick
+        and targets.bowl_fence_xy is not None
+        and targets.bowl_fence_radius_m is not None
+        and targets.bowl_rim_z_m is not None
+        and hasattr(calibration, "base_xyz_to_pixel")
+    ):
+        try:
+            bx_f, by_f = targets.bowl_fence_xy
+            zb_f = min(targets.bowl_rim_z_m, calibration.camera_position_m[2] - 0.05)
+            b_pts: list[list[int]] = []
+            for k in range(36):
+                ang = 2.0 * math.pi * k / 36.0
+                try:
+                    fu, fv = calibration.base_xyz_to_pixel(
+                        bx_f + targets.bowl_fence_radius_m * math.cos(ang),
+                        by_f + targets.bowl_fence_radius_m * math.sin(ang),
+                        z_target_m=zb_f,
+                    )
+                    b_pts.append([int(round(fu)), int(round(fv))])
+                except ValueError:
+                    pass
+            if len(b_pts) >= 8:
+                cv2.polylines(annotated, [np.array(b_pts, dtype=np.int32)], True, (220, 60, 220), 2)
+        except (TypeError, ValueError, AttributeError):
+            pass
+
     if action.cup_box is not None:
         cu0, cv0, cu1, cv1 = norm_box_to_pixels(action.cup_box, width_px, height_px)
         cv2.rectangle(annotated, (int(cu0), int(cv0)), (int(cu1), int(cv1)), (255, 165, 0), 1)

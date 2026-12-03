@@ -28,6 +28,10 @@ class GripResult:
     final_pct: float
     peak_load: int
     peak_current_ma: float
+    final_deg: float | None = None
+    final_load: int | None = None
+    lag_ticks: int | None = None
+    torque_limit: int | None = None
 
 
 class SafeSO101Arm:
@@ -49,6 +53,7 @@ class SafeSO101Arm:
         self._bus: FeetechArmBus | None = None
         self._calibration: ArmCalibration | None = None
         self._virtual_pose = dict(self.home_pose_deg)
+        self._torque_enabled: bool | None = None
 
     def __enter__(self) -> SafeSO101Arm:
         self.connect()
@@ -59,6 +64,7 @@ class SafeSO101Arm:
 
     def connect(self) -> None:
         if self.dry_run:
+            self._torque_enabled = True
             logger.info("[DRY-RUN] Connected virtual SO-101 Follower (%s)", self.port)
             return
 
@@ -73,22 +79,51 @@ class SafeSO101Arm:
         self._bus.open()
         motor_ids = [self._calibration.joints[j].motor_id for j in ARM_JOINTS]
         self._bus.set_torque(motor_ids, enabled=True)
+        self._torque_enabled = True
         logger.info("Connected SO-101 Follower '%s' on %s (%d bps)", self.robot_id, self.port, self.baudrate)
 
     def set_torque(self, enabled: bool) -> None:
         """Enable or disable servo holding torque on all joints."""
+        self._torque_enabled = bool(enabled)
         if self.dry_run or self._bus is None or self._calibration is None:
             return
         motor_ids = [self._calibration.joints[j].motor_id for j in ARM_JOINTS]
         self._bus.set_torque(motor_ids, enabled=enabled)
 
+    def ensure_torque_enabled(self) -> None:
+        """Re-enable holding torque if it was previously relaxed while idle at home."""
+        if self._torque_enabled is False:
+            logger.info("Re-enabling servo torque before motion.")
+            self.set_torque(True)
+
+    def is_at_home(self, tolerance_deg: float = 8.0) -> bool:
+        """Return True if every joint is within `tolerance_deg` (or % for gripper) of home_pose_deg."""
+        pose = self.get_current_pose_deg()
+        tol = float(tolerance_deg)
+        return all(abs(float(pose[j]) - float(self.home_pose_deg[j])) <= tol for j in ARM_JOINTS)
+
+    def relax_at_home(self, tolerance_deg: float = 8.0) -> bool:
+        """Turn off servo holding torque when the arm is safely at home with no pending tasks."""
+        if self._torque_enabled is False:
+            return True
+        if not self.is_at_home(tolerance_deg=tolerance_deg):
+            pose = self.get_current_pose_deg()
+            max_diff = max(abs(float(pose[j]) - float(self.home_pose_deg[j])) for j in ARM_JOINTS)
+            logger.warning("Arm is not at home pose (max diff=%.1fdeg); keeping servo torque enabled.", max_diff)
+            return False
+        self.set_torque(False)
+        logger.info("Arm at home and idle; servo torque disabled.")
+        return True
+
     def disconnect(self) -> None:
         if self.dry_run or self._bus is None:
+            self._torque_enabled = False
             return
         try:
             if self._calibration is not None:
                 motor_ids = [self._calibration.joints[j].motor_id for j in ARM_JOINTS]
                 self._bus.set_torque(motor_ids, enabled=False)
+                self._torque_enabled = False
         finally:
             self._bus.close()
             self._bus = None
@@ -114,6 +149,7 @@ class SafeSO101Arm:
 
     def move_to_joints(self, target_deg: dict[str, float], duration_s: float | None = None) -> None:
         """Smoothly interpolate from current pose to target_deg at control_hz."""
+        self.ensure_torque_enabled()
         goal = self.clamp_joints(target_deg)
         dur = self.default_duration_s if duration_s is None else max(0.2, float(duration_s))
 
@@ -150,6 +186,7 @@ class SafeSO101Arm:
         trace: bool = False,
     ) -> GripResult:
         """Close the gripper incrementally until STS3215 baseline-delta load or stall detects contact."""
+        self.ensure_torque_enabled()
         target_min = max(0.0, min(100.0, float(min_close_pct)))
         if self.dry_run:
             self._virtual_pose["gripper"] = target_min
@@ -171,7 +208,12 @@ class SafeSO101Arm:
         try:
             cmd_pct = current_pct
             settle_reads = 0
-            while cmd_pct > target_min or settle_reads < 3:
+            actual_tick = prev_tick
+            actual_pct = current_pct
+            load = 0
+            current_ma = 0.0
+            lag_ticks = 0
+            while cmd_pct > target_min or settle_reads < 3 or (step_idx < 7 and lag_ticks >= stall_ticks):
                 step_idx += 1
                 if cmd_pct > target_min:
                     cmd_pct = max(target_min, cmd_pct - max(0.5, float(step_pct)))
@@ -212,13 +254,18 @@ class SafeSO101Arm:
                 hard_cap_hit = step_idx >= 7 and load >= load_threshold
                 if stall_count >= 2 or load_rise_hit or hard_cap_hit:
                     hold_pct = max(target_min, actual_pct - float(squeeze_extra_pct))
+                    actual_deg = grip_cal.tick_to_deg(actual_tick)
                     self._bus.write_position(mid, grip_cal.pct_to_tick(hold_pct))
                     logger.info(
-                        "Gripper contact at %.1f%% -> hold %.1f%% (load=%d, base=%.0f, %.0fmA)",
+                        "Gripper contact at %.1f%% (%.1fdeg) -> hold %.1f%% (load=%d/%d, base=%.0f, torque_lim=%d, lag=%+dt, %.0fmA)",
                         actual_pct,
+                        actual_deg,
                         hold_pct,
                         load,
+                        load_threshold,
                         baseline_load,
+                        torque_limit,
+                        lag_ticks,
                         current_ma,
                     )
                     return GripResult(
@@ -226,12 +273,24 @@ class SafeSO101Arm:
                         final_pct=round(hold_pct, 1),
                         peak_load=peak_load,
                         peak_current_ma=round(peak_ma, 1),
+                        final_deg=round(actual_deg, 1),
+                        final_load=load,
+                        lag_ticks=lag_ticks,
+                        torque_limit=torque_limit,
                     )
 
+            final_deg = grip_cal.tick_to_deg(actual_tick)
             logger.info(
-                "Gripper reached %.1f%% without load trigger (peak_load=%d, peak=%.0fmA).",
+                "Gripper reached %.1f%% without load trigger (act=%.1f%% / %.1fdeg, load=%d, peak_load=%d/%d, torque_lim=%d, lag=%+dt, %.0fmA, peak=%.0fmA).",
                 target_min,
+                actual_pct,
+                final_deg,
+                load,
                 peak_load,
+                load_threshold,
+                torque_limit,
+                lag_ticks,
+                current_ma,
                 peak_ma,
             )
             return GripResult(
@@ -239,9 +298,92 @@ class SafeSO101Arm:
                 final_pct=round(target_min, 1),
                 peak_load=peak_load,
                 peak_current_ma=round(peak_ma, 1),
+                final_deg=round(final_deg, 1),
+                final_load=load,
+                lag_ticks=lag_ticks,
+                torque_limit=torque_limit,
             )
         finally:
             self._bus.set_torque_limit(mid, 1000)
+
+    def verify_gripper_hold(
+        self,
+        held_pct: float,
+        min_close_pct: float = 0.0,
+        load_threshold: int = 270,
+        load_delta: int = 65,
+        torque_limit: int = 450,
+        step_pct: float = 2.0,
+        stall_ticks: int = 16,
+    ) -> GripResult:
+        """Re-check in mid-air after LIFT_CLEAR that the target is still held between the jaws."""
+        target_pct = max(0.0, min(100.0, float(held_pct)))
+        target_min = max(0.0, min(100.0, float(min_close_pct)))
+        if self.dry_run:
+            return GripResult(contact_detected=True, final_pct=round(target_pct, 1), peak_load=0, peak_current_ma=0.0)
+
+        assert self._bus is not None and self._calibration is not None
+        grip_cal = self._calibration.joints["gripper"]
+        mid = grip_cal.motor_id
+        actual_tick = self._bus.read_position(mid)
+        actual_pct = grip_cal.tick_to_pct(actual_tick)
+        actual_deg = grip_cal.tick_to_deg(actual_tick)
+        lag_ticks = actual_tick - grip_cal.pct_to_tick(target_pct)
+        load = abs(self._bus.read_load(mid))
+        current_ma = self._bus.read_current_ma(mid)
+
+        if actual_pct > target_min + 1.0 and (load >= load_threshold or lag_ticks >= stall_ticks):
+            logger.info(
+                "Post-lift hold confirmed at %.1f%% (%.1fdeg, cmd=%.1f%%, load=%d/%d, torque_lim=%d, lag=%+dt, %.0fmA)",
+                actual_pct,
+                actual_deg,
+                target_pct,
+                load,
+                load_threshold,
+                torque_limit,
+                lag_ticks,
+                current_ma,
+            )
+            return GripResult(
+                contact_detected=True,
+                final_pct=round(target_pct, 1),
+                peak_load=load,
+                peak_current_ma=round(current_ma, 1),
+                final_deg=round(actual_deg, 1),
+                final_load=load,
+                lag_ticks=lag_ticks,
+                torque_limit=torque_limit,
+            )
+
+        res = self.close_gripper_until_contact(
+            min_close_pct=target_min,
+            load_threshold=load_threshold,
+            load_delta=load_delta,
+            torque_limit=torque_limit,
+            step_pct=step_pct,
+            squeeze_extra_pct=0.0,
+            stall_ticks=stall_ticks,
+        )
+        if not res.contact_detected:
+            logger.warning(
+                "Post-lift torque re-check found empty jaws: before=(%.1f%% / %.1fdeg, cmd=%.1f%%, load=%d, lag=%+dt, %.0fmA) -> "
+                "after=(%.1f%% / %sdeg, load=%s, peak_load=%d/%d, torque_lim=%d, lag=%st, peak=%.0fmA).",
+                actual_pct,
+                actual_deg,
+                target_pct,
+                load,
+                lag_ticks,
+                current_ma,
+                res.final_pct,
+                f"{res.final_deg:.1f}" if res.final_deg is not None else "n/a",
+                res.final_load if res.final_load is not None else "n/a",
+                res.peak_load,
+                load_threshold,
+                torque_limit,
+                f"{res.lag_ticks:+d}" if res.lag_ticks is not None else "n/a",
+                res.peak_current_ma,
+            )
+        return res
 
     def execute_waypoints(
         self,
@@ -252,6 +394,14 @@ class SafeSO101Arm:
         grip_result: GripResult | None = None
         locked_grip_pct: float | None = None
         use_contact = bool(contact_cfg and contact_cfg.get("enabled", False))
+        tactile_kwargs: dict[str, Any] = {}
+        if contact_cfg:
+            tactile_kwargs = {
+                "min_close_pct": float(contact_cfg.get("min_close_pct", 0.0)),
+                "load_threshold": int(contact_cfg.get("load_threshold", 270)),
+                "load_delta": int(contact_cfg.get("load_delta", 65)),
+                "torque_limit": int(contact_cfg.get("torque_limit", 450)),
+            }
 
         for wp in waypoints:
             logger.info("Executing waypoint: %s", wp.label)
@@ -259,10 +409,7 @@ class SafeSO101Arm:
             if use_contact and wp.label.startswith("GRASP_"):
                 assert contact_cfg is not None
                 grip_result = self.close_gripper_until_contact(
-                    min_close_pct=float(contact_cfg.get("min_close_pct", 0.0)),
-                    load_threshold=int(contact_cfg.get("load_threshold", 270)),
-                    load_delta=int(contact_cfg.get("load_delta", 65)),
-                    torque_limit=int(contact_cfg.get("torque_limit", 450)),
+                    **tactile_kwargs,
                     squeeze_extra_pct=float(contact_cfg.get("squeeze_extra_pct", 3.0)),
                 )
                 locked_grip_pct = grip_result.final_pct
@@ -277,6 +424,18 @@ class SafeSO101Arm:
                 locked_grip_pct = None
 
             self.move_to_joints(joints, duration_s=wp.duration_s)
+            if (
+                use_contact
+                and grip_result is not None
+                and grip_result.contact_detected
+                and wp.label == "LIFT_CLEAR"
+                and bool(contact_cfg.get("recheck_after_lift", True))
+            ):
+                grip_result = self.verify_gripper_hold(
+                    held_pct=grip_result.final_pct,
+                    **tactile_kwargs,
+                )
+                locked_grip_pct = grip_result.final_pct
         return grip_result
 
     def move_home(self) -> None:

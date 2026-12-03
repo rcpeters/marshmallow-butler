@@ -58,8 +58,8 @@ SO101_BASE_FOOTPRINT_MM: tuple[tuple[float, float], ...] = _FOOT_HALF_MM + tuple
 DEFAULT_PRINT_MARKERS: dict[int, tuple[float, float]] = {
     1: (0.04, 0.30),    # Near-left, just outside x~0 edge of reachable zone
     2: (0.04, -0.30),   # Near-right, just outside x~0 edge of reachable zone
-    3: (0.26, 0.22),    # Far-left, outside pink/red reachable zone (unsplit by tile seam)
-    4: (0.26, -0.22),   # Far-right, outside pink/red reachable zone (unsplit by tile seam)
+    3: (0.26, 0.22),    # Far-left, outside 20-zone/90-20-zone reachable area (unsplit by tile seam)
+    4: (0.26, -0.22),   # Far-right, outside 20-zone/90-20-zone reachable area (unsplit by tile seam)
     5: (0.26, 0.34),    # Mid-left outer border (extra distortion/occlusion anchor)
     6: (0.26, -0.34),   # Mid-right outer border (extra distortion/occlusion anchor)
 }
@@ -193,8 +193,8 @@ def _update_aruco_markers_in_yaml(config_path: str | Path, markers: dict[int, tu
     comments = {
         1: "   # Near-left (just outside x~0 edge)",
         2: "   # Near-right (just outside x~0 edge)",
-        3: "   # Far-left (outside pink/red reach)",
-        4: "   # Far-right (outside pink/red reach)",
+        3: "   # Far-left (outside 20/90-20 reach)",
+        4: "   # Far-right (outside 20/90-20 reach)",
         5: "   # Mid-left outer border",
         6: "   # Mid-right outer border",
     }
@@ -241,6 +241,23 @@ def _update_aruco_markers_in_yaml(config_path: str | Path, markers: dict[int, tu
         return False
     path.write_text("".join(out), encoding="utf-8")
     return True
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
+    """Convert '#rrggbb' into PDF 0..1 RGB floats."""
+    h = hex_color.lstrip("#")
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+def _rgb_str(rgb: tuple[float, float, float]) -> str:
+    return f"{rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f}"
+
+
+# Mat palette (dark forest greens inside reach, muted dark maroon out-of-bounds/margins)
+ZONE_90_RGB = _hex_to_rgb("#162619")
+ZONE_90_20_RGB = _hex_to_rgb("#1d2d1f")
+ZONE_20_RGB = _hex_to_rgb("#233224")
+MARGIN_OOB_RGB = _hex_to_rgb("#462020")
 
 
 def _build_pdf_document(pages_streams: list[bytes], marker_images: dict[int, tuple[int, bytes]]) -> bytes:
@@ -375,10 +392,14 @@ def generate_workspace_pdf(
             tile_y0_mm = (rows - 1 - row) * TILE_H_MM
             cmds: list[str] = []
 
+            oob_rg = f"{_rgb_str(MARGIN_OOB_RGB)} rg"
+            light_gray_rg = "0.78 0.78 0.78 RG"
+            white_rgb = (1.0, 1.0, 1.0)
+
             def pt(x_m: float, y_m: float) -> tuple[float, float]:
                 return _tile_pt(x_m, y_m, tile_x0_mm, tile_y0_mm)
 
-            def draw_text(px: float, py: float, text: str, font: str = "F1", size: float = 9.0, rgb: tuple[float, float, float] = (0.15, 0.15, 0.15)) -> None:
+            def draw_text(px: float, py: float, text: str, font: str = "F1", size: float = 9.0, rgb: tuple[float, float, float] = white_rgb) -> None:
                 r, g, b = rgb
                 cmds.append(f"BT /{font} {size:.1f} Tf {r:.3f} {g:.3f} {b:.3f} rg 1 0 0 1 {px:.2f} {py:.2f} Tm ({_pdf_escape(text)}) Tj ET")
 
@@ -394,15 +415,15 @@ def generate_workspace_pdf(
                     f"{cx + k:.2f} {cy - r_pt:.2f} {cx + r_pt:.2f} {cy - k:.2f} {cx + r_pt:.2f} {cy:.2f} c S"
                 )
 
+            # Edge-to-edge #462020 out-of-bounds & margin bleed across the full 8.5x11 page
+            cmds.append(f"{oob_rg} 0.00 0.00 {PAGE_W_PT:.2f} {PAGE_H_PT:.2f} re f")
+
             # Clip workspace drawing cleanly inside the 0.5" inner tile box
             cmds.append("q")
             cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re W n")
 
-            # Neutral grey canvas fill across the entire workspace (-X, <12cm keep-out, and >42cm outer areas)
-            cmds.append(f"0.82 0.82 0.82 rg {MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re f")
-
-            # Subtle 5 cm metric background grid across workspace
-            cmds.append("0.73 0.73 0.73 RG 0.4 w [] 0 d")
+            # Subtle light-gray 5 cm metric background grid across out-of-bounds areas
+            cmds.append("0.62 0.62 0.62 RG 0.35 w [] 0 d")
             for xm_mm in range(-50, grid_x_max_mm, 50):
                 p1 = pt(xm_mm / 1000.0, 0.40)
                 p2 = pt(xm_mm / 1000.0, -0.40)
@@ -412,11 +433,11 @@ def generate_workspace_pdf(
                 p2 = pt(max_canvas_x_m + 0.02, ym_mm / 1000.0)
                 cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
 
-            # Soft neutral grey fill inside < 12 cm keep-out semicircle (before foot outline so foot & rings stay on top)
+            # #462020 fill inside < 12 cm keep-out semicircle with light-gray arc border
             r_min_m = float(kin.get("workspace_radius_min_m", 0.12))
             inner_arc = np.linspace(math.radians(-90.0), math.radians(90.0), 91)
             inner_poly = [(r_min_m * math.cos(a), r_min_m * math.sin(a)) for a in inner_arc] + [(0.0, r_min_m), (0.0, -r_min_m)]
-            cmds.append("0.82 0.82 0.82 rg 0.55 0.55 0.55 RG 0.8 w [] 0 d")
+            cmds.append(f"{oob_rg} {light_gray_rg} 0.8 w [] 0 d")
             p0_in = pt(*inner_poly[0])
             cmds.append(f"{p0_in[0]:.2f} {p0_in[1]:.2f} m")
             for vx, vy in inner_poly[1:]:
@@ -425,7 +446,7 @@ def generate_workspace_pdf(
             cmds.append("h B [] 0 d")
 
             # SO-101 base foot 1:1 CAD silhouette around Motor 1 pan horn (0, 0)
-            cmds.append("0.94 0.96 0.99 rg 0.20 0.32 0.52 RG 1.3 w [] 0 d")
+            cmds.append(f"{oob_rg} {light_gray_rg} 1.3 w [] 0 d")
             fp0 = pt(SO101_BASE_FOOTPRINT_MM[0][0] / 1000.0, SO101_BASE_FOOTPRINT_MM[0][1] / 1000.0)
             cmds.append(f"{fp0[0]:.2f} {fp0[1]:.2f} m")
             for fx_mm, fy_mm in SO101_BASE_FOOTPRINT_MM[1:]:
@@ -433,13 +454,13 @@ def generate_workspace_pdf(
                 cmds.append(f"{fpx:.2f} {fpy:.2f} l")
             cmds.append("h B")
             flx, fly = pt(-0.068, 0.044)
-            draw_text(flx, fly, "SO-101 ARM FOOT OUTLINE (1:1 CAD)", font="F2", size=7.5, rgb=(0.20, 0.32, 0.52))
+            draw_text(flx, fly, "SO-101 ARM FOOT OUTLINE (1:1 CAD)", font="F2", size=7.5, rgb=white_rgb)
 
-            # X = 0 baseline across table (broken around the SO-101 base foot)
+            # X = 0 dashed light-gray baseline across table (broken around the SO-101 base foot)
             gap_y_m = 0.058
             x0_ll, x0_lr = pt(0.0, 0.40), pt(0.0, gap_y_m)
             x0_rl, x0_rr = pt(0.0, -gap_y_m), pt(0.0, -0.40)
-            cmds.append(f"0.32 0.32 0.32 RG 0.9 w [4 3] 0 d {x0_ll[0]:.2f} {x0_ll[1]:.2f} m {x0_lr[0]:.2f} {x0_lr[1]:.2f} l S")
+            cmds.append(f"{light_gray_rg} 0.9 w [4 3] 0 d {x0_ll[0]:.2f} {x0_ll[1]:.2f} m {x0_lr[0]:.2f} {x0_lr[1]:.2f} l S")
             cmds.append(f"{x0_rl[0]:.2f} {x0_rl[1]:.2f} m {x0_rr[0]:.2f} {x0_rr[1]:.2f} l S [] 0 d")
 
             def fill_poly(poly: list[tuple[float, float]], style_cmd: str) -> None:
@@ -451,29 +472,29 @@ def generate_workspace_pdf(
                     cmds.append(f"{px:.2f} {py:.2f} l")
                 cmds.append("h B [] 0 d")
 
-            # Outer pink pitched-reach ring (<= ~42 cm -20 deg pick with roll=0; rich saturation for white treats)
+            # Outer 20 zone (#233224, <= ~42 cm -20 deg pick with roll=0)
             if pitched_poly:
-                fill_poly(pitched_poly, "0.95 0.54 0.72 rg 0.65 0.15 0.40 RG 1.4 w [8 5] 0 d")
+                fill_poly(pitched_poly, f"{_rgb_str(ZONE_20_RGB)} rg {light_gray_rg} 1.4 w [8 5] 0 d")
 
-            # Mid coral red upright tabletop picking area (works -90 deg at z = 0.0 m)
+            # Mid 90/20 zone (#1d2d1f, -90 deg pick / -20 deg cup drop)
             if pick_poly:
-                fill_poly(pick_poly, "0.92 0.34 0.34 rg 0.58 0.05 0.05 RG 1.8 w [] 0 d")
+                fill_poly(pick_poly, f"{_rgb_str(ZONE_90_20_RGB)} rg {light_gray_rg} 1.6 w [] 0 d")
 
-            # Inner medium green safe zone (cup-safe transit height z = transit_z_m AND z = 0.0 m)
+            # Inner 90 zone (#162619, cup-safe -90 transit height z = transit_z_m AND z = 0.0 m)
             if cup_poly:
-                fill_poly(cup_poly, "0.42 0.78 0.52 rg 0.10 0.42 0.18 RG 1.6 w [6 4] 0 d")
+                fill_poly(cup_poly, f"{_rgb_str(ZONE_90_RGB)} rg {light_gray_rg} 1.6 w [6 4] 0 d")
 
-            # Medium-dark grey radial guide rays from (0, 0) every 30 deg & 10 cm labeled (x, y) tick marks
+            # Light-gray radial guide rays from (0, 0) every 30 deg & 10 cm dashed arcs
             ray_angles_deg = (-90, -60, -30, 0, 30, 60, 90)
             max_ray_r_m = 0.47 if rows >= 3 else 0.36
-            cmds.append("0.40 0.40 0.40 RG 0.85 w [] 0 d")
+            cmds.append(f"{light_gray_rg} 0.75 w [] 0 d")
             for ang_deg in ray_angles_deg:
                 ang_rad = math.radians(ang_deg)
                 r0_x, r0_y = pt(0.062 * math.cos(ang_rad), 0.062 * math.sin(ang_rad))
                 r1_x, r1_y = pt(max_ray_r_m * math.cos(ang_rad), max_ray_r_m * math.sin(ang_rad))
                 cmds.append(f"{r0_x:.2f} {r0_y:.2f} m {r1_x:.2f} {r1_y:.2f} l S")
 
-            cmds.append("0.45 0.45 0.45 RG 0.75 w [3 3] 0 d")
+            cmds.append(f"{light_gray_rg} 0.75 w [3 3] 0 d")
             tick_radii_m = (0.10, 0.20, 0.30, 0.40) if rows >= 3 else (0.10, 0.20, 0.30)
             arc_angles = np.linspace(math.radians(-90.0), math.radians(90.0), 121)
             for rad_m in tick_radii_m:
@@ -499,7 +520,7 @@ def generate_workspace_pdf(
                     p_t2 = pt(tx_m + tick_half_m * vx, ty_m + tick_half_m * vy)
                     p_r1 = pt(tx_m - tick_half_m * ux, ty_m - tick_half_m * uy)
                     p_r2 = pt(tx_m + tick_half_m * ux, ty_m + tick_half_m * uy)
-                    cmds.append(f"0.20 0.20 0.20 RG 1.15 w {p_t1[0]:.2f} {p_t1[1]:.2f} m {p_t2[0]:.2f} {p_t2[1]:.2f} l S")
+                    cmds.append(f"1.00 1.00 1.00 RG 1.15 w {p_t1[0]:.2f} {p_t1[1]:.2f} m {p_t2[0]:.2f} {p_t2[1]:.2f} l S")
                     cmds.append(f"{p_r1[0]:.2f} {p_r1[1]:.2f} m {p_r2[0]:.2f} {p_r2[1]:.2f} l S")
                     lx_pt, ly_pt = pt(tx_m, ty_m)
                     y_off_pt = 6.0 if ang_deg != 90 and ang_deg != -90 else 5.0
@@ -514,7 +535,7 @@ def generate_workspace_pdf(
                         f"{int(round(rad_m * 100))}cm: ({tx_m:.3f},{ty_m:+.3f})",
                         font="F1",
                         size=6.5,
-                        rgb=(0.15, 0.15, 0.15),
+                        rgb=white_rgb,
                     )
 
             for ang_deg in ray_angles_deg:
@@ -529,35 +550,35 @@ def generate_workspace_pdf(
                     f"{ang_deg:+d}deg" if ang_deg != 0 else "0deg",
                     font="F2",
                     size=6.8,
-                    rgb=(0.15, 0.15, 0.15),
+                    rgb=white_rgb,
                 )
 
             # Concentric Motor 1 (shoulder_pan) horn circles (20, 15, 10, 5 mm) + symmetric inner crosshair
             ox, oy = pt(0.0, 0.0)
             cross_r_pt = 10.0 * PT_PER_MM
-            cmds.append("0.10 0.10 0.10 RG 0.75 w")
+            cmds.append("1.00 1.00 1.00 RG 0.75 w")
             cmds.append(f"{ox - cross_r_pt:.2f} {oy:.2f} m {ox + cross_r_pt:.2f} {oy:.2f} l S")
             cmds.append(f"{ox:.2f} {oy - cross_r_pt:.2f} m {ox:.2f} {oy + cross_r_pt:.2f} l S")
-            for diam_mm, width, gray in ((20.0, 1.2, 0.10), (15.0, 0.8, 0.20), (10.0, 0.7, 0.25), (5.0, 0.6, 0.30)):
+            for diam_mm, width, gray in ((20.0, 1.2, 1.00), (15.0, 0.8, 0.92), (10.0, 0.7, 0.85), (5.0, 0.6, 0.80)):
                 draw_circle(ox, oy, diam_mm, width=width, gray=gray)
             lbl_x, lbl_y = pt(0.0, -0.060)
-            cmds.append(f"0.45 0.45 0.45 RG 0.5 w [2 2] 0 d {ox + cross_r_pt + 2:.2f} {oy:.2f} m {lbl_x - 3:.2f} {lbl_y:.2f} l S [] 0 d")
-            draw_text(lbl_x, lbl_y + 5, "MOTOR 1 PAN HORN (0, 0)", font="F2", size=8.0, rgb=(0.1, 0.1, 0.1))
-            draw_text(lbl_x, lbl_y - 10, "Rings: 20, 15, 10, 5 mm dia", font="F1", size=7.0, rgb=(0.3, 0.3, 0.3))
+            cmds.append(f"{light_gray_rg} 0.5 w [2 2] 0 d {ox + cross_r_pt + 2:.2f} {oy:.2f} m {lbl_x - 3:.2f} {lbl_y:.2f} l S [] 0 d")
+            draw_text(lbl_x, lbl_y + 5, "MOTOR 1 PAN HORN (0, 0)", font="F2", size=8.0, rgb=white_rgb)
+            draw_text(lbl_x, lbl_y - 10, "Rings: 20, 15, 10, 5 mm dia", font="F1", size=7.0, rgb=white_rgb)
 
             # +X forward arrow starts cleanly outside the 20 mm circle (x = +13 mm) to eliminate crosshair illusion
             ax_start, ay_start = pt(0.013, 0.0)
             ax, ay = pt(shoulder_offset_x, 0.0)
             ax_tip, ay_tip = pt(shoulder_offset_x + 0.035, 0.0)
-            cmds.append(f"0.10 0.10 0.10 RG 1.4 w {ax_start:.2f} {ay_start:.2f} m {ax_tip:.2f} {ay_tip:.2f} l S")
+            cmds.append(f"1.00 1.00 1.00 RG 1.4 w {ax_start:.2f} {ay_start:.2f} m {ax_tip:.2f} {ay_tip:.2f} l S")
             cmds.append(f"{ax - 7:.2f} {ay:.2f} m {ax + 7:.2f} {ay:.2f} l S")
             cmds.append(f"{ax_tip - 4:.2f} {ay_tip - 6:.2f} m {ax_tip:.2f} {ay_tip:.2f} l {ax_tip + 4:.2f} {ay_tip - 6:.2f} l S")
-            draw_text(ax + 12, ay - 3, f"SHOULDER LIFT AXLE (+{shoulder_offset_x * 100:.2f} cm, +X)", font="F1", size=7.5, rgb=(0.1, 0.1, 0.1))
+            draw_text(ax + 12, ay - 3, f"SHOULDER LIFT AXLE (+{shoulder_offset_x * 100:.2f} cm, +X)", font="F1", size=7.5, rgb=white_rgb)
 
-            # Dashed pitched cup-drop arc (far cup drop inside the light-pink pitched pick ring)
+            # Dashed light-gray pitched cup-drop arc (far cup drop inside the 20-zone pitched pick ring)
             if pitched_cup_poly:
                 carc_pts = pitched_cup_poly[: len(pitched_cup_poly) // 2]
-                cmds.append("0.18 0.48 0.42 RG 1.2 w [4 4] 0 d")
+                cmds.append(f"{light_gray_rg} 1.2 w [4 4] 0 d")
                 p0 = pt(*carc_pts[0])
                 cmds.append(f"{p0[0]:.2f} {p0[1]:.2f} m")
                 for vx, vy in carc_pts[1:]:
@@ -565,68 +586,68 @@ def generate_workspace_pdf(
                     cmds.append(f"{px:.2f} {py:.2f} l")
                 cmds.append("S [] 0 d")
 
-            # Subtle low-contrast wrist-calibration alignment target at (0.200, 0.0)
+            # Subtle light-gray wrist-calibration alignment target at (0.200, 0.0)
             wcx, wcy = pt(0.200, 0.0)
             wc_r = 4.0 * PT_PER_MM
-            cmds.append("0.74 0.64 0.64 RG 0.5 w [] 0 d")
+            cmds.append("0.72 0.72 0.72 RG 0.5 w [] 0 d")
             cmds.append(f"{wcx - wc_r:.2f} {wcy:.2f} m {wcx + wc_r:.2f} {wcy:.2f} l S")
             cmds.append(f"{wcx:.2f} {wcy - wc_r:.2f} m {wcx:.2f} {wcy + wc_r:.2f} l S")
 
-            # Inner keep-out note (< 12 cm min radius) in subtle gray so OpenCV wrist vision ignores it
+            # Inner keep-out note (< 12 cm min radius)
             kx, ky = pt(0.082, 0.044)
-            draw_text(kx, ky, "MIN REACH KEEP-OUT (< 12 cm)", font="F1", size=6.5, rgb=(0.22, 0.22, 0.22))
+            draw_text(kx, ky, "MIN REACH KEEP-OUT (< 12 cm)", font="F1", size=6.5, rgb=white_rgb)
 
-            # Clean Legend & Tips in bottom corner white margins
+            # Legend & Tips in bottom corner (#462020 fill, light-gray border, white text)
             lx, ly = pt(-0.018, 0.368)
-            cmds.append("0.98 0.98 0.98 rg 0.65 0.65 0.65 RG 0.6 w [] 0 d")
+            cmds.append(f"{oob_rg} {light_gray_rg} 0.6 w [] 0 d")
             cmds.append(f"{lx - 4:.2f} {ly - 40:.2f} 262.00 50.00 re B")
-            draw_text(lx, ly + 1, "WORKSPACE ZONES & ASSEMBLY NOTES", font="F2", size=7.2, rgb=(0.15, 0.15, 0.15))
-            cmds.append(f"0.42 0.78 0.52 rg {lx:.2f} {ly - 9:.2f} 7.00 7.00 re f")
-            draw_text(lx + 11, ly - 8, f"GREEN: Full -90 Safe (z=0 & transit {transit_z_cm:.1f} cm)", font="F1", size=6.6, rgb=(0.08, 0.35, 0.14))
-            cmds.append(f"0.92 0.34 0.34 rg {lx:.2f} {ly - 18:.2f} 7.00 7.00 re f")
-            draw_text(lx + 11, ly - 17, "RED: Upright -90 z=0 Pick Only (no -90 cup transit)", font="F1", size=6.6, rgb=(0.45, 0.05, 0.05))
+            draw_text(lx, ly + 1, "WORKSPACE ZONES & ASSEMBLY NOTES", font="F2", size=7.2, rgb=white_rgb)
+            cmds.append(f"{_rgb_str(ZONE_90_RGB)} rg {light_gray_rg} 0.5 w {lx:.2f} {ly - 9:.2f} 7.00 7.00 re B")
+            draw_text(lx + 11, ly - 8, f"90 ZONE: Full -90 Safe (z=0 & transit {transit_z_cm:.1f} cm)", font="F1", size=6.6, rgb=white_rgb)
+            cmds.append(f"{_rgb_str(ZONE_90_20_RGB)} rg {light_gray_rg} 0.5 w {lx:.2f} {ly - 18:.2f} 7.00 7.00 re B")
+            draw_text(lx + 11, ly - 17, "90/20 ZONE: -90 Pick / -20 Cup Drop", font="F1", size=6.6, rgb=white_rgb)
             if pitched_poly:
-                cmds.append(f"0.95 0.54 0.72 rg 0.65 0.15 0.40 RG 0.7 w {lx:.2f} {ly - 27:.2f} 7.00 7.00 re B")
-                cup_note = f" | Teal dash: -20 cup <= ~{pitched_cup_r_cm:.0f} cm" if pitched_cup_poly else ""
-                draw_text(lx + 11, ly - 26, f"PINK: -20 Pitched Pick <= ~{pitched_r_cm:.0f} cm (roll=0){cup_note}", font="F1", size=6.6, rgb=(0.50, 0.10, 0.30))
-            draw_text(lx, ly - 35, "Tip: Use matte tape outside Green/Red/Pink zones; wrist calib dots at (0.200,0) & (0.300,0)", font="F1", size=5.9, rgb=(0.35, 0.35, 0.35))
+                cmds.append(f"{_rgb_str(ZONE_20_RGB)} rg {light_gray_rg} 0.5 w {lx:.2f} {ly - 27:.2f} 7.00 7.00 re B")
+                cup_note = f" | Dash: -20 cup <= ~{pitched_cup_r_cm:.0f} cm" if pitched_cup_poly else ""
+                draw_text(lx + 11, ly - 26, f"20 ZONE: -20 Pitched Pick <= ~{pitched_r_cm:.0f} cm (roll=0){cup_note}", font="F1", size=6.6, rgb=white_rgb)
+            draw_text(lx, ly - 35, "Tip: Use matte tape on outer seams; wrist calib dots at (0.200,0) & (0.300,0)", font="F1", size=5.9, rgb=white_rgb)
 
             cx_tip, cy_tip = pt(-0.025, -0.135)
-            draw_text(cx_tip, cy_tip, "BEST CUP SPOT: Right side (-Y) inside Green/Teal Zone", font="F2", size=7.2, rgb=(0.14, 0.38, 0.18))
-            draw_text(cx_tip, cy_tip - 10, "(Keeps folded left home arm clear of overhead camera view)", font="F1", size=6.4, rgb=(0.22, 0.22, 0.22))
+            draw_text(cx_tip, cy_tip, "BEST CUP SPOT: Right side (-Y) inside 90 Zone", font="F2", size=7.2, rgb=white_rgb)
+            draw_text(cx_tip, cy_tip - 10, "(Keeps folded left home arm clear of overhead camera view)", font="F1", size=6.4, rgb=white_rgb)
 
-            # 4 ArUco markers with crisp white quiet borders on top of red zone
+            # 6 ArUco markers with crisp B&W quiet borders on top of #462020 surround
             for mid, (mx, my) in sorted(marker_map.items()):
                 mcx, mcy = pt(mx, my)
                 bx, by = mcx - box_pt * 0.5, mcy - box_pt * 0.5
                 ix, iy = mcx - marker_pt * 0.5, mcy - marker_pt * 0.5
                 # White quiet zone box
-                cmds.append(f"1 1 1 rg 0.55 0.55 0.55 RG 0.6 w {bx:.2f} {by:.2f} {box_pt:.2f} {box_pt:.2f} re B")
+                cmds.append(f"1 1 1 rg {light_gray_rg} 0.6 w {bx:.2f} {by:.2f} {box_pt:.2f} {box_pt:.2f} re B")
                 # Marker bitmap
                 cmds.append(f"q {marker_pt:.2f} 0 0 {marker_pt:.2f} {ix:.2f} {iy:.2f} cm /M{mid} Do Q")
-                draw_text(bx, by - 10, f"ID {mid} ({mx:.2f}, {my:+.2f} m)", font="F2", size=7.5, rgb=(0.1, 0.1, 0.1))
+                draw_text(bx, by - 10, f"ID {mid} ({mx:.2f}, {my:+.2f} m)", font="F2", size=7.5, rgb=white_rgb)
 
             # 10.0 cm calibration check ruler on bottom-center sheet (last row, col=1)
             if row == rows - 1 and col == 1:
                 rx0, ry0 = pt(0.088, 0.050)
                 rw_pt = 100.0 * PT_PER_MM
-                cmds.append(f"0.1 0.1 0.1 RG 1.2 w {rx0:.2f} {ry0:.2f} m {rx0 + rw_pt:.2f} {ry0:.2f} l S")
+                cmds.append(f"1.00 1.00 1.00 RG 1.2 w {rx0:.2f} {ry0:.2f} m {rx0 + rw_pt:.2f} {ry0:.2f} l S")
                 for cm in range(11):
                     tx = rx0 + cm * 10.0 * PT_PER_MM
                     tick_h = 8.0 if cm % 5 == 0 else 4.5
                     cmds.append(f"{tx:.2f} {ry0:.2f} m {tx:.2f} {ry0 + tick_h:.2f} l S")
-                draw_text(rx0, ry0 + 11, "10.0 cm SCALE CHECK (must match ruler at 100% print)", font="F2", size=7.5, rgb=(0.1, 0.1, 0.1))
+                draw_text(rx0, ry0 + 11, "10.0 cm SCALE CHECK (must match ruler at 100% print)", font="F2", size=7.5, rgb=white_rgb)
 
             cmds.append("Q")
 
-            # Tile trim box + seam alignment crosshairs outside clip
-            cmds.append("0.40 0.40 0.40 RG 0.7 w [4 4] 0 d")
+            # Light-gray dashed trim box + white seam alignment crosshairs outside clip
+            cmds.append(f"{light_gray_rg} 0.7 w [4 4] 0 d")
             cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re S [] 0 d")
             for sx in (MARGIN_PT, MARGIN_PT + tile_w_pt * 0.5, MARGIN_PT + tile_w_pt):
                 for sy in (MARGIN_PT, MARGIN_PT + tile_h_pt * 0.5, MARGIN_PT + tile_h_pt):
                     if sx == MARGIN_PT + tile_w_pt * 0.5 and sy == MARGIN_PT + tile_h_pt * 0.5:
                         continue
-                    cmds.append(f"0.2 0.2 0.2 RG 0.8 w {sx - 6:.2f} {sy:.2f} m {sx + 6:.2f} {sy:.2f} l S")
+                    cmds.append(f"1.00 1.00 1.00 RG 0.8 w {sx - 6:.2f} {sy:.2f} m {sx + 6:.2f} {sy:.2f} l S")
                     cmds.append(f"{sx:.2f} {sy - 6:.2f} m {sx:.2f} {sy + 6:.2f} l S")
 
             draw_text(
@@ -635,7 +656,7 @@ def generate_workspace_pdf(
                 f"SO-101 WORKSPACE MAT  |  Sheet R{row + 1}C{col + 1} ({rows}x{GRID_COLS} Landscape Letter 8.5x11)  |  Print at 100% Actual Size, trim/overlap along dashed border",
                 font="F2",
                 size=8.5,
-                rgb=(0.15, 0.15, 0.15),
+                rgb=white_rgb,
             )
             pages_streams.append("\n".join(cmds).encode("ascii"))
 

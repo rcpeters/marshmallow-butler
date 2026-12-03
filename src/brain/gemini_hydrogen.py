@@ -66,6 +66,34 @@ class PickDropAction(BaseModel):
             "in millimeters (e.g. 78 for short mug/paper cup, 95 for standard mug, 120 for tall tumbler)."
         ),
     )
+    bowl_box: list[int] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description=(
+            "Optional normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing the supply bowl "
+            "ONLY when the target item sits inside a bowl or raised container; null/omit for loose mat items."
+        ),
+    )
+    bowl_rim_height_mm: int | None = Field(
+        default=None,
+        ge=20,
+        le=160,
+        description=(
+            "Estimated physical height of the supply bowl's open top rim above the tabletop mat in millimeters "
+            "(ONLY when the target item sits inside a bowl; null/omit for loose mat items)."
+        ),
+    )
+    item_top_z_mm: int | None = Field(
+        default=None,
+        ge=5,
+        le=150,
+        description=(
+            "Estimated physical height of the TOP surface of the target item above the tabletop mat in millimeters "
+            "(provide when picking from a bowl or stack, e.g. 70 near the top of an 85mm tall bowl or 25 near the bottom; "
+            "null/omit for loose single-layer mat items)."
+        ),
+    )
 
     @field_validator("pick_point", "grasp_p1", "grasp_p2", "cup_point")
     @classmethod
@@ -75,7 +103,7 @@ class PickDropAction(BaseModel):
             raise ValueError(f"Point {pts} must be in normalized [0, 1000] range.")
         return pts
 
-    @field_validator("pick_box", "cup_box")
+    @field_validator("pick_box", "cup_box", "bowl_box")
     @classmethod
     def _validate_normalized_box(cls, box: list[int] | None) -> list[int] | None:
         if box is None:
@@ -162,7 +190,11 @@ Given an overhead camera image of the workspace and a user's request:
    - cup_point: center of the open top rim of the target cup.
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-6. When choosing among multiple identical visible treats, prefer ones clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug. Never select any item crossed out with a red X.
+   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen treat sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that treat above the mat; leave all three null for loose treats on the flat mat.
+6. When choosing among multiple identical visible treats:
+   - Always prefer loose treats sitting directly on the flat mat first, using a supply bowl ONLY when no clear loose mat treats are available or the user specifically asks for the bowl.
+   - Prefer treats clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
+   - When picking from a bowl, prefer a treat near the top/center well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
@@ -182,7 +214,11 @@ Given an overhead camera image of the workspace and a user's request:
    - cup_point: center of the open top rim of the target cup.
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-6. When choosing among multiple identical visible treats, prefer ones clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug. Never select any item crossed out with a red X.
+   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen object sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that object above the mat; leave all three null for loose objects on the flat mat.
+6. When choosing among multiple identical visible items:
+   - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
+   - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
+   - When picking from a bowl, prefer an item near the top/center well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.

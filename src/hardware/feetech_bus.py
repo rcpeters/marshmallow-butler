@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -10,6 +11,8 @@ from typing import Any
 import yaml
 
 from src.skills.ik_controller import ARM_JOINTS
+
+logger = logging.getLogger(__name__)
 
 # Standard SO-101 Follower motor ID mapping (Feetech STS3215)
 DEFAULT_SO101_MOTOR_IDS: dict[str, int] = {
@@ -160,8 +163,21 @@ class FeetechArmBus:
 
     def set_torque(self, motor_ids: list[int], enabled: bool) -> None:
         val = 1 if enabled else 0
+        failed: list[tuple[int, int, int]] = []
         for mid in motor_ids:
-            self._packet_handler.write1ByteTxRx(self._port_handler, mid, STS_REG_TORQUE_ENABLE, val)
+            comm, err = self._packet_handler.write1ByteTxRx(
+                self._port_handler, mid, STS_REG_TORQUE_ENABLE, val
+            )
+            if comm != self._comm_success or err != 0:
+                comm, err = self._packet_handler.write1ByteTxRx(
+                    self._port_handler, mid, STS_REG_TORQUE_ENABLE, val
+                )
+            if comm != self._comm_success or err != 0:
+                failed.append((mid, comm, err))
+                logger.warning("Failed setting torque=%s on motor ID %d (comm=%s, err=%s)", enabled, mid, comm, err)
+        if enabled and failed:
+            mid, comm, err = failed[0]
+            raise RuntimeError(f"Failed enabling torque on motor ID {mid}: comm={comm}, err={err}")
 
     def read_position(self, motor_id: int) -> int:
         pos, comm, err = self._packet_handler.read2ByteTxRx(

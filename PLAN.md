@@ -21,14 +21,14 @@
 4. **Motion, Cup Fencing, Item Joke & Tactile Grip (Edge):**
    - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) lens-undistorted (`lens_k1`) ArUco homography** + dynamic height parallax, the VENTUNO Q plans **two-angle (`-90°` primary / `-20°` extended fallback) trajectories** for picking (plus steep `-85°..-35°` inner-cup pitch rescue when tall close-in mugs clip `wrist_flex` at `-90°` while `-20°` hits the shoulder). Both pick angles position `PRE_GRASP` directly over the target (with `-20°` `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y_grip` offsets), descend in pure **`-Z` Cartesian `8 mm` micro-steps**, and lift via **`+Z` Cartesian steps (`LIFT_VERTICAL`)**.
    - **3D Cup Fencing & Alternate-Pick Fallback (`src/skills/cup_fence.py`):** Before any servo moves, every cosine-interpolated transition (`HOME -> pick -> cup -> RETURN_HOME`) and runtime wrist-servo nudge is sampled against the cup keep-out cylinder (derived from `cup_box` with `default_cup_radius_m` fallback + `cup_margin_xy_m: 12 mm`, `cup_margin_z_m: 15 mm`). `SO101Kinematics.solve_link_geometry` checks 3D `upper_arm`, `forearm`, and `gripper` (width-interpolated by `gripper_pct`) capsules plus the dorsal `wrist_camera` sphere (`along=0.045 m, up=0.035 m, r=0.032 m`), allowing mouth entry only above `cup_rim_z` during drop moves and injecting `CUP_DETOUR_*` / `HOME_DETOUR_*` overfly or pan-around waypoints if any sweep clips the fence. If an item itself sits inside the fence or out of reach, `DrinkAssistantOrchestrator` crosses it out (`X:FENCE` / `X:REACH`) on the same overhead frame, draws the ground keep-out ring on `data/last_plan_debug.png`, and re-asks Gemini for another clear treat (up to `max_alternate_picks: 2`) before failing politely.
-   - At `PRE_GRASP` (`-90°` via `wrist_servo`), local OpenCV (`src/skills/wrist_vision.py`) runs a fence-guarded closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores Green/Red/Pink mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once from overhead if the jaws closed empty.
+   - At `PRE_GRASP` (`-90°` via `wrist_servo`), local OpenCV (`src/skills/wrist_vision.py`) runs a fence-guarded closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores dark mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once from overhead if the jaws closed empty.
    - While the arm moves, a background thread generates and speaks a kid-friendly **item-specific joke** (e.g., a fox joke when grabbing a toy fox, a marshmallow joke for marshmallows).
    - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and soft items/marshmallows (`toy_soft_profile` in both Cocoa and Toy modes) use STS3215 load/current/stall tactile contact sensing.
 5. **Verification & Spoken Wrap-Up:** An optional post-drop camera check (`brain.verify_drops: true`, skipped when `brain.verify_drops: false` or `--no-verify`) lets Gemini 4 Hydrogen confirm success, and Kokoro TTS delivers the final wrap-up.
 
 ### Physical & Workspace Design Tips (Important for Sugar Cubes & Marshmallows!)
 - **Workspace Reach Sweet Spot:** Keep the sugar cubes, marshmallows, and cup zone within a **15–28 cm radius** directly in front of the SO-101 Follower base (SO-101 max reach is ~500 mm; staying well inside ~300 mm keeps 6-DOF IK smooth and well within joint/torque limits).
-- **Flat Tray / Green-Red-Pink Radial Mat vs. Deep Bowl:** For zero-shot IK, place sugar cubes and marshmallows in a **single layer on the printed Green / Red / Pink `10 cm × 30°` workspace mat** (`data/WORKSPACE_PRINT.pdf`, with neutral grey `< 12 cm`, `> 42 cm`, and `-X` margins) so white treats have crisp contrast for both **Gemini 4 Hydrogen** and local OpenCV wrist vision. Deep, crowded bowls are much harder for pure IK (and a great reason to add a Milestone 2 VLA policy later).
+- **Flat Tray / Dark-Green Radial Mat vs. Deep Bowl:** For zero-shot IK, place sugar cubes and marshmallows in a **single layer on the printed `90` / `90/20` / `20` (`#162619` / `#1d2d1f` / `#233224`) `10 cm × 30°` workspace mat** (`data/WORKSPACE_PRINT.pdf`, with `#462020` `< 12 cm`, `> 42 cm`, and `-X` margins) so white treats have crisp contrast for both **Gemini 4 Hydrogen** and local OpenCV wrist vision. Deep, crowded bowls are much harder for pure IK (and a great reason to add a Milestone 2 VLA policy later).
 - **Gripper Size, Compliance & Torque Tuning:**
   - Standard SO-101 parallel grippers open up to ~84 mm (plenty for 12–18 mm sugar cubes and 15–35 mm marshmallows). If your kit has angled lever jaws rather than parallel fingers, **mini marshmallows (~15 mm)** or a 3D-printed **compliant TPU/parallel finger mod** are far less likely to pop out on squeeze.
   - Add thin **food-safe silicone grip pads / sleeves** (or rubber fingertip tape) to PLA gripper jaws so sugar cubes don't slip and marshmallows don't stick or tear.
@@ -153,7 +153,7 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
 - [x] SO-101 Leader Arm + SO-101 Follower Arm (with Feetech USB-TTL adapters & PSUs)
 - [x] 2× USB Webcams (1× Overhead/Mat view, 1× Wrist view)
 - [x] Powered USB Hub + USB Audio (`reSpeaker XVF3800` mic + USB speaker)
-- [x] Rigid desk clamp / baseplate + printed Green/Red/Pink mat + 6 ArUco markers (`ID 1–6`)
+- [x] Rigid desk clamp / baseplate + printed dark-green/maroon mat (`90`/`90-20`/`20` zones + `#462020` margins) + 6 ArUco markers (`ID 1–6`)
 - [x] Overhead camera stand + wrist cam mount
 - [x] Compliant TPU grippers on SO-101 Follower
 - [ ] Optional: Inline power switch / physical E-Stop button + M.2 2230 NVMe SSD (for Milestone 2 datasets)
@@ -320,7 +320,7 @@ so101-ventuno-q/
 │   ├── arm_calibration.yaml  # Saved SO-101 Follower joint midpoints & tick bounds (generated)
 │   └── calibration.yaml      # Saved ArUco homography & camera height (generated)
 ├── data/
-│   └── WORKSPACE_PRINT.pdf   # Printable 9-sheet 8.5x11 mat (Green/Red/Pink + grey margins, 1:1 foot, 10cm ticks & 6 markers)
+│   └── WORKSPACE_PRINT.pdf   # Printable 9-sheet 8.5x11 mat (90/90-20/20 green zones + #462020 margins, 1:1 foot, 10cm ticks & 6 markers)
 ├── src/
 │   ├── config.py             # Hardware YAML loader + comment-preserving YAML numeric updater
 │   ├── voice/
@@ -345,7 +345,7 @@ so101-ventuno-q/
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
 │   ├── calibrate_mat.py      # Interactive 6-marker ArUco & dual-pitch wrist-servo calibration helper
-│   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (Green/Red/Pink + grey, ticks & 6 markers)
+│   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (90/90-20/20 green zones + #462020 margins, ticks & 6 markers)
 │   ├── check_joints.py       # Torque-off audit, --pid EEPROM tuner, --live, --capture-home, --calibrate-gripper, --test-grip, --xyz
 │   ├── measure_base_height.py # Torque-OFF sample -> home -> under-torque 1mm Z trim for base_height_m
 │   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates marshmallow (no arm motion)

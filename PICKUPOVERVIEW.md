@@ -9,7 +9,7 @@ A brief end-to-end summary of what happens from a spoken/CLI request to dropping
 ## 2. 3D Target Mapping & Reach Strategy
 1. `MatCalibration.pixel_to_base_xyz` (`src/skills/calibration.py`) removes wide-angle barrel distortion (`lens_k1`), applies the 6-marker ArUco homography, and adjusts for camera height parallax (`item_point_z_m` and cup rim height).
 2. `pick_planner.py` computes snug open/close gripper percentages from the marshmallow width and applies signed **radial sag / reach compensation** around `sag_ref_r_m` (`0.20 m`).
-3. `ik_controller.py` chooses a strictly **-90° top-down** pick inside the inner Green/Coral Red zones (`r <= ~27 cm`) or a **-20° pitched** pick in the outer Pink zone (`~28–42 cm`, where it adds `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y` offsets). Cup drops use `-90°`, `-20°`, or a steep `-85°..-35°` rescue angle for tall close-in mugs.
+3. `ik_controller.py` chooses a strictly **-90° top-down** pick inside the inner `90` / `90/20` green zones (`r <= ~27 cm`, `#162619` / `#1d2d1f`) or a **-20° pitched** pick in the outer `20` zone (`~28–42 cm`, `#233224`, where it adds `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y` offsets). Cup drops use `-90°`, `-20°`, or a steep `-85°..-35°` rescue angle for tall close-in mugs.
 
 ## 3. 3D Cup Fencing & Alternate-Pick Fallback
 1. Before moving any servo, `cup_fence.py` samples every cosine-interpolated segment (`HOME -> pick -> cup -> RETURN_HOME`) and verifies 3D capsule clearance for the upper arm, forearm, jaws, and dorsal wrist camera against the cup cylinder.
@@ -19,8 +19,16 @@ A brief end-to-end summary of what happens from a spoken/CLI request to dropping
 ## 4. Approach, Centering & Vertical Pick
 1. The arm moves to `PRE_GRASP` (`~5 cm` directly above the marshmallow).
 2. On **`-90°`** picks, the **640×480 wrist camera** runs up to 2 local Lab-contrast nudges (`wrist_vision.py`, guarded against entering the cup fence) to center the marshmallow inside the jaw pocket while clearing the non-moving jaw. *(`-20°` outer picks skip wrist servoing and descend directly from calibrated overhead coordinates.)*
-3. The arm descends purely along `-Z` in `8 mm` Cartesian steps (`DESCEND_STEP_*`), closes the gripper (`GRASP_MARSHMALLOW`), and lifts straight back up (`LIFT_VERTICAL*` -> `LIFT_CLEAR`).
+3. The arm descends purely along `-Z` in `8 mm` Cartesian steps (`DESCEND_STEP_*`), closes the gripper (`GRASP_MARSHMALLOW`) using STS3215 tactile load/lag contact detection (`arm.py: close_gripper_until_contact` with `toy_soft_profile` + `squeeze_extra_pct`), and lifts straight back up (`LIFT_VERTICAL*` -> `LIFT_CLEAR`).
 
-## 5. Pocket Check, Cup Release & Return Home
-1. At upright `LIFT_CLEAR`, the wrist camera checks the closed-jaw pocket (`wrist_pocket_debug.jpg`). If jaws appear empty, the arm returns home once to re-acquire from overhead and retry.
-2. Otherwise it carries the marshmallow along any fenced detour to `TRANSIT_OVER_CUP` (`>= 3.5 cm` above the rim), lowers to **`1.4 cm` (`0.014 m`) above the cup rim** (`DESCEND_TO_CUP_DROP`), opens jaws (`RELEASE_IN_CUP`), retracts above the cup, and safely folds back to `RETURN_HOME`.
+## 5. Grip Check, Cup Release & Return Home
+1. At `LIFT_CLEAR`, `arm.py` (`verify_gripper_hold`) runs a post-lift torque/lag re-check, and `main.py` (`_check_pick_held`) checks the wrist camera closed-jaw pocket (`wrist_pocket_debug.jpg`, combined with tactile via `grip_check_logic`: `"or"` by default or `"and"`, falling back to torque-only when `--no-wrist-servo` is set).
+2. If jaws appear empty, the arm returns home once to re-acquire from overhead and retry; if the retry still misses, it aborts the cup drop, returns home, and speaks an apology.
+3. Otherwise it carries the marshmallow along any fenced detour to `TRANSIT_OVER_CUP` (`>= 3.5 cm` above the rim), lowers to **`1.4 cm` (`0.014 m`) above the cup rim** (`DESCEND_TO_CUP_DROP`), opens jaws (`RELEASE_IN_CUP`), retracts above the cup, and safely folds back to `RETURN_HOME`.
+
+## 6. Tall Supply Bowl Picking
+1. **Priority & Perception (`gemini_hydrogen.py`):** Gemini prefers loose treats sitting directly on the flat mat first, and uses a supply bowl when no clear mat treats exist or the user asks for the bowl. When picking from a bowl, Gemini prefers treats near the top/center well clear of the inner walls and outputs `bowl_box`, `bowl_rim_height_mm`, and `item_top_z_mm`.
+2. **Height Parallax & Pick Depth (`pick_planner.py`):** Overhead pixel projection uses `item_top_z_mm` for accurate parallax, and targets **`z_pick = max(8 mm, item_top_z - 12 mm)`** (+ radial sag compensation). On an empty-grab retry, it relies on Gemini's fresh overhead re-estimate rather than stepping blindly deeper.
+3. **Rim Clearance & Steep Pitch Rescue (`ik_controller.py`):** `PRE_GRASP` hovers above `bowl_rim_z + 2.5 cm`, `DESCEND_STEP_*` / `LIFT_VERTICAL*` move purely along `±Z` inside the bowl mouth, and `LIFT_CLEAR` / `TRANSIT_OVER_CUP` clear `max(bowl_rim_z, cup_rim_z) + 3.5 cm`. Bowl picks try **`-90°`** first, fall back to a **steep `-85°..-55°` rescue** if the tall rim exceeds `-90°` reach, and refuse flat **`-20°`** (politely asking to slide the bowl closer instead of hitting the wall).
+4. **3D Hollow-Mouth Bowl Fence (`cup_fence.py`):** Approach, transit, and return-home sweeps treat the bowl as a solid keep-out cylinder (injecting overfly/pan detours alongside the cup fence), while `DESCEND -> GRASP -> LIFT_VERTICAL` checks hollow-mouth inner wall and rim clearance (crossing out treats tucked against the wall with a red `X` for alternate-pick replanning).
+5. **Wrist Camera Behavior (`main.py`):** Bowl picks skip `PRE_GRASP` wrist XY centering nudges (avoiding false locks on crowded marshmallows or bowl rims), while keeping the `LIFT_CLEAR` wrist pocket + post-lift torque hold check.

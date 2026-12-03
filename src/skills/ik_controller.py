@@ -855,6 +855,96 @@ def _solve_cup_waypoints(
     )
 
 
+def _bowl_steep_pick_waypoints(
+    ik: SO101Kinematics,
+    pick_xyz: tuple[float, float, float],
+    bowl_rim_z: float,
+    z_hover: float,
+    transit_z: float,
+    open_pct: float,
+    close_pct: float,
+    item_type: str,
+    pitched_cfg: dict[str, Any],
+    bowl_cfg: dict[str, Any],
+    limits: dict[str, tuple[float, float]],
+) -> tuple[float, list[Waypoint]] | None:
+    """Solve steep (-85..-55 deg) vertical-entry pick waypoints for tall bowls when -90 deg exceeds reach."""
+    px, py, pz = pick_xyz
+    min_pitch = float(bowl_cfg.get("min_pitch_deg", -55.0))
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.008))
+    min_wrist_z = max(float(pitched_cfg.get("min_wrist_z_m", 0.055)), bowl_rim_z + 0.045)
+    rim_hover = max(z_hover, bowl_rim_z + float(bowl_cfg.get("rim_hover_clearance_m", 0.025)))
+
+    cand_pitch = -85.0
+    while cand_pitch <= min_pitch + 1e-6:
+        grasp = _try_solve_ik_within_limits(
+            ik, (px, py, pz), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+        )
+        if grasp is not None:
+            pre_grasp = _try_solve_ik_within_limits(
+                ik, (px, py, rim_hover), open_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+            )
+            if pre_grasp is not None:
+                descend_wps = _build_vertical_z_steps(
+                    ik,
+                    px,
+                    py,
+                    rim_hover,
+                    pz,
+                    open_pct,
+                    0.0,
+                    cand_pitch,
+                    limits,
+                    step_m=z_step_m,
+                    min_wrist_z_m=min_wrist_z,
+                    final_label="DESCEND_TO_ITEM",
+                    mid_prefix="DESCEND_STEP",
+                    total_duration_s=0.95,
+                )
+                lift_wps = _build_vertical_z_steps(
+                    ik,
+                    px,
+                    py,
+                    pz,
+                    rim_hover,
+                    close_pct,
+                    0.0,
+                    cand_pitch,
+                    limits,
+                    step_m=z_step_m,
+                    min_wrist_z_m=min_wrist_z,
+                    final_label="LIFT_VERTICAL",
+                    mid_prefix="LIFT_VERTICAL_STEP",
+                    total_duration_s=0.85,
+                )
+                if descend_wps is not None and lift_wps is not None:
+                    lift_clear = _try_solve_ik_within_limits(
+                        ik, (px, py, max(transit_z, rim_hover)), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+                    ) or _try_solve_ik_within_limits(
+                        ik, (px, py, rim_hover), close_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+                    )
+                    if lift_clear is not None:
+                        approach_wps: list[Waypoint] = []
+                        app_clear = _try_solve_ik_within_limits(
+                            ik, (px, py, max(transit_z, rim_hover)), open_pct, 0.0, cand_pitch, limits, min_wrist_z_m=min_wrist_z
+                        )
+                        if app_clear is not None:
+                            approach_wps.append(Waypoint("APPROACH_CLEAR", app_clear, duration_s=1.0))
+                        return (
+                            round(cand_pitch, 1),
+                            [
+                                *approach_wps,
+                                Waypoint("PRE_GRASP", pre_grasp),
+                                *descend_wps,
+                                Waypoint(f"GRASP_{item_type.upper()}", grasp, duration_s=0.6),
+                                *lift_wps,
+                                Waypoint("LIFT_CLEAR", lift_clear, duration_s=0.9),
+                            ],
+                        )
+        cand_pitch += 5.0
+    return None
+
+
 def resolve_cup_safe_plan(
     ik: SO101Kinematics,
     pick_xyz: tuple[float, float, float],
@@ -868,9 +958,12 @@ def resolve_cup_safe_plan(
     joint_limits_deg: dict[str, tuple[float, float]] | None = None,
     cup_radius_m: float | None = None,
     cup_fence_xy: tuple[float, float] | None = None,
+    bowl_rim_z_m: float | None = None,
+    bowl_radius_m: float | None = None,
+    bowl_fence_xy: tuple[float, float] | None = None,
     enforce_fence: bool = True,
 ) -> SafePickDropPlan:
-    """Resolve collision-safe waypoints, using auto-pitch fallback when top-down reach runs out."""
+    """Resolve collision-safe waypoints, using auto-pitch fallback (or steep bowl rescue) when top-down reach runs out."""
     px, py, pz = pick_xyz
     pre_offset = float(workspace_cfg["pre_grasp_offset_m"])
     transit_z = float(workspace_cfg["transit_z_m"])
@@ -880,6 +973,14 @@ def resolve_cup_safe_plan(
         raise ValueError(
             f"Unsafe transit_z={transit_z:.3f}m; must clear cup_rim_z={cup_rim_z:.3f}m by >=2cm."
         )
+
+    bowl_cfg = workspace_cfg.get("bowl_picking") or {}
+    is_bowl_pick = bowl_rim_z_m is not None
+    if is_bowl_pick:
+        assert bowl_rim_z_m is not None
+        rim_hover_clear = float(bowl_cfg.get("rim_hover_clearance_m", 0.025))
+        rim_transit_clear = float(bowl_cfg.get("rim_transit_clearance_m", 0.035))
+        transit_z = max(transit_z, float(bowl_rim_z_m) + rim_transit_clear)
 
     profiles = workspace_cfg["gripper_profiles"]
     open_pct = float(profiles["open_pct"]) if open_pct_override is None else float(open_pct_override)
@@ -891,17 +992,21 @@ def resolve_cup_safe_plan(
     strict_two_angle = pitched_enabled and fallback_pitch is not None
     z_step_m = float(pitched_cfg.get("z_step_m", 0.008 if strict_two_angle else 0.0))
     limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
-    top_limits = limits if pitched_enabled else None
+    top_limits = limits if (pitched_enabled or is_bowl_pick) else None
 
     # 1. Try top-down (-90 deg) pick first
     pick_pitch_deg = -90.0
     effective_roll = wrist_roll_deg
-    z_hover = pz + pre_offset
+    z_hover = (
+        max(pz + pre_offset, float(bowl_rim_z_m) + float(bowl_cfg.get("rim_hover_clearance_m", 0.025)))
+        if is_bowl_pick
+        else pz + pre_offset
+    )
 
     pre_grasp = _try_solve_ik_within_limits(
         ik, (px, py, z_hover), open_pct, wrist_roll_deg, -90.0, top_limits
     )
-    if pre_grasp is None and not strict_two_angle:
+    if pre_grasp is None and not strict_two_angle and not is_bowl_pick:
         r_pick_off = math.hypot(px, py) - ik.shoulder_offset_x_m
         span = ik.upper_arm_m + ik.forearm_m - 0.002
         if abs(r_pick_off) < span:
@@ -937,13 +1042,19 @@ def resolve_cup_safe_plan(
 
     pick_stage: list[Waypoint] | None = None
     if pre_grasp is not None and descend_wps is not None and grasp is not None:
-        if strict_two_angle:
+        if strict_two_angle or is_bowl_pick:
             lift_clear = _try_solve_ik_within_limits(
                 ik, (px, py, transit_z), close_pct, wrist_roll_deg, -90.0, top_limits
             )
             if lift_clear is None:
-                min_safe_lift = max(z_hover, cup_rim_z + 0.022)
-                if min_safe_lift <= 0.105:
+                min_safe_lift = max(
+                    z_hover,
+                    cup_rim_z + 0.022,
+                    (float(bowl_rim_z_m) + float(bowl_cfg.get("rim_hover_clearance_m", 0.025)))
+                    if is_bowl_pick
+                    else 0.0,
+                )
+                if min_safe_lift <= max(0.105, z_hover + 0.005):
                     lift_clear = _try_solve_ik_within_limits(
                         ik, (px, py, min_safe_lift), close_pct, wrist_roll_deg, -90.0, top_limits
                     )
@@ -1026,26 +1137,50 @@ def resolve_cup_safe_plan(
                             Waypoint("LIFT_CLEAR", lc, duration_s=1.0),
                         ]
 
-    # 2. Auto-fallback to pitched (-20 deg two-angle or legacy sweep) if top-down failed
+    # 2. Auto-fallback: steep bowl rescue (-85..-55 deg) for tall bowls, or pitched (-20 deg) for flat mat
     if pick_stage is None:
-        if not pitched_enabled:
-            # Re-run strict top-down calls so callers/tests get exact diagnostic ValueErrors
-            ik.solve_topdown_ik(px, py, z_hover, gripper_pct=open_pct, wrist_roll_deg=wrist_roll_deg)
-            ik.solve_topdown_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=wrist_roll_deg)
-            ik.solve_topdown_ik(px, py, transit_z, gripper_pct=close_pct, wrist_roll_deg=wrist_roll_deg)
-            raise ValueError(f"Top-down pick target ({px:.3f}, {py:.3f}, {pz:.3f})m unreachable.")
-
-        pitched_res = _pitched_pick_waypoints(
-            ik, pick_xyz, transit_z, open_pct, close_pct, item_type, pitched_cfg, limits
-        )
-        if pitched_res is None:
-            fail_p = float(fallback_pitch if fallback_pitch is not None else pitched_cfg.get("min_pitch_deg", -25.0))
-            ik.solve_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=0.0, pitch_deg=fail_p)
-            raise ValueError(
-                f"Pick target ({px:.3f}, {py:.3f}, {pz:.3f})m exceeds pitched IK limits (pitch={fail_p:.0f}deg)."
+        if is_bowl_pick:
+            assert bowl_rim_z_m is not None
+            steep_res = _bowl_steep_pick_waypoints(
+                ik,
+                pick_xyz,
+                float(bowl_rim_z_m),
+                z_hover,
+                transit_z,
+                open_pct,
+                close_pct,
+                item_type,
+                pitched_cfg,
+                bowl_cfg,
+                limits,
             )
-        pick_pitch_deg, pick_stage = pitched_res
-        effective_roll = 0.0
+            if steep_res is None:
+                min_bp = float(bowl_cfg.get("min_pitch_deg", -55.0))
+                raise ValueError(
+                    f"Bowl target ({px:.3f}, {py:.3f}, {pz:.3f})m exceeds steep bowl IK reach "
+                    f"(rim={float(bowl_rim_z_m):.3f}m, pitch<={min_bp:.0f}deg)."
+                )
+            pick_pitch_deg, pick_stage = steep_res
+            effective_roll = 0.0
+        else:
+            if not pitched_enabled:
+                # Re-run strict top-down calls so callers/tests get exact diagnostic ValueErrors
+                ik.solve_topdown_ik(px, py, z_hover, gripper_pct=open_pct, wrist_roll_deg=wrist_roll_deg)
+                ik.solve_topdown_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=wrist_roll_deg)
+                ik.solve_topdown_ik(px, py, transit_z, gripper_pct=close_pct, wrist_roll_deg=wrist_roll_deg)
+                raise ValueError(f"Top-down pick target ({px:.3f}, {py:.3f}, {pz:.3f})m unreachable.")
+
+            pitched_res = _pitched_pick_waypoints(
+                ik, pick_xyz, transit_z, open_pct, close_pct, item_type, pitched_cfg, limits
+            )
+            if pitched_res is None:
+                fail_p = float(fallback_pitch if fallback_pitch is not None else pitched_cfg.get("min_pitch_deg", -25.0))
+                ik.solve_ik(px, py, pz, gripper_pct=open_pct, wrist_roll_deg=0.0, pitch_deg=fail_p)
+                raise ValueError(
+                    f"Pick target ({px:.3f}, {py:.3f}, {pz:.3f})m exceeds pitched IK limits (pitch={fail_p:.0f}deg)."
+                )
+            pick_pitch_deg, pick_stage = pitched_res
+            effective_roll = 0.0
 
     # 3. Cup drop stage (top-down when possible, pitched fallback if enabled and cup is far)
     cup_pitch_deg, cup_stage = _solve_cup_waypoints(
@@ -1067,12 +1202,18 @@ def resolve_cup_safe_plan(
     detour_applied = False
     min_clearance: float | None = None
     if enforce_fence:
-        from src.skills.cup_fence import enforce_cup_fence, resolve_cup_fence_spec
+        from src.skills.cup_fence import enforce_cup_fence, resolve_bowl_fence_spec, resolve_cup_fence_spec
 
         fence_xy = cup_fence_xy if cup_fence_xy is not None else (cup_xyz[0], cup_xyz[1])
         spec = resolve_cup_fence_spec(fence_xy, cup_rim_z, workspace_cfg, cup_radius_m=cup_radius_m)
-        if spec is not None:
-            fres = enforce_cup_fence(ik, full_wps, home_pose_deg, spec, limits)
+        bowl_spec = resolve_bowl_fence_spec(
+            bowl_fence_xy,
+            bowl_rim_z_m,
+            workspace_cfg,
+            bowl_radius_m=bowl_radius_m,
+        )
+        if spec is not None or bowl_spec is not None:
+            fres = enforce_cup_fence(ik, full_wps, home_pose_deg, spec, limits, bowl_spec=bowl_spec)
             full_wps = fres.waypoints
             detour_applied = fres.detour_applied
             min_clearance = fres.min_clearance_m
@@ -1100,9 +1241,12 @@ def build_cup_safe_waypoints(
     joint_limits_deg: dict[str, tuple[float, float]] | None = None,
     cup_radius_m: float | None = None,
     cup_fence_xy: tuple[float, float] | None = None,
+    bowl_rim_z_m: float | None = None,
+    bowl_radius_m: float | None = None,
+    bowl_fence_xy: tuple[float, float] | None = None,
     enforce_fence: bool = True,
 ) -> list[Waypoint]:
-    """Build a collision-safe pick-and-drop sequence that clears the cup rim."""
+    """Build a collision-safe pick-and-drop sequence that clears the cup (and optional bowl) rims."""
     return resolve_cup_safe_plan(
         ik=ik,
         pick_xyz=pick_xyz,
@@ -1116,5 +1260,8 @@ def build_cup_safe_waypoints(
         joint_limits_deg=joint_limits_deg,
         cup_radius_m=cup_radius_m,
         cup_fence_xy=cup_fence_xy,
+        bowl_rim_z_m=bowl_rim_z_m,
+        bowl_radius_m=bowl_radius_m,
+        bowl_fence_xy=bowl_fence_xy,
         enforce_fence=enforce_fence,
     ).waypoints

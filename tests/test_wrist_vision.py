@@ -545,3 +545,355 @@ def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp
     executed_labels = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "TRANSIT_OVER_CUP" not in executed_labels
     assert "RELEASE_IN_CUP" not in executed_labels
+
+
+def test_wrist_disabled_skips_wrist_camera_and_retries_on_tactile_miss() -> None:
+    from src.hardware.arm import GripResult
+
+    cfg_ws = _sample_wrist_cfg(enabled=False)
+    cfg_ws["wrist_servo"]["max_regrab_attempts"] = 1
+    kin = {
+        "base_height_m": 0.115,
+        "shoulder_offset_x_m": 0.030,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.095,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.32,
+        "min_z_m": 0.008,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.065,
+        "item_pick_z_m": {"sugar_cube": 0.012, "marshmallow": 0.015, "rigid_object": 0.012},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["rigid_object", "sugar_cube"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cams = MagicMock()
+    cams.capture_overhead.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpg"
+
+    initial_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[200, 0],
+                pick_box=[190, 0, 210, 20],
+                grasp_p1=[200, 0],
+                grasp_p2=[200, 15],
+                estimated_height_mm=16,
+                cup_point=[180, 120],
+            )
+        ],
+    )
+    brain = MagicMock()
+    brain.plan_task.return_value = initial_plan
+
+    arm = MagicMock()
+    arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    # Attempt 1 pick_lift fails post-lift torque check -> overhead reacquire -> Attempt 2 succeeds -> transit_home
+    arm.execute_waypoints.side_effect = [
+        None,
+        GripResult(contact_detected=False, final_pct=0.0, peak_load=90, peak_current_ma=50.0),
+        None,
+        GripResult(contact_detected=True, final_pct=14.0, peak_load=260, peak_current_ma=140.0),
+        None,
+    ]
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    assert orch._execute_plan(initial_plan, frame=None, request_text="marshmallow") is True
+    cams.capture_wrist.assert_not_called()
+    assert brain.plan_task.call_count == 1
+    assert arm.move_home.call_count == 1
+
+
+def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, caplog) -> None:
+    import logging
+    from src.hardware.arm import GripResult
+
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    ws = {"wrist_servo": cfg_ws["wrist_servo"]}
+    cams = MagicMock()
+    empty = _synth_wrist_frame(blob_uv=None)
+    held_img = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams.capture_wrist.side_effect = [empty, empty, held_img, held_img]
+
+    tactile_true = GripResult(
+        contact_detected=True,
+        final_pct=11.0,
+        peak_load=260,
+        peak_current_ma=140.0,
+        final_deg=-34.5,
+        final_load=255,
+        lag_ticks=22,
+        torque_limit=550,
+    )
+    tactile_false = GripResult(
+        contact_detected=False,
+        final_pct=0.0,
+        peak_load=95,
+        peak_current_ma=55.0,
+        final_deg=-44.0,
+        final_load=90,
+        lag_ticks=2,
+        torque_limit=550,
+    )
+
+    kin = {
+        "base_height_m": 0.115,
+        "shoulder_offset_x_m": 0.030,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.095,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.32,
+        "min_z_m": 0.008,
+    }
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {}},
+        calibration=MagicMock(),
+        brain=MagicMock(),
+        cameras=cams,
+        arm=MagicMock(),
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+
+    # 1) Default ('or'): empty wrist + tactile True -> held=True
+    held_or, _ = orch._check_pick_held(
+        tactile_true, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+    )
+    assert held_or is True
+
+    # 2) 'and': empty wrist + tactile True -> held=False and logs gripper angle & torque telemetry
+    ws["wrist_servo"]["grip_check_logic"] = "and"
+    with caplog.at_level(logging.WARNING):
+        held_and_1, _ = orch._check_pick_held(
+            tactile_true, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+        )
+    assert held_and_1 is False
+    assert "gripper=11.0%/-34.5deg" in caplog.text
+    assert "load=255" in caplog.text
+    assert "torque_lim=550" in caplog.text
+
+    # 3) 'and': occupied wrist + tactile False -> held=False
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        held_and_2, _ = orch._check_pick_held(
+            tactile_false, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+        )
+    assert held_and_2 is False
+    assert "gripper=0.0%/-44.0deg" in caplog.text
+    assert "load=90" in caplog.text
+
+    # 4) 'and': occupied wrist + tactile True -> held=True
+    held_and_3, _ = orch._check_pick_held(
+        tactile_true, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+    )
+    assert held_and_3 is True
+
+
+def test_detect_lens_cover_dark_flat_and_clear_frames() -> None:
+    from src.hardware.cameras import detect_lens_cover
+
+    rng = np.random.default_rng(7)
+    # 1) Dark lens cap with mild sensor noise + faint edge light leak
+    dark_cap = rng.integers(2, 12, size=(240, 320, 3), dtype=np.uint8)
+    dark_cap[:10, :, :] = 180
+    res_dark = detect_lens_cover(dark_cap, "overhead")
+    assert res_dark.covered is True
+    assert res_dark.reason == "dark_cap"
+
+    # 2) Frosted / uniform lens cover (brighter but featureless)
+    flat_cap = np.full((240, 320, 3), 125, dtype=np.uint8)
+    flat_cap += rng.integers(0, 4, size=(240, 320, 3), dtype=np.uint8)
+    res_flat = detect_lens_cover(flat_cap, "wrist")
+    assert res_flat.covered is True
+    assert res_flat.reason == "flat_cover"
+
+    # 3) Clear dark workspace mat with white ArUco / text patches
+    clear_mat = np.full((240, 320, 3), (25, 38, 22), dtype=np.uint8)
+    clear_mat[60:110, 80:130] = (240, 240, 240)
+    clear_mat[72:98, 92:118] = (15, 15, 15)
+    res_clear = detect_lens_cover(clear_mat, "overhead")
+    assert res_clear.covered is False
+    assert res_clear.reason == "ok"
+
+
+def test_check_startup_lens_covers_polls_speaks_and_skips(monkeypatch) -> None:
+    from src.main import check_startup_lens_covers
+
+    clear = np.full((240, 320, 3), (25, 38, 22), dtype=np.uint8)
+    clear[60:110, 80:130] = (240, 240, 240)
+    clear[72:98, 92:118] = (15, 15, 15)
+    dark = np.full((240, 320, 3), 4, dtype=np.uint8)
+
+    # 1) Covered overhead on first check -> speaks reminder -> uncovered on second check -> speaks clear
+    cams = MagicMock()
+    cams.capture_overhead.side_effect = [dark, clear]
+    cams.capture_wrist.side_effect = [clear, clear]
+    gk = MagicMock()
+    cfg = {
+        "workspace": {"wrist_servo": {"enabled": True}},
+        "cameras": {"lens_cover_check": {"enabled": True, "poll_interval_s": 0.2}},
+    }
+    assert check_startup_lens_covers(cfg, cams, gatekeeper=gk, sleep_fn=lambda _s: None) is True
+    assert cams.capture_overhead.call_count == 2
+    assert cams.capture_wrist.call_count == 2
+    assert gk.speak.call_count == 2
+    assert "overhead camera lens cover is still on" in gk.speak.call_args_list[0].args[0]
+    assert "clear" in gk.speak.call_args_list[1].args[0].lower()
+
+    # 2) wrist_servo.enabled=False skips wrist camera check
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = clear
+    cfg_no_wrist = {
+        "workspace": {"wrist_servo": {"enabled": False}},
+        "cameras": {"lens_cover_check": {"enabled": True}},
+    }
+    assert check_startup_lens_covers(cfg_no_wrist, cams2, sleep_fn=lambda _s: None) is True
+    cams2.capture_wrist.assert_not_called()
+
+    # 3) Ctrl+C during waiting skips cleanly and returns False
+    cams3 = MagicMock()
+    cams3.capture_overhead.return_value = dark
+    def _raise_kbi(_s: float) -> None:
+        raise KeyboardInterrupt
+
+    assert check_startup_lens_covers(cfg_no_wrist, cams3, sleep_fn=_raise_kbi) is False
+
+
+def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_path) -> None:
+    """Bowl picks skip PRE_GRASP wrist XY centering nudges while still verifying pocket at LIFT_CLEAR."""
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "bite_depth_m": 0.012,
+            "min_bowl_pick_z_m": 0.008,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "min_pitch_deg": -55.0,
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams = MagicMock()
+    cams.capture_wrist.return_value = held
+    arm = MagicMock()
+    arm.home_pose_deg = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm.execute_waypoints.return_value = None
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[70, 180],
+                pick_box=[62, 172, 78, 188],
+                grasp_p1=[70, 172],
+                grasp_p2=[70, 188],
+                estimated_height_mm=15,
+                cup_point=[220, 140],
+                cup_height_mm=78,
+                bowl_box=[5, 115, 135, 245],
+                bowl_rim_height_mm=85,
+                item_top_z_mm=60,
+            )
+        ],
+    )
+    assert orch._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is True
+    # Only 1 wrist capture (LIFT_CLEAR pocket check), zero PRE_GRASP wrist centering nudges
+    assert cams.capture_wrist.call_count == 1
+    assert not (tmp_path / "wrist_servo_debug.jpg").exists()
+    assert (tmp_path / "wrist_pocket_debug.jpg").exists()

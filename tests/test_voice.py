@@ -370,3 +370,4 @@ def test_orchestrator_skips_cup_verification_when_brain_verify_drops_false() -> 
     assert orch2.handle_request("put a marshmallow in the cup") is True
     assert any("all done" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
     assert not any("i'll pick up" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
+    orch2.arm.relax_at_home.assert_called_once_with()

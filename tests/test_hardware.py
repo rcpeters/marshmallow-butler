@@ -283,3 +283,179 @@ def test_pid_command_parser_and_eeprom_write_locking() -> None:
     assert (STS_REG_I_COEFF, 6) in writes
     assert (STS_REG_CW_DEAD, 1) in writes
     assert writes[-1] == (STS_REG_LOCK, 1)
+
+
+def test_post_lift_verify_gripper_hold_and_drop_detection(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from src.skills.ik_controller import Waypoint
+
+    monkeypatch.setattr("src.hardware.arm.time.sleep", lambda _s: None)
+    arm_cfg = {
+        "port": "/dev/null",
+        "id": "test",
+        "home_pose_deg": {
+            "shoulder_pan": 0.0,
+            "shoulder_lift": -35.0,
+            "elbow_flex": 75.0,
+            "wrist_flex": 40.0,
+            "wrist_roll": 0.0,
+            "gripper": 60.0,
+        },
+        "joint_limits_deg": {
+            "shoulder_pan": [-110.0, 110.0],
+            "shoulder_lift": [-95.0, 95.0],
+            "elbow_flex": [-100.0, 178.0],
+            "wrist_flex": [-100.0, 110.0],
+            "wrist_roll": [-150.0, 150.0],
+            "gripper": [0.0, 100.0],
+        },
+    }
+    cal = ArmCalibration(
+        robot_id="test",
+        joints={
+            "shoulder_pan": JointCalibration(1, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "shoulder_lift": JointCalibration(2, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "elbow_flex": JointCalibration(3, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "wrist_flex": JointCalibration(4, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "wrist_roll": JointCalibration(5, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "gripper": JointCalibration(6, zero_tick=1500, min_tick=1000, max_tick=2000),
+        },
+    )
+
+    arm = SafeSO101Arm(arm_cfg, dry_run=False)
+    arm._calibration = cal
+    arm._bus = MagicMock()
+
+    # 1) Passive confirmation at LIFT_CLEAR (lag >= 16 ticks, no extra squeeze needed)
+    arm._bus.read_position.return_value = 1170  # 17% vs held 12% -> lag = 50 ticks
+    arm._bus.read_load.return_value = 180
+    arm._bus.read_current_ma.return_value = 110.0
+    res_held = arm.verify_gripper_hold(held_pct=12.0, load_threshold=250, load_delta=40, torque_limit=550)
+    assert res_held.contact_detected is True
+    assert res_held.final_pct == pytest.approx(12.0)
+    assert res_held.final_deg == pytest.approx(cal.joints["gripper"].tick_to_deg(1170), abs=0.1)
+    assert res_held.final_load == 180
+    assert res_held.lag_ticks == 50
+    assert res_held.torque_limit == 550
+    arm._bus.write_position.assert_not_called()
+
+    # 2) Dropped during lift: close_gripper_until_contact closes freely to 0% -> contact_detected=False
+    last_written = {"tick": 1120}
+
+    def _write_pos(_mid: int, tick: int) -> None:
+        last_written["tick"] = tick
+
+    arm._bus.write_position.side_effect = _write_pos
+    arm._bus.read_all_positions.return_value = {j: 2048 for j in cal.joints} | {"gripper": 1120}
+    arm._bus.read_position.side_effect = lambda _mid: last_written["tick"]
+    arm._bus.read_load.side_effect = None
+    arm._bus.read_load.return_value = 90
+    arm._bus.read_current_ma.return_value = 50.0
+    res_empty = arm.verify_gripper_hold(held_pct=12.0, load_threshold=250, load_delta=40, torque_limit=550)
+    assert res_empty.contact_detected is False
+    assert res_empty.final_pct == pytest.approx(0.0)
+    assert res_empty.final_deg == pytest.approx(cal.joints["gripper"].tick_to_deg(1000), abs=0.1)
+    assert res_empty.final_load == 90
+    assert res_empty.torque_limit == 550
+
+    # 3) End-to-end execute_waypoints: GRASP hits mat load, LIFT_CLEAR re-check catches empty jaws
+    poses = {j: 0.0 for j in arm_cfg["home_pose_deg"]}
+    grasp_poses = {**poses, "gripper": 40.0}
+    lift_poses = {**poses, "gripper": 0.0}
+    wps = [
+        Waypoint("GRASP_MARSHMALLOW", grasp_poses, duration_s=0.4),
+        Waypoint("LIFT_CLEAR", lift_poses, duration_s=0.4),
+    ]
+    stage = {"idx": 0}
+    init_positions = [
+        {j: 2048 for j in cal.joints} | {"gripper": 1200},  # start of GRASP (20%)
+        {j: 2048 for j in cal.joints} | {"gripper": 1140},  # start of move_to_joints(LIFT_CLEAR)
+        {j: 2048 for j in cal.joints} | {"gripper": 1140},  # start of re-check close (14%)
+    ]
+
+    def _read_all_seq(_map: dict[str, int]) -> dict[str, int]:
+        pos = init_positions[min(stage["idx"], len(init_positions) - 1)]
+        stage["idx"] += 1
+        return pos
+
+    arm._bus.read_all_positions.side_effect = _read_all_seq
+    arm._bus.read_position.side_effect = lambda _mid: 1200 if stage["idx"] == 1 else last_written["tick"]
+    arm._bus.read_load.side_effect = lambda _mid: 260 if stage["idx"] == 1 else 90
+    final_res = arm.execute_waypoints(
+        wps,
+        contact_cfg={
+            "enabled": True,
+            "load_threshold": 250,
+            "load_delta": 40,
+            "torque_limit": 550,
+            "squeeze_extra_pct": 6.0,
+        },
+    )
+    assert final_res is not None
+    assert final_res.contact_detected is False
+    assert final_res.final_pct == pytest.approx(0.0)
+
+
+def test_relax_at_home_disables_torque_only_at_home_and_reenables_on_move(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr("src.hardware.arm.time.sleep", lambda _s: None)
+    home_pose = {
+        "shoulder_pan": -5.0,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 180.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm_cfg = {
+        "port": "/dev/null",
+        "id": "test",
+        "home_pose_deg": home_pose,
+        "joint_limits_deg": {
+            "shoulder_pan": [-110.0, 110.0],
+            "shoulder_lift": [-95.0, 95.0],
+            "elbow_flex": [-100.0, 181.0],
+            "wrist_flex": [-100.0, 110.0],
+            "wrist_roll": [-150.0, 150.0],
+            "gripper": [0.0, 100.0],
+        },
+    }
+    cal = ArmCalibration(
+        robot_id="test",
+        joints={
+            "shoulder_pan": JointCalibration(1, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "shoulder_lift": JointCalibration(2, zero_tick=2048, min_tick=512, max_tick=3584),
+            "elbow_flex": JointCalibration(3, zero_tick=2048, min_tick=512, max_tick=4095),
+            "wrist_flex": JointCalibration(4, zero_tick=2048, min_tick=512, max_tick=3584),
+            "wrist_roll": JointCalibration(5, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "gripper": JointCalibration(6, zero_tick=1500, min_tick=1000, max_tick=2000),
+        },
+    )
+    arm = SafeSO101Arm(arm_cfg, dry_run=False)
+    arm._calibration = cal
+    arm._bus = MagicMock()
+    arm._torque_enabled = True
+
+    home_ticks = joints_to_ticks(home_pose, cal)
+    arm._bus.read_all_positions.return_value = dict(home_ticks)
+
+    # 1) At home -> relax_at_home turns torque OFF
+    assert arm.relax_at_home() is True
+    assert arm._torque_enabled is False
+    arm._bus.set_torque.assert_called_once_with([1, 2, 3, 4, 5, 6], enabled=False)
+
+    # 2) Moving re-enables torque before writing positions
+    arm._bus.set_torque.reset_mock()
+    moved_pose = {**home_pose, "shoulder_lift": 5.0}
+    arm.move_to_joints(moved_pose, duration_s=0.2)
+    assert arm._torque_enabled is True
+    arm._bus.set_torque.assert_called_once_with([1, 2, 3, 4, 5, 6], enabled=True)
+
+    # 3) Away from home -> relax_at_home refuses to turn torque OFF
+    arm._bus.set_torque.reset_mock()
+    arm._bus.read_all_positions.return_value = joints_to_ticks(moved_pose, cal)
+    assert arm.relax_at_home() is False
+    assert arm._torque_enabled is True
+    arm._bus.set_torque.assert_not_called()

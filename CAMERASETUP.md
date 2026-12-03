@@ -32,7 +32,7 @@ Our height-parallax math in [src/skills/calibration.py](file:///c:/Users/info/Do
   - MJPG avoids saturating USB 2.0 hub bandwidth while keeping `4.5 cm` `DICT_4X4_50` markers and `15 mm` mini marshmallows sharp (`~1.5–2 px/mm`).
 - **Diffuse, glare-free lighting:**
   - Avoid harsh overhead spotlights that create glossy white reflections on printed ink, cups, or plastic toys.
-  - Matte paper (`WORKSPACE_PRINT.pdf`) + even room lighting preserves sharp contrast between white marshmallows, the **Green / Red / Pink `+X` zones** (and neutral grey `< 12 cm`, `> 42 cm`, and `-X` surround), and pure black-on-white ArUco markers.
+  - Matte paper (`WORKSPACE_PRINT.pdf`) + even room lighting preserves sharp contrast between white marshmallows, the dark green **`90` / `90/20` / `20` `+X` reach zones** (`#162619` / `#1d2d1f` / `#233224`, with `#462020` `< 12 cm`, `> 42 cm`, and `-X` out-of-bounds margins), and pure black-on-white ArUco markers.
 - **Keep marker borders clean & uncolored:**
   - Never crop away or tint the `0.6 cm` pure-white quiet zone printed around `ID 1–6` — OpenCV's grayscale `ArucoDetector` relies on maximum black-to-white luminance contrast for sub-pixel corner accuracy.
 - **Lock focus / exposure if supported:**

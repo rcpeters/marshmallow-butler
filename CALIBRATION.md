@@ -32,7 +32,7 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   This creates `data/WORKSPACE_PRINT.pdf` (`3x3 = 9` Landscape 8.5×11 sheets) with ArUco IDs `1–6` and labeled `10 cm × 30°` polar ticks.
 - [ ] **1.2 Print at `100%` (Actual Size — no "Fit to Page") and tape seams**
   - Verify the **`10.0 cm SCALE CHECK`** ruler on sheet `R3C2` measures **exact `10.0 cm`**.
-  - Tape outside the Green/Red/Pink zones (over the neutral grey margins) with matte tape so overhead/wrist cameras don't see glare.
+  - Tape outside the `90` / `90/20` / `20` reach zones (over the `#462020` out-of-bounds margins) with matte tape so overhead/wrist cameras don't see glare.
 - [ ] **1.3 Align SO-101 base footprint to `(0, 0)`**
   - Align the robot base onto the **1:1 CAD foot outline** with the **Motor 1 (`shoulder_pan`) horn** centered on `(0, 0)` and pointing `+X` along the `0deg` ray.
 - [ ] **1.4 Measure overhead camera lens position `(X, Y, Z)` in base frame**
@@ -248,7 +248,7 @@ Use these standalone checks anytime after moving the mat, bumping a camera, or a
   ```
 
 - [ ] **End-to-End Live CLI Pick & Wrist-Debug Review**
-  Test one pick in **Green/Red (`-90°`)** and one in **Pink (`-20°`)**:
+  Test one pick in the **`90` / `90/20` zones (`-90°`)** and one in the **`20` zone (`-20°`)**:
   ```bash
   printf "put a marshmallow in the cup\nquit\n" | docker compose run --rm -T robot-tools python3 -m src.main --mode cli
   ```

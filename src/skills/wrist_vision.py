@@ -149,7 +149,7 @@ def detect_target_in_wrist_frame(
     if ignore_dark:
         dist = np.where(lab[..., 0] < jaw_dark_l, 0.0, dist)
     if use_bright:
-        # In Cocoa Mode on a saturated Green/Red/Pink mat, suppress dark cast shadows, Red/Green edges,
+        # In Cocoa Mode on the dark-green/maroon mat, suppress dark cast shadows, zone/margin borders,
         # and highly saturated areas while still keeping mild jaw-shaded white marshmallows (L >= bg_l - 8).
         chroma_neutral = np.sqrt((lab[..., 1] - 128.0) ** 2 + (lab[..., 2] - 128.0) ** 2)
         bg_l = float(bg_lab[0])

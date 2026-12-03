@@ -697,13 +697,21 @@ def test_two_angle_90_or_20_cartesian_z_and_xyz_jog_cli(tmp_path) -> None:
     assert raw_pdf.startswith(b"%PDF-1.4")
     # Decompress streams to confirm polar tick text strings are present
     import re as _re, zlib as _zlib
-    streams = _re.findall(rb"stream\r?\n(.*?)\r?\nendstream", raw_pdf, flags=_re.S)
+    streams = [
+        raw_pdf[m.end() : m.end() + int(m.group(1))]
+        for m in _re.finditer(rb"/Length (\d+) >>\r?\nstream\r?\n", raw_pdf)
+    ]
+    assert streams
     text_blob = b"\n".join(_zlib.decompress(s) for s in streams).decode("latin1", errors="ignore")
     assert r"20cm: \(0.173,+0.100\)" in text_blob
     assert "+30deg" in text_blob
-    assert "GREEN: Full -90 Safe" in text_blob
-    assert "PINK: -20 Pitched Pick" in text_blob
-    assert "0.82 0.82 0.82 rg" in text_blob
+    assert "90 ZONE: Full -90 Safe" in text_blob
+    assert "90/20 ZONE: -90 Pick / -20 Cup Drop" in text_blob
+    assert "20 ZONE: -20 Pitched Pick" in text_blob
+    assert "0.086 0.149 0.098 rg" in text_blob
+    assert "0.114 0.176 0.122 rg" in text_blob
+    assert "0.137 0.196 0.141 rg" in text_blob
+    assert "0.275 0.125 0.125 rg" in text_blob
 
 
 def test_six_marker_barrel_distortion_auto_fit(tmp_path) -> None:
@@ -864,6 +872,31 @@ def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
         0.012 * math.cos(math.radians(-20.0)), abs=1e-4
     )
     assert t_out.pick_xyz[1] - t_out_base.pick_xyz[1] == pytest.approx(0.012, abs=1e-4)
+
+    # Pitched Z offset & tighter open_clearance_m apply only to -20 deg picks, leaving -90 deg picks untouched
+    cfg_pitched_clear = {
+        "kinematics": kin_two,
+        "workspace": {
+            **ws_two,
+            "gripper_profiles": {
+                **ws_two["gripper_profiles"],
+                "use_width_estimate": True,
+                "max_jaw_width_m": 0.1416,
+                "min_jaw_width_m": 0.0007,
+                "open_clearance_m": 0.024,
+            },
+            "pitched_reach": {
+                **pitched_cfg,
+                "pick_z_offset_m": 0.006,
+                "open_clearance_m": 0.016,
+            },
+        },
+    }
+    t_in_pc = compute_action_targets(cfg_pitched_clear, cal, inner)
+    t_out_pc = compute_action_targets(cfg_pitched_clear, cal, outer)
+    assert t_in_pc.pick_xyz[2] == pytest.approx(t_in_base.pick_xyz[2], abs=1e-6)
+    assert t_out_pc.pick_xyz[2] == pytest.approx(t_out_base.pick_xyz[2] + 0.006, abs=1e-6)
+    assert t_out_pc.open_pct < t_in_pc.open_pct
 
 
 def test_cup_fencing_link_fk_detours_and_refusal(tmp_path, monkeypatch) -> None:
@@ -1193,3 +1226,186 @@ def test_orchestrator_replans_alternate_pick_when_first_is_fenced(tmp_path, monk
     assert -85.0 <= plan_tall_inner.cup_pitch_deg <= -70.0
     assert plan_tall_inner.min_cup_clearance_m is not None
     assert plan_tall_inner.min_cup_clearance_m >= 0.0
+
+
+def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
+    """Tall bowl picks apply item_top_z parallax, vertical rim clearance, hollow-mouth fencing, and steep rescue without flat -20 fallback."""
+    from src.brain.gemini_hydrogen import PickDropAction
+    from src.skills.cup_fence import CupFenceViolation, resolve_bowl_fence_spec
+    from src.skills.pick_planner import compute_action_targets
+
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "cup_rim_z_m": 0.078,
+        "cup_drop_z_m": 0.092,
+        "transit_z_m": 0.115,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.050,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+            "drop_rim_clearance_m": 0.005,
+            "cam_rim_clearance_m": 0.015,
+            "upper_arm_radius_m": 0.022,
+            "forearm_radius_m": 0.022,
+            "gripper_closed_radius_m": 0.018,
+            "gripper_open_radius_m": 0.034,
+            "wrist_camera_along_m": 0.045,
+            "wrist_camera_up_m": 0.035,
+            "wrist_camera_radius_m": 0.032,
+            "spline_samples_per_segment": 24,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "min_bowl_radius_m": 0.040,
+            "max_bowl_radius_m": 0.120,
+            "wall_thickness_m": 0.004,
+            "bowl_margin_xy_m": 0.002,
+            "bowl_margin_z_m": 0.004,
+            "rim_clearance_m": 0.003,
+            "cam_rim_clearance_m": 0.006,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "bite_depth_m": 0.012,
+            "min_bowl_pick_z_m": 0.008,
+            "min_pitch_deg": -55.0,
+            "gripper_closed_radius_m": 0.014,
+            "gripper_open_radius_m": 0.018,
+        },
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cfg = {"kinematics": kin_cfg, "workspace": ws}
+
+    # 1. Centered marshmallow inside an 85mm tall bowl (top at 60mm -> z_pick=48mm, transit >= 120mm)
+    bowl_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[70, 180],
+        pick_box=[62, 172, 78, 188],
+        grasp_p1=[70, 172],
+        grasp_p2=[70, 188],
+        estimated_height_mm=15,
+        cup_point=[220, 140],
+        cup_height_mm=78,
+        bowl_box=[5, 115, 135, 245],
+        bowl_rim_height_mm=85,
+        item_top_z_mm=60,
+    )
+    t_bowl = compute_action_targets(cfg, cal, bowl_action, mode="cocoa")
+    assert t_bowl.is_bowl_pick is True
+    assert t_bowl.bowl_rim_z_m == pytest.approx(0.085, abs=1e-4)
+    assert t_bowl.item_top_z_m == pytest.approx(0.060, abs=1e-4)
+    assert t_bowl.pick_xyz[2] == pytest.approx(0.048, abs=1e-4)
+    assert t_bowl.transit_z_m >= 0.085 + 0.035 - 1e-6
+    assert t_bowl.bowl_fence_xy is not None
+    assert t_bowl.bowl_radius_m is not None
+    from src.skills.cup_fence import resolve_cup_fence_spec
+
+    cup_spec_cmp = resolve_cup_fence_spec(t_bowl.cup_fence_xy, t_bowl.cup_xyz[2], ws, cup_radius_m=t_bowl.cup_radius_m)
+    bowl_spec_cmp = resolve_bowl_fence_spec(t_bowl.bowl_fence_xy, t_bowl.bowl_rim_z_m, ws, bowl_radius_m=t_bowl.bowl_radius_m)
+    assert cup_spec_cmp is not None and bowl_spec_cmp is not None
+    assert (bowl_spec_cmp.fence_radius_m - t_bowl.bowl_radius_m) == pytest.approx(0.002, abs=1e-6)
+    assert (cup_spec_cmp.fence_radius_m - t_bowl.cup_radius_m) > (bowl_spec_cmp.fence_radius_m - t_bowl.bowl_radius_m)
+    assert bowl_spec_cmp.gripper_open_radius_m < cup_spec_cmp.gripper_open_radius_m
+
+    plan_bowl = resolve_cup_safe_plan(
+        ik,
+        t_bowl.pick_xyz,
+        t_bowl.cup_xyz,
+        "marshmallow",
+        {**ws, "cup_rim_z_m": t_bowl.cup_xyz[2], "cup_drop_z_m": t_bowl.cup_drop_z_m, "transit_z_m": t_bowl.transit_z_m},
+        home,
+        close_pct_override=t_bowl.close_pct,
+        open_pct_override=t_bowl.open_pct,
+        cup_radius_m=t_bowl.cup_radius_m,
+        cup_fence_xy=t_bowl.cup_fence_xy,
+        bowl_rim_z_m=t_bowl.bowl_rim_z_m,
+        bowl_radius_m=t_bowl.bowl_radius_m,
+        bowl_fence_xy=t_bowl.bowl_fence_xy,
+    )
+    assert -90.0 <= plan_bowl.pick_pitch_deg <= -80.0
+    pre_wp = next(w for w in plan_bowl.waypoints if w.label == "PRE_GRASP")
+    assert ik.solve_fk(pre_wp.joints_deg)[2] >= 0.085 + 0.025 - 1e-3
+
+    # 2. Treat tucked right against the inner bowl wall is rejected by the hollow-mouth bowl fence
+    wall_xyz = (t_bowl.bowl_fence_xy[0] + t_bowl.bowl_radius_m - 0.010, t_bowl.bowl_fence_xy[1], 0.040)
+    with pytest.raises(CupFenceViolation, match="bowl wall"):
+        resolve_cup_safe_plan(
+            ik,
+            wall_xyz,
+            t_bowl.cup_xyz,
+            "marshmallow",
+            {**ws, "cup_rim_z_m": t_bowl.cup_xyz[2], "cup_drop_z_m": t_bowl.cup_drop_z_m, "transit_z_m": t_bowl.transit_z_m},
+            home,
+            close_pct_override=t_bowl.close_pct,
+            open_pct_override=t_bowl.open_pct,
+            cup_radius_m=t_bowl.cup_radius_m,
+            cup_fence_xy=t_bowl.cup_fence_xy,
+            bowl_rim_z_m=t_bowl.bowl_rim_z_m,
+            bowl_radius_m=t_bowl.bowl_radius_m,
+            bowl_fence_xy=t_bowl.bowl_fence_xy,
+        )
+
+    # 3. Slightly farther tall bowl uses steep rescue (-85..-55 deg), never flat -20 deg
+    plan_steep = resolve_cup_safe_plan(
+        ik,
+        (0.245, 0.0, 0.055),
+        (0.18, -0.16, 0.078),
+        "marshmallow",
+        {**ws, "cup_rim_z_m": 0.078, "cup_drop_z_m": 0.092, "transit_z_m": 0.130},
+        home,
+        bowl_rim_z_m=0.095,
+        bowl_radius_m=0.070,
+        bowl_fence_xy=(0.245, 0.0),
+    )
+    assert -85.0 <= plan_steep.pick_pitch_deg <= -55.0
+
+    # 4. Far outer bowl (r=0.36m) refuses flat -20 deg with an explicit Bowl target error
+    with pytest.raises(ValueError, match="Bowl target"):
+        resolve_cup_safe_plan(
+            ik,
+            (0.36, 0.0, 0.045),
+            (0.18, -0.16, 0.078),
+            "marshmallow",
+            {**ws, "cup_rim_z_m": 0.078, "cup_drop_z_m": 0.092, "transit_z_m": 0.130},
+            home,
+            bowl_rim_z_m=0.095,
+            bowl_radius_m=0.070,
+            bowl_fence_xy=(0.36, 0.0),
+        )
+    assert resolve_bowl_fence_spec(None, None, ws) is None

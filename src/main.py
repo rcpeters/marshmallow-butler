@@ -7,6 +7,7 @@ from dataclasses import replace
 import logging
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,7 +16,7 @@ import cv2
 from src.brain.gemini_hydrogen import GeminiHydrogenBrain, PickDropAction, PlanResponse
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
-from src.hardware.cameras import DualCameraRig
+from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
 from src.skills.calibration import MatCalibration
 from src.skills.cup_fence import CupFenceViolation, check_joint_segment_cup_fence, resolve_cup_fence_spec
 from src.skills.ik_controller import (
@@ -272,6 +273,8 @@ class DrinkAssistantOrchestrator:
             t_new.width_m * 1000.0,
             self.calibration.image_width,
             self.calibration.image_height,
+            calibration=self.calibration,
+            targets=t_new,
         )
         save_debug_overlay(annotated)
         effective_ws = {
@@ -294,6 +297,9 @@ class DrinkAssistantOrchestrator:
                 joint_limits_deg=joint_limits,
                 cup_radius_m=t_new.cup_radius_m,
                 cup_fence_xy=t_new.cup_fence_xy,
+                bowl_rim_z_m=t_new.bowl_rim_z_m,
+                bowl_radius_m=t_new.bowl_radius_m,
+                bowl_fence_xy=t_new.bowl_fence_xy,
             )
         except ValueError as exc:
             logger.warning("Overhead retry target out of IK reach: %s", exc)
@@ -306,6 +312,104 @@ class DrinkAssistantOrchestrator:
         )
         return new_plan, (picked, t_planned, plan_res.waypoints)
 
+    @staticmethod
+    def _format_grip_debug(grip_res: Any) -> str:
+        """Format gripper openness, angle, load/torque, lag, and current telemetry for logs."""
+        if grip_res is None:
+            return "grip=none"
+        final_pct = getattr(grip_res, "final_pct", None)
+        final_deg = getattr(grip_res, "final_deg", None)
+        final_load = getattr(grip_res, "final_load", None)
+        peak_load = getattr(grip_res, "peak_load", None)
+        lag_ticks = getattr(grip_res, "lag_ticks", None)
+        torque_limit = getattr(grip_res, "torque_limit", None)
+        peak_ma = getattr(grip_res, "peak_current_ma", None)
+        contact = getattr(grip_res, "contact_detected", None)
+        pct_str = f"{final_pct:.1f}%" if isinstance(final_pct, (int, float)) else "n/a"
+        deg_str = f"{final_deg:.1f}deg" if isinstance(final_deg, (int, float)) else "n/a"
+        load_str = str(final_load) if final_load is not None else "n/a"
+        peak_str = str(peak_load) if peak_load is not None else "n/a"
+        tlim_str = str(torque_limit) if torque_limit is not None else "n/a"
+        lag_str = f"{lag_ticks:+d}t" if lag_ticks is not None else "n/a"
+        ma_str = f"{peak_ma:.0f}mA" if isinstance(peak_ma, (int, float)) else "n/a"
+        return (
+            f"contact={contact}, gripper={pct_str}/{deg_str}, "
+            f"load={load_str}, peak_load={peak_str}, torque_lim={tlim_str}, lag={lag_str}, peak={ma_str}"
+        )
+
+    def _resolve_grip_check_logic(self) -> Literal["and", "or"]:
+        """Resolve combined wrist-pocket + tactile hold check logic ('or' default, or 'and')."""
+        scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
+        raw = str(scfg.get("grip_check_logic", "or")).strip().lower()
+        if raw in {"and", "or"}:
+            return raw  # type: ignore[return-value]
+        logger.warning("Unknown wrist_servo.grip_check_logic=%r; defaulting to 'or'.", raw)
+        return "or"
+
+    def _check_pick_held(
+        self,
+        grip_res: Any,
+        open_frame: Any,
+        *,
+        use_wrist_pocket: bool,
+        use_tactile: bool,
+        debug_dir: Path,
+    ) -> tuple[bool, float | None]:
+        """Check whether the gripped object is held using wrist vision and/or post-lift torque."""
+        tactile_held = bool(grip_res and grip_res.contact_detected)
+        grip_dbg = self._format_grip_debug(grip_res)
+        if not use_wrist_pocket:
+            if not use_tactile:
+                return True, None
+            if not tactile_held:
+                logger.warning("Grip check EMPTY (tactile_only, %s).", grip_dbg)
+            return tactile_held, None
+
+        try:
+            closed_frame = self.cameras.capture_wrist()
+        except Exception as exc:
+            logger.debug("Wrist pocket check skipped (%s)", exc)
+            if use_tactile:
+                if not tactile_held:
+                    logger.warning("Grip check EMPTY (wrist_skipped->tactile, %s).", grip_dbg)
+                return tactile_held, None
+            return True, None
+
+        chk, vis_chk = check_pocket_occupied(
+            closed_frame,
+            self.cfg,
+            reference_open_bgr=open_frame,
+            prefer_bright=(self.mode == "cocoa"),
+        )
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
+
+        if use_tactile:
+            logic = self._resolve_grip_check_logic()
+            held = bool(chk.occupied and tactile_held) if logic == "and" else bool(chk.occupied or tactile_held)
+            mode_tag = logic
+        else:
+            held = bool(chk.occupied)
+            mode_tag = "wrist_only"
+
+        if held:
+            logger.info(
+                "Grip check OK (mode=%s, pocket=%s fill=%.2f, %s).",
+                mode_tag,
+                chk.occupied,
+                chk.fill_ratio,
+                grip_dbg,
+            )
+        else:
+            logger.warning(
+                "Grip check EMPTY (mode=%s, pocket=%s fill=%.2f, %s).",
+                mode_tag,
+                chk.occupied,
+                chk.fill_ratio,
+                grip_dbg,
+            )
+        return held, chk.fill_ratio
+
     def _execute_action_with_wrist(
         self,
         action: PickDropAction,
@@ -314,13 +418,13 @@ class DrinkAssistantOrchestrator:
         contact_cfg: dict[str, Any],
         request_text: str = "",
     ) -> bool:
-        """Execute one pick-and-drop sequence with optional local wrist centering and pocket verification."""
+        """Execute one pick-and-drop sequence with optional wrist centering and post-lift hold/pocket checks."""
         ws = self.cfg["workspace"]
         scfg = ws.get("wrist_servo") or {}
+        wrist_enabled = bool(scfg.get("enabled", False))
         action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
-        if not scfg.get("enabled", False):
-            self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
-            return True
+        use_wrist_pocket = wrist_enabled and bool(scfg.get("verify_pocket", True))
+        use_tactile = bool(action_contact and action_contact.get("enabled", False))
 
         to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
         if not pick_lift or not transit_home:
@@ -329,16 +433,24 @@ class DrinkAssistantOrchestrator:
 
         p20 = scfg.get("pitched_20")
         has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-        run_nudge = (t.pick_pitch_deg <= -89.9) or has_pitched_servo
+        run_nudge = wrist_enabled and (not t.is_bowl_pick) and ((t.pick_pitch_deg <= -89.9) or has_pitched_servo)
         self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
         if run_nudge:
             t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
         else:
-            logger.info(
-                "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): pitched_20 wrist servo disabled; checking pocket at upright LIFT_CLEAR.",
-                t.pick_pitch_deg,
-                t.cup_pitch_deg,
-            )
+            if wrist_enabled:
+                if t.is_bowl_pick:
+                    logger.info(
+                        "Bowl pick (pitch=%.1fdeg, rim=%.3fm): skipping wrist XY centering nudge; checking pocket at LIFT_CLEAR.",
+                        t.pick_pitch_deg,
+                        t.bowl_rim_z_m or 0.0,
+                    )
+                else:
+                    logger.info(
+                        "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): pitched_20 wrist servo disabled; checking pocket at upright LIFT_CLEAR.",
+                        t.pick_pitch_deg,
+                        t.cup_pitch_deg,
+                    )
             t_cur, rebuilt, open_frame = t, waypoints, None
 
         _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
@@ -346,38 +458,37 @@ class DrinkAssistantOrchestrator:
 
         max_regrabs = int(scfg.get("max_regrab_attempts", 1))
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
-        debug_dir.mkdir(parents=True, exist_ok=True)
         reacquired = False
         held = True
-        if scfg.get("verify_pocket", True) and max_regrabs > 0:
+        if (use_wrist_pocket or use_tactile) and max_regrabs > 0:
             held = False
             for attempt in range(max_regrabs):
-                try:
-                    closed_frame = self.cameras.capture_wrist()
-                except Exception as exc:
-                    logger.debug("Wrist pocket check skipped (%s)", exc)
-                    held = True
-                    break
-                chk, vis_chk = check_pocket_occupied(
-                    closed_frame,
-                    self.cfg,
-                    reference_open_bgr=open_frame,
-                    prefer_bright=(self.mode == "cocoa"),
+                held, fill_ratio = self._check_pick_held(
+                    grip_res,
+                    open_frame,
+                    use_wrist_pocket=use_wrist_pocket,
+                    use_tactile=use_tactile,
+                    debug_dir=debug_dir,
                 )
-                cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
-
-                tactile_held = bool(grip_res and grip_res.contact_detected)
-                if chk.occupied or tactile_held:
-                    logger.info("Wrist pocket check OK (fill=%.2f, tactile=%s).", chk.fill_ratio, tactile_held)
-                    held = True
+                if held:
                     break
 
-                logger.warning(
-                    "Wrist check: jaws appear empty (fill=%.2f, retry %d/%d); re-acquiring target.",
-                    chk.fill_ratio,
-                    attempt + 1,
-                    max_regrabs,
-                )
+                grip_dbg = self._format_grip_debug(grip_res)
+                if fill_ratio is not None:
+                    logger.warning(
+                        "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); re-acquiring target.",
+                        fill_ratio,
+                        grip_dbg,
+                        attempt + 1,
+                        max_regrabs,
+                    )
+                else:
+                    logger.warning(
+                        "Post-lift torque check: jaws appear empty (%s, retry %d/%d); re-acquiring target.",
+                        grip_dbg,
+                        attempt + 1,
+                        max_regrabs,
+                    )
                 reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
                 if reacq is not None:
                     new_plan, resolved_new = reacq
@@ -390,9 +501,10 @@ class DrinkAssistantOrchestrator:
                     reacquired = True
                     action, t_cur, rebuilt = resolved_new
                     action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
+                    use_tactile = bool(action_contact and action_contact.get("enabled", False))
                     p20 = scfg.get("pitched_20")
                     has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-                    run_nudge = (t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo
+                    run_nudge = wrist_enabled and (not t_cur.is_bowl_pick) and ((t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo)
                     to_pre, _, _ = self._split_action_waypoints(rebuilt)
                     self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
                     if run_nudge:
@@ -412,37 +524,37 @@ class DrinkAssistantOrchestrator:
                 held = True
 
             if reacquired and not held:
-                try:
-                    final_closed = self.cameras.capture_wrist()
-                except Exception:
-                    held = True
-                else:
-                    chk2, vis_chk2 = check_pocket_occupied(
-                        final_closed,
-                        self.cfg,
-                        reference_open_bgr=open_frame,
-                        prefer_bright=(self.mode == "cocoa"),
-                    )
-                    cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk2)
-                    tactile_held = bool(grip_res and grip_res.contact_detected)
-                    held = bool(chk2.occupied or tactile_held)
-                    if held:
-                        logger.info("Retry wrist pocket check OK (fill=%.2f, tactile=%s).", chk2.fill_ratio, tactile_held)
+                held, fill_ratio = self._check_pick_held(
+                    grip_res,
+                    open_frame,
+                    use_wrist_pocket=use_wrist_pocket,
+                    use_tactile=use_tactile,
+                    debug_dir=debug_dir,
+                )
+                if not held:
+                    grip_dbg = self._format_grip_debug(grip_res)
+                    if fill_ratio is not None:
+                        logger.warning(
+                            "Retry grip check still empty (fill=%.2f, %s); aborting cup drop and returning home.",
+                            fill_ratio,
+                            grip_dbg,
+                        )
                     else:
                         logger.warning(
-                            "Retry wrist check still empty (fill=%.2f); aborting cup drop and returning home.",
-                            chk2.fill_ratio,
+                            "Retry post-lift torque check still empty (%s); aborting cup drop and returning home.",
+                            grip_dbg,
                         )
-                        self.arm.move_home()
-                        self._speak(
-                            f"Sorry, I couldn't get a clean grip on that {action.item_type} on the retry."
-                        )
-                        return False
+                    self.arm.move_home()
+                    self._speak(
+                        f"Sorry, I couldn't get a clean grip on that {action.item_type} on the retry."
+                    )
+                    return False
 
-        if grip_res is not None:
+        final_pct = getattr(grip_res, "final_pct", None)
+        if isinstance(final_pct, (int, float)):
             for wp in transit_home:
                 if wp.label.startswith(("TRANSIT_OVER_CUP", "DESCEND_TO_CUP", "CUP_DETOUR")):
-                    wp.joints_deg["gripper"] = grip_res.final_pct
+                    wp.joints_deg["gripper"] = float(final_pct)
         self.arm.execute_waypoints(transit_home, contact_cfg=action_contact)
         return True
 
@@ -528,9 +640,16 @@ class DrinkAssistantOrchestrator:
                     break
 
                 t = compute_action_targets(self.cfg, self.calibration, cand_action, mode=self.mode)
+                bowl_log = (
+                    f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
+                    f"top={(t.item_top_z_m or 0.0) * 1000.0:.0f}mm "
+                    f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
+                    if t.is_bowl_pick
+                    else ""
+                )
                 logger.info(
                     "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
-                    "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%% | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
+                    "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%%%s | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
                     idx,
                     len(plan.actions),
                     self.mode,
@@ -545,6 +664,7 @@ class DrinkAssistantOrchestrator:
                     t.wrist_roll_deg,
                     t.open_pct,
                     t.close_pct,
+                    bowl_log,
                     t.cup_px[0],
                     t.cup_px[1],
                     t.gnd_cup_xy[0],
@@ -589,15 +709,25 @@ class DrinkAssistantOrchestrator:
                             joint_limits_deg=joint_limits,
                             cup_radius_m=t.cup_radius_m,
                             cup_fence_xy=t.cup_fence_xy,
+                            bowl_rim_z_m=t.bowl_rim_z_m,
+                            bowl_radius_m=t.bowl_radius_m,
+                            bowl_fence_xy=t.bowl_fence_xy,
                         )
                     except CupFenceViolation as exc:
-                        logger.warning("Target blocked by cup fence: %s", exc)
+                        logger.warning("Target blocked by safety fence: %s", exc)
                         reject_tag = "FENCE"
-                        reject_reason = "too close to the cup safety fence"
-                        speak_msg = (
-                            "That treat is tucked right against the cup safety fence. "
-                            "Could you nudge it a couple centimeters away from the cup?"
-                        )
+                        if "bowl" in str(exc).lower():
+                            reject_reason = "too close to the bowl wall/rim"
+                            speak_msg = (
+                                "That treat is tucked right against the inside wall of the bowl. "
+                                "Could you nudge the bowl or leave one near the center?"
+                            )
+                        else:
+                            reject_reason = "too close to the cup safety fence"
+                            speak_msg = (
+                                "That treat is tucked right against the cup safety fence. "
+                                "Could you nudge it a couple centimeters away from the cup?"
+                            )
                     except ValueError as exc:
                         logger.warning("Target out of safe IK reach: %s", exc)
                         reject_tag = "REACH"
@@ -607,6 +737,12 @@ class DrinkAssistantOrchestrator:
                             speak_msg = (
                                 "The cup looks slightly out of reach at that angle and height. "
                                 "Could you slide the cup a touch into range?"
+                            )
+                        elif "Bowl target" in str(exc):
+                            reject_reason = "bowl target is too tall or far for steep vertical reach"
+                            speak_msg = (
+                                "The bowl looks a bit too tall or far for a straight reach. "
+                                "Could you slide the bowl a touch closer?"
                             )
                         else:
                             reject_reason = "outside safe arm IK reach"
@@ -738,6 +874,13 @@ class DrinkAssistantOrchestrator:
 
     def handle_request(self, request_text: str, pre_speak: str = "") -> bool:
         """Run one complete on-demand plan -> execute -> verify cycle for a request."""
+        try:
+            return self._handle_request_inner(request_text, pre_speak=pre_speak)
+        finally:
+            if hasattr(self.arm, "relax_at_home"):
+                self.arm.relax_at_home()
+
+    def _handle_request_inner(self, request_text: str, pre_speak: str = "") -> bool:
         pre_thread: threading.Thread | None = None
         if pre_speak and self.gatekeeper is not None:
             gk = self.gatekeeper
@@ -931,6 +1074,76 @@ def run_voice_loop(
         stop_event.set()
 
 
+def check_startup_lens_covers(
+    cfg: dict[str, Any],
+    cameras: DualCameraRig,
+    gatekeeper: VoiceGatekeeper | None = None,
+    *,
+    sleep_fn: Any = time.sleep,
+) -> bool:
+    """Check overhead (and enabled wrist) cameras at startup and wait if any lens cover is on.
+
+    Returns True when checked cameras are clear (or check disabled), or False if skipped via Ctrl+C.
+    """
+    cover_cfg = (cfg.get("cameras") or {}).get("lens_cover_check") or {}
+    if not bool(cover_cfg.get("enabled", True)):
+        return True
+
+    wrist_enabled = bool(((cfg.get("workspace") or {}).get("wrist_servo") or {}).get("enabled", False))
+    targets = ["overhead", "wrist"] if wrist_enabled else ["overhead"]
+    poll_s = max(0.2, float(cover_cfg.get("poll_interval_s", 2.0)))
+    reminder_every_s = max(poll_s, float(cover_cfg.get("reminder_interval_s", 15.0)))
+
+    warned = False
+    last_spoken_t = 0.0
+    try:
+        while True:
+            covered: list[LensCoverCheckResult] = []
+            for cam_name in targets:
+                try:
+                    frame = (
+                        cameras.capture_overhead()
+                        if cam_name == "overhead"
+                        else cameras.capture_wrist()
+                    )
+                except Exception as exc:
+                    logger.warning("Startup camera check skipped for %s (%s)", cam_name, exc)
+                    continue
+                res = detect_lens_cover(frame, cam_name, cover_cfg)
+                if res.covered:
+                    covered.append(res)
+
+            if not covered:
+                if warned:
+                    clear_msg = "Thank you, all camera lenses are clear."
+                    print(f"[ROBOT] {clear_msg}")
+                    if gatekeeper is not None:
+                        gatekeeper.speak(clear_msg)
+                return True
+
+            names = " and ".join(r.camera_name for r in covered)
+            noun = "lens cover is" if len(covered) == 1 else "lens covers are"
+            stats = "; ".join(
+                f"{r.camera_name}={r.reason}(mean={r.mean_luma:.1f}, std={r.std_luma:.1f}, "
+                f"range={r.dynamic_range:.1f}, lap={r.laplacian_var:.1f})"
+                for r in covered
+            )
+            logger.warning("Startup lens-cover check detected blocked camera(s): %s", stats)
+            now = time.monotonic()
+            if not warned or (now - last_spoken_t) >= reminder_every_s:
+                msg = f"Pardon me, it looks like the {names} camera {noun} still on. Please remove it so I can see."
+                print(f"[CAMERA CHECK] {msg} (Waiting... press Ctrl+C to skip.)")
+                if gatekeeper is not None:
+                    gatekeeper.speak(msg)
+                last_spoken_t = now
+            warned = True
+            sleep_fn(poll_s)
+    except KeyboardInterrupt:
+        logger.warning("Startup camera lens-cover check skipped via Ctrl+C; continuing.")
+        print("\n[CAMERA CHECK] Skipped; continuing startup.")
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SO-101 + VENTUNO Q Marshmallow Butler & Toy Manipulator")
     parser.add_argument("--config", default="config/hardware.yaml")
@@ -940,11 +1153,31 @@ def main() -> None:
     parser.add_argument("--stdin", action="store_true", help="In voice mode, read transcripts from stdin instead of mic/Whisper ASR.")
     parser.add_argument("--dry-run", action="store_true", help="Plan and solve IK without moving hardware.")
     parser.add_argument("--no-verify", action="store_true", help="Skip post-drop Gemini verification.")
+    parser.add_argument(
+        "--no-wrist-servo",
+        action="store_true",
+        help="Disable wrist-camera visual centering and pocket checks (rely on overhead + post-lift torque).",
+    )
+    parser.add_argument(
+        "--grip-check-logic",
+        choices=["and", "or"],
+        default=None,
+        help="Override combined wrist-pocket + tactile hold check logic ('or' or 'and').",
+    )
+    parser.add_argument(
+        "--skip-camera-check",
+        action="store_true",
+        help="Skip startup camera lens-cover check.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
     cfg = load_hardware_config(args.config)
+    if args.no_wrist_servo:
+        cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["enabled"] = False
+    if args.grip_check_logic is not None:
+        cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["grip_check_logic"] = args.grip_check_logic
     calibration = MatCalibration.load(args.calibration)
     brain_cfg = cfg["brain"]
     brain = GeminiHydrogenBrain(
@@ -963,6 +1196,9 @@ def main() -> None:
 
     with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
         arm.move_home()
+        if not args.dry_run and not args.skip_camera_check:
+            check_startup_lens_covers(cfg, cameras, gatekeeper=gatekeeper)
+        arm.relax_at_home()
         orchestrator = DrinkAssistantOrchestrator(
             cfg=cfg,
             calibration=calibration,

@@ -73,6 +73,8 @@ workspace:
     max_grip_pocket_inset_m: 0.018 # Cap radial pocket extension for extra-wide items
     fixed_jaw_clearance_m: 0.012  # Shift -20 deg picks +12mm CCW (+Y_grip) so non-moving left jaw clears item
     max_fixed_jaw_clearance_m: 0.016
+    pick_z_offset_m: 0.006        # Raise -20 deg picks +6mm so lower TPU jaw clears the mat instead of dragging
+    open_clearance_m: 0.016       # Tighter jaw opening clearance at -20 deg (vs 24mm top-down) to limit downward jaw swing
 
   # Height targets in SO-101 base frame (meters, z=0 is tabletop mat surface)
   pre_grasp_offset_m: 0.052   # 0.003 + 0.052 = 0.055m hover matching calibrate_wrist -90 deg
@@ -108,6 +110,26 @@ workspace:
     wrist_camera_up_m: 0.035
     wrist_camera_radius_m: 0.032
     spline_samples_per_segment: 24
+
+  # Tall supply-bowl picking (vertical rim clearance, steep -90..-55 deg rescue, & tight near-dead-on rim fence)
+  bowl_picking:
+    fence_enabled: true
+    default_bowl_rim_z_m: 0.080
+    default_bowl_radius_m: 0.065
+    min_bowl_radius_m: 0.040
+    max_bowl_radius_m: 0.120
+    wall_thickness_m: 0.004     # Tight physical wall thickness (4mm) for hollow-mouth entry
+    bowl_margin_xy_m: 0.002     # Tight near-dead-on outer rim margin (2mm vs wide cup margin)
+    bowl_margin_z_m: 0.004      # Tight rim height margin (4mm) during approach/transit
+    rim_clearance_m: 0.003      # Tight vertical rim clearance (3mm) inside bowl mouth
+    cam_rim_clearance_m: 0.006  # Tight dorsal camera rim clearance (6mm)
+    rim_hover_clearance_m: 0.025
+    rim_transit_clearance_m: 0.035
+    bite_depth_m: 0.012         # Target z_pick = item_top_z - 12mm inside the bowl
+    min_bowl_pick_z_m: 0.008    # Floor guard above mat/bowl base
+    min_pitch_deg: -55.0        # Steep pitch rescue limit (refuse flat -20 deg to avoid hitting bowl walls)
+    gripper_closed_radius_m: 0.014
+    gripper_open_radius_m: 0.018
 
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:
@@ -156,19 +178,20 @@ workspace:
 
   # Local OpenCV wrist-camera visual centering & closed-jaw grip check
   wrist_servo:
-    enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` (dot=-0.05)
-    pinch_uv: [310, 138]      # Closed-tip [265,138] shifted +45px (~12mm) toward moving jaw so fixed jaw clears
+    enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` at (0.200, 0) (dot=-0.05)
+    pinch_uv: [311, 155]      # Closed-tip [266,155] shifted +45px (~12mm) toward moving jaw so fixed jaw clears
     pocket_uv: [262, 315]     # Tight closed jaw-tip pinch center in 640x480 wrist view
     pocket_half_size_px: [28, 28]
     roi_radius_px: [110, 95]
-    mm_per_px: 0.2656         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`
-    u_axis_to_grip: [0.032, -0.898]
-    v_axis_to_grip: [-1.101, 0.011]
+    mm_per_px: 0.2648         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`
+    u_axis_to_grip: [-0.007, -0.926]
+    v_axis_to_grip: [-1.072, 0.06]
     max_nudge_passes: 2       # Closed-loop confirmation trim after initial PRE_GRASP nudge
     min_correction_m: 0.001
     max_correction_m: 0.022
     verify_pocket: true
     pocket_fill_threshold: 0.14
+    grip_check_logic: "or"    # Combined wrist-pocket + post-lift torque check when both enabled: "or" (default) or "and"
     max_regrab_attempts: 1
     debug_dir: "data"
     # -20 deg wrist servo disabled: low -20 camera sees jaw shadow (L~133) + Coral Red seam at v~450,
@@ -198,6 +221,14 @@ cameras:
     fps: 303
     fourcc: "MJPG"
     warmup_frames: 5
+  lens_cover_check:
+    enabled: true
+    poll_interval_s: 2.0
+    max_dark_mean: 20.0
+    max_dark_range: 35.0
+    max_flat_std: 7.5
+    max_flat_range: 26.0
+    max_flat_lap_var: 15.0
 
 aruco:
   dictionary: "DICT_4X4_50"
@@ -206,8 +237,8 @@ aruco:
   corner_markers:
     1: [0.040,  0.300]   # Near-left (just outside x~0 edge)
     2: [0.040, -0.300]   # Near-right (just outside x~0 edge)
-    3: [0.400,  0.220]   # Far-left (outside pink/red reach)
-    4: [0.400, -0.220]   # Far-right (outside pink/red reach)
+    3: [0.400,  0.220]   # Far-left (outside blue/red reach)
+    4: [0.400, -0.220]   # Far-right (outside blue/red reach)
     5: [0.260,  0.340]   # Mid-left outer border
     6: [0.260, -0.340]   # Mid-right outer border
     

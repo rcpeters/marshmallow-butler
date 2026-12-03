@@ -11,6 +11,77 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class LensCoverCheckResult:
+    """Image-statistics check indicating whether a camera lens cover appears to be on."""
+
+    camera_name: str
+    covered: bool
+    mean_luma: float
+    std_luma: float
+    dynamic_range: float
+    laplacian_var: float
+    reason: str
+
+
+def detect_lens_cover(
+    frame_bgr: np.ndarray,
+    camera_name: str = "camera",
+    cfg: dict[str, Any] | None = None,
+) -> LensCoverCheckResult:
+    """Detect whether a captured frame looks blocked by an opaque or frosted lens cover."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return LensCoverCheckResult(camera_name, True, 0.0, 0.0, 0.0, 0.0, "empty_frame")
+
+    c = cfg or {}
+    max_dark_mean = float(c.get("max_dark_mean", 20.0))
+    max_dark_range = float(c.get("max_dark_range", 35.0))
+    max_flat_std = float(c.get("max_flat_std", 7.5))
+    max_flat_range = float(c.get("max_flat_range", 26.0))
+    max_flat_lap_var = float(c.get("max_flat_lap_var", 15.0))
+
+    h, w = frame_bgr.shape[:2]
+    if h >= 40 and w >= 40:
+        crop = frame_bgr[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+    else:
+        crop = frame_bgr
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    mean_luma = float(np.mean(gray))
+    std_luma = float(np.std(gray))
+    p05, p95 = np.percentile(gray, [5.0, 95.0])
+    dynamic_range = float(p95 - p05)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    laplacian_var = float(cv2.Laplacian(blurred, cv2.CV_64F).var())
+
+    is_dark_cap = (
+        mean_luma <= max_dark_mean
+        and dynamic_range <= max_dark_range
+        and laplacian_var <= max_flat_lap_var
+    )
+    is_flat_cover = (
+        std_luma <= max_flat_std
+        and dynamic_range <= max_flat_range
+        and laplacian_var <= max_flat_lap_var
+    )
+    if is_dark_cap:
+        reason = "dark_cap"
+    elif is_flat_cover:
+        reason = "flat_cover"
+    else:
+        reason = "ok"
+
+    return LensCoverCheckResult(
+        camera_name=camera_name,
+        covered=bool(is_dark_cap or is_flat_cover),
+        mean_luma=mean_luma,
+        std_luma=std_luma,
+        dynamic_range=dynamic_range,
+        laplacian_var=laplacian_var,
+        reason=reason,
+    )
+
+
+@dataclass(frozen=True)
 class CameraSpec:
     """Configuration for one V4L2 USB webcam."""
 
@@ -90,6 +161,17 @@ class DualCameraRig:
     def capture_wrist(self) -> np.ndarray:
         """Capture one fresh BGR frame from the wrist webcam."""
         return self._capture_spec(self.wrist)
+
+    def check_lens_covers(
+        self,
+        check_wrist: bool = True,
+        cover_cfg: dict[str, Any] | None = None,
+    ) -> list[LensCoverCheckResult]:
+        """Capture snapshot(s) and check overhead (and optionally wrist) for lens covers."""
+        results = [detect_lens_cover(self.capture_overhead(), "overhead", cover_cfg)]
+        if check_wrist:
+            results.append(detect_lens_cover(self.capture_wrist(), "wrist", cover_cfg))
+        return results
 
     @staticmethod
     def encode_jpeg(frame_bgr: np.ndarray, quality: int = 90, max_width: int | None = None) -> bytes:
