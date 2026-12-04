@@ -166,6 +166,33 @@ class LocateItemResponse(BaseModel):
         return pts
 
 
+class BowlMeasureResponse(BaseModel):
+    """Two-view (overhead + angled wrist camera) physical measurement of a supply bowl."""
+
+    bowl_rim_height_mm: int = Field(
+        ge=20,
+        le=160,
+        description="Measured height of the supply bowl's open top rim above the tabletop mat in millimeters.",
+    )
+    bowl_diameter_mm: int | None = Field(
+        default=None,
+        ge=60,
+        le=260,
+        description="Estimated outer diameter of the bowl's top rim in millimeters.",
+    )
+    item_top_z_mm: int | None = Field(
+        default=None,
+        ge=5,
+        le=150,
+        description="Estimated height of the top surface of the treats/marshmallows inside the bowl above the mat in millimeters.",
+    )
+    fill_level: Literal["full", "half", "low", "empty"] = Field(
+        default="half",
+        description="Coarse fill level of treats inside the bowl.",
+    )
+    reason: str = Field(default="", description="Brief visual rationale for the height and fill estimate.")
+
+
 _LOCATE_SYSTEM_PROMPT = """You are a precision overhead vision locator for a tabletop robot arm.
 Given an overhead camera image of the workspace mat and a target item name:
 1. Ignore any cup, the robot arm, and ArUco markers — locate ONLY the target item (e.g., a white mini marshmallow) on the mat.
@@ -194,7 +221,7 @@ Given an overhead camera image of the workspace and a user's request:
 6. When choosing among multiple identical visible treats:
    - Always prefer loose treats sitting directly on the flat mat first, using a supply bowl ONLY when no clear loose mat treats are available or the user specifically asks for the bowl.
    - Prefer treats clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
-   - When picking from a bowl, prefer a treat near the top/center well clear of the bowl's inner walls. Never select any item crossed out with a red X.
+   - When picking from a bowl, prefer a treat near the top/middle of the densest cluster of treats inside the bowl, well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
@@ -218,13 +245,23 @@ Given an overhead camera image of the workspace and a user's request:
 6. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
-   - When picking from a bowl, prefer an item near the top/center well clear of the bowl's inner walls. Never select any item crossed out with a red X.
+   - When picking from a bowl, prefer an item near the top/middle of the densest cluster inside the bowl, well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.
 Compare the current overhead workspace image with the requested task.
 If the item is no longer sitting outside on the mat/tray (and did not spill beside the cup), set success=true.
 If the item clearly missed and is visible next to the cup or still at the pickup spot, set success=false."""
+
+_MEASURE_BOWL_SYSTEM_PROMPT = """You are a 3D metric vision estimator for a tabletop robot arm (SO-101).
+You are given TWO images of the same workspace:
+- Image 1: Overhead top-down view of the printed workspace mat (each ArUco black square is 45 mm wide; mini marshmallows are ~15 mm wide).
+- Image 2: Angled side view from the robot's wrist camera looking across the supply bowl's rim and into the bowl.
+Use both views together to estimate:
+1. bowl_rim_height_mm: physical height of the supply bowl's open top rim above the tabletop mat in millimeters.
+2. bowl_diameter_mm: outer diameter of the bowl's top rim in millimeters.
+3. item_top_z_mm: height of the TOP surface of the treats/marshmallows inside the bowl above the tabletop mat in millimeters (must be <= bowl_rim_height_mm unless treats mound above the rim).
+4. fill_level: 'full' (near rim), 'half' (mid-bowl), 'low' (near bottom), or 'empty'."""
 
 
 def norm_yx_to_pixel(point_yx: list[int], width: int, height: int) -> tuple[float, float]:
@@ -303,9 +340,10 @@ class GeminiHydrogenBrain:
         overhead_jpeg: bytes,
         user_prompt: str,
         system_prompt: str,
-        response_schema: type[PlanResponse] | type[VerificationResponse] | type[LocateItemResponse],
+        response_schema: type[PlanResponse] | type[VerificationResponse] | type[LocateItemResponse] | type[BowlMeasureResponse],
         thinking_level: types.ThinkingLevel,
         media_resolution: types.MediaResolution | None,
+        extra_jpegs: list[bytes] | None = None,
     ):
         cfg_kwargs: dict[str, object] = {
             "system_instruction": system_prompt,
@@ -317,12 +355,14 @@ class GeminiHydrogenBrain:
         if media_resolution is not None:
             cfg_kwargs["media_resolution"] = media_resolution
 
+        parts: list[object] = [types.Part.from_bytes(data=overhead_jpeg, mime_type="image/jpeg")]
+        for img_bytes in extra_jpegs or ():
+            parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+        parts.append(user_prompt)
+
         response = self.client.models.generate_content(
             model=self.model,
-            contents=[
-                types.Part.from_bytes(data=overhead_jpeg, mime_type="image/jpeg"),
-                user_prompt,
-            ],
+            contents=parts,
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
         if response.parsed is None:
@@ -334,16 +374,47 @@ class GeminiHydrogenBrain:
         overhead_jpeg: bytes,
         request_text: str,
         mode: Literal["cocoa", "toy"] = "cocoa",
+        bowl_context: str = "",
     ) -> PlanResponse:
         """Analyze one stationary overhead frame + text request and return a structured plan."""
         system_prompt = _PLAN_PROMPT_TOY if mode == "toy" else _PLAN_PROMPT_COCOA
+        prompt = f"User request: {request_text}"
+        if bowl_context.strip():
+            prompt = f"{prompt}\n{bowl_context.strip()}"
         return self._generate_structured(
             overhead_jpeg=overhead_jpeg,
-            user_prompt=f"User request: {request_text}",
+            user_prompt=prompt,
             system_prompt=system_prompt,
             response_schema=PlanResponse,
             thinking_level=self.thinking_level,
             media_resolution=self.media_resolution,
+        )
+
+    def measure_bowl(
+        self,
+        overhead_jpeg: bytes,
+        wrist_side_jpeg: bytes,
+        *,
+        camera_z_mm: int | None = None,
+        item_type: str = "marshmallow",
+    ) -> BowlMeasureResponse:
+        """Estimate bowl rim height, diameter, and treat surface height from overhead + angled wrist views."""
+        cam_note = (
+            f" The angled wrist camera was positioned approximately {camera_z_mm} mm above the mat."
+            if camera_z_mm is not None
+            else ""
+        )
+        prompt = (
+            f"Measure the supply bowl holding the {item_type}(s) using Image 1 (overhead) and Image 2 (angled wrist view).{cam_note}"
+        )
+        return self._generate_structured(
+            overhead_jpeg=overhead_jpeg,
+            user_prompt=prompt,
+            system_prompt=_MEASURE_BOWL_SYSTEM_PROMPT,
+            response_schema=BowlMeasureResponse,
+            thinking_level=self.thinking_level,
+            media_resolution=self.media_resolution,
+            extra_jpegs=[wrist_side_jpeg],
         )
 
     def verify_drop(self, overhead_jpeg: bytes, request_text: str) -> VerificationResponse:

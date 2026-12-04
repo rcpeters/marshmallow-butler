@@ -897,3 +897,346 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
     assert cams.capture_wrist.call_count == 1
     assert not (tmp_path / "wrist_servo_debug.jpg").exists()
     assert (tmp_path / "wrist_pocket_debug.jpg").exists()
+
+
+def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatch) -> None:
+    """First bowl pick slides wrist cam to measure, subsequent calls use cached context (1 pic), and moving re-measures."""
+    from src.brain.gemini_hydrogen import BowlMeasureResponse
+
+    monkeypatch.setattr("src.main.save_debug_overlay", lambda *args, **kwargs: None)
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "side_measure_enabled": True,
+            "remeasure_distance_m": 0.045,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "bite_depth_m": 0.012,
+            "min_bowl_pick_z_m": 0.008,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "min_pitch_deg": -55.0,
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams = MagicMock()
+    cams.capture_overhead.return_value = frame
+    cams.capture_wrist.return_value = held
+    cams.encode_jpeg.return_value = b"jpg"
+
+    bowl_a = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[70, 210],
+                pick_box=[62, 202, 78, 218],
+                grasp_p1=[70, 202],
+                grasp_p2=[70, 218],
+                estimated_height_mm=15,
+                cup_point=[220, 140],
+                cup_height_mm=78,
+                bowl_box=[5, 145, 135, 275],
+                bowl_rim_height_mm=80,
+                item_top_z_mm=55,
+            )
+        ],
+    )
+    bowl_moved = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[140, 210],
+                pick_box=[132, 202, 148, 218],
+                grasp_p1=[140, 202],
+                grasp_p2=[140, 218],
+                estimated_height_mm=15,
+                cup_point=[260, 140],
+                cup_height_mm=78,
+                bowl_box=[75, 145, 205, 275],
+                bowl_rim_height_mm=80,
+                item_top_z_mm=55,
+            )
+        ],
+    )
+    brain = MagicMock()
+    brain.plan_task.side_effect = [bowl_a, bowl_a, bowl_moved]
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=92,
+        bowl_diameter_mm=130,
+        item_top_z_mm=70,
+        fill_level="full",
+        reason="side view shows 92mm tall bowl",
+    )
+    gk = MagicMock()
+    gk.generate_item_joke.return_value = "A marshmallow joke!"
+    arm = MagicMock()
+    arm.home_pose_deg = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm.execute_waypoints.return_value = None
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+        verify_drops=False,
+        mode="cocoa",
+    )
+
+    # 1) First request: measures bowl via side view & speaks announcement
+    assert orch.handle_request("marshmallow from bowl") is True
+    assert brain.measure_bowl.call_count == 1
+    assert any("measuring the bowl" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
+    assert (tmp_path / "bowl_measure_debug.jpg").exists()
+
+    # 2) Second request at same bowl spot: 1 overhead pic with cached bowl_context, NO re-measure
+    assert orch.handle_request("another marshmallow from bowl") is True
+    assert brain.measure_bowl.call_count == 1
+    second_call_kwargs = brain.plan_task.call_args_list[1].kwargs
+    assert "92 mm" in second_call_kwargs.get("bowl_context", "")
+    assert "130 mm" in second_call_kwargs.get("bowl_context", "")
+
+    # 3) Third request after bowl moved > 4.5cm: triggers fresh side-view measurement
+    assert orch.handle_request("marshmallow from moved bowl") is True
+    assert brain.measure_bowl.call_count == 2
+
+
+def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path) -> None:
+    """Bowl air-pinch retracts +12mm / descends -18mm (net -6mm) until contact, or aborts on arm torque guard."""
+    from src.hardware.arm import ArmGuardResult, GripResult
+    from src.main import MeasuredBowl
+
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["rigid_object", "sugar_cube"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "side_measure_enabled": False,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "bite_depth_m": 0.012,
+            "min_bowl_pick_z_m": 0.008,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "min_pitch_deg": -55.0,
+            "probe_enabled": True,
+            "probe_retract_m": 0.012,
+            "probe_descend_m": 0.018,
+            "probe_max_steps": 6,
+            "probe_update_cached_top": True,
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[70, 210],
+                pick_box=[62, 202, 78, 218],
+                grasp_p1=[70, 202],
+                grasp_p2=[70, 218],
+                estimated_height_mm=15,
+                cup_point=[220, 140],
+                cup_height_mm=78,
+                bowl_box=[5, 145, 135, 275],
+                bowl_rim_height_mm=85,
+                item_top_z_mm=60,
+            )
+        ],
+    )
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+
+    # Scenario 1: Step 0 misses (tactile=False + wrist=empty at LIFT_CLEAR); Step 1 (-6mm) grabs soft treat with
+    # tactile=False, keeps jaws closed to LIFT_CLEAR where wrist pocket check confirms marshmallow -> updates top & drops in cup!
+    empty_pocket = _synth_wrist_frame(blob_uv=None)
+    held_pocket = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams1 = MagicMock()
+    cams1.capture_wrist.side_effect = [empty_pocket, held_pocket]
+    arm1 = MagicMock()
+    arm1.home_pose_deg = dict(home)
+    arm1.read_arm_loads.return_value = {"shoulder_pan": 0, "shoulder_lift": 200, "elbow_flex": -150, "wrist_flex": 20}
+    arm1.move_to_joints_guarded.return_value = ArmGuardResult(
+        triggered=False,
+        reason="ok",
+        final_loads={"shoulder_pan": 0, "shoulder_lift": 195, "elbow_flex": 30, "wrist_flex": 35},
+    )
+    arm1.close_gripper_until_contact.side_effect = [
+        GripResult(contact_detected=False, final_pct=0.0, peak_load=145, peak_current_ma=26.0),
+        GripResult(contact_detected=False, final_pct=0.0, peak_load=190, peak_current_ma=32.0),  # Weak marshmallow torque!
+    ]
+
+    orch1 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=cams1,
+        arm=arm1,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    orch1._measured_bowl = MeasuredBowl(
+        center_xy=(0.210, -0.070), rim_height_mm=85, diameter_mm=130, radius_m=0.065, item_top_z_mm=60
+    )
+    assert orch1._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is True
+    assert arm1.close_gripper_until_contact.call_count == 2
+    assert cams1.capture_wrist.call_count == 2
+    assert arm1.move_to_joints.call_count == 1  # One PRE_GRASP re-open above rim before step 1 descent
+    # Cached pile top updated from 60mm down to ~54mm (42mm catch + 12mm bite depth)
+    assert orch1._measured_bowl.item_top_z_mm is not None
+    assert orch1._measured_bowl.item_top_z_mm < 60
+    executed_labels1 = [wp.label for call in arm1.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert "RELEASE_IN_CUP" in executed_labels1
+
+    # Scenario 2: Step 0 empty at LIFT_CLEAR -> re-enters & trips arm torque guard on step 1 -> lifts out, homes, speaks rock bottom
+    cams2 = MagicMock()
+    cams2.capture_wrist.return_value = empty_pocket
+    gk2 = MagicMock()
+    arm2 = MagicMock()
+    arm2.home_pose_deg = dict(home)
+    arm2.read_arm_loads.return_value = {"shoulder_pan": 0, "shoulder_lift": 200, "elbow_flex": -150, "wrist_flex": 20}
+    # Initial descend steps succeed, then probe step 1 guarded descent trips rock bottom
+    guard_calls = {"n": 0}
+
+    def _guard_side_effect(*_args, **kwargs):
+        guard_calls["n"] += 1
+        # Probe descent uses duration_s=0.45 while initial descend steps are shorter/different; trip once close_gripper already missed
+        if arm2.close_gripper_until_contact.call_count >= 1:
+            return ArmGuardResult(
+                triggered=True,
+                reason="load_delta",
+                joint="shoulder_lift",
+                load=20,
+                baseline_load=200,
+                load_delta=180,
+                lag_ticks=12,
+            )
+        return ArmGuardResult(triggered=False, reason="ok")
+
+    arm2.move_to_joints_guarded.side_effect = _guard_side_effect
+    arm2.close_gripper_until_contact.return_value = GripResult(
+        contact_detected=False, final_pct=0.0, peak_load=80, peak_current_ma=40.0
+    )
+
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=gk2,
+        verify_drops=False,
+        mode="cocoa",
+    )
+    assert orch2._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is False
+    assert arm2.move_home.call_count == 1
+    assert any("hit rock bottom" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
+    executed_labels2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert "TRANSIT_OVER_CUP" not in executed_labels2
+    assert "RELEASE_IN_CUP" not in executed_labels2

@@ -1228,6 +1228,286 @@ def resolve_cup_safe_plan(
     )
 
 
+def solve_bowl_view_waypoints(
+    ik: SO101Kinematics,
+    bowl_xy: tuple[float, float],
+    bowl_radius_m: float,
+    est_bowl_rim_z_m: float,
+    home_pose_deg: dict[str, float],
+    workspace_cfg: dict[str, Any],
+    *,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    cup_xy: tuple[float, float] | None = None,
+    cup_rim_z_m: float | None = None,
+    cup_radius_m: float | None = None,
+) -> tuple[list[Waypoint], float] | None:
+    """Solve a fence-safe angled standoff path (`HOME -> BOWL_INSPECT`) for wrist-camera bowl measurement.
+
+    Returns `(waypoints, camera_z_m)` or `None` if no collision-free vantage point is reachable.
+    """
+    bx, by = float(bowl_xy[0]), float(bowl_xy[1])
+    r_bowl = math.hypot(bx, by)
+    if r_bowl <= 1e-6:
+        return None
+    ux, uy = bx / r_bowl, by / r_bowl
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+
+    from src.skills.cup_fence import (
+        CupFenceViolation,
+        enforce_cup_fence,
+        resolve_bowl_fence_spec,
+        resolve_cup_fence_spec,
+    )
+
+    cup_spec = (
+        resolve_cup_fence_spec(cup_xy, float(cup_rim_z_m), workspace_cfg, cup_radius_m=cup_radius_m)
+        if cup_xy is not None and cup_rim_z_m is not None
+        else None
+    )
+    bowl_spec = resolve_bowl_fence_spec(
+        (bx, by), est_bowl_rim_z_m, workspace_cfg, bowl_radius_m=bowl_radius_m
+    )
+
+    z_cands = (
+        max(0.115, est_bowl_rim_z_m + 0.045),
+        max(0.095, est_bowl_rim_z_m + 0.025),
+        max(0.135, est_bowl_rim_z_m + 0.065),
+    )
+    pitch_cands = (-25.0, -35.0, -45.0, -55.0, -20.0, -65.0)
+
+    for pitch in pitch_cands:
+        p_rad = math.radians(pitch)
+        r_min_pitch = max(ik.r_min, ik.shoulder_offset_x_m + ik.wrist_to_tip_m * math.cos(p_rad) + 0.022)
+        r_cands: list[float] = []
+        for r_raw in (
+            r_bowl - bowl_radius_m - 0.020,
+            r_bowl - bowl_radius_m * 0.5,
+            r_bowl,
+            r_min_pitch,
+        ):
+            r_clamped = max(r_min_pitch, min(ik.r_max, r_raw))
+            if not any(abs(r_clamped - prev) < 0.004 for prev in r_cands):
+                r_cands.append(r_clamped)
+        for z_try in z_cands:
+            for r_try in r_cands:
+                q_view = _try_solve_ik_within_limits(
+                    ik, (ux * r_try, uy * r_try, z_try), 0.0, 0.0, pitch, limits, min_wrist_z_m=0.055
+                )
+                if q_view is None:
+                    continue
+                wps = [Waypoint("BOWL_INSPECT", q_view, duration_s=1.1)]
+                if cup_spec is not None or bowl_spec is not None:
+                    try:
+                        fres = enforce_cup_fence(
+                            ik, wps, home_pose_deg, cup_spec, limits, bowl_spec=bowl_spec
+                        )
+                        wps = fres.waypoints
+                    except CupFenceViolation:
+                        continue
+                cam_z = ik.solve_link_geometry(q_view).camera[2]
+                return wps, float(cam_z)
+    return None
+
+
+def solve_bowl_probe_pose(
+    ik: SO101Kinematics,
+    pick_xy: tuple[float, float],
+    z_target_m: float,
+    gripper_pct: float,
+    wrist_roll_deg: float,
+    pitch_deg: float,
+    from_joints_deg: dict[str, float],
+    workspace_cfg: dict[str, Any],
+    *,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    bowl_fence_xy: tuple[float, float] | None = None,
+    bowl_rim_z_m: float | None = None,
+    bowl_radius_m: float | None = None,
+    cup_fence_xy: tuple[float, float] | None = None,
+    cup_rim_z_m: float | None = None,
+    cup_radius_m: float | None = None,
+) -> dict[str, float] | None:
+    """Solve a vertical in-bowl probe pose and verify joint limits + hollow bowl/cup fences."""
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    pitched_cfg = workspace_cfg.get("pitched_reach") or {}
+    min_wrist_z = float(pitched_cfg.get("min_wrist_z_m", 0.055)) if pitch_deg > -89.9 else None
+    q_target = _try_solve_ik_within_limits(
+        ik,
+        (float(pick_xy[0]), float(pick_xy[1]), float(z_target_m)),
+        float(gripper_pct),
+        float(wrist_roll_deg),
+        float(pitch_deg),
+        limits,
+        min_wrist_z_m=min_wrist_z,
+    )
+    if q_target is None:
+        return None
+
+    from src.skills.cup_fence import (
+        check_joint_segment_bowl_fence,
+        check_joint_segment_cup_fence,
+        resolve_bowl_fence_spec,
+        resolve_cup_fence_spec,
+    )
+
+    if bowl_fence_xy is not None and bowl_rim_z_m is not None:
+        bowl_spec = resolve_bowl_fence_spec(
+            bowl_fence_xy, float(bowl_rim_z_m), workspace_cfg, bowl_radius_m=bowl_radius_m
+        )
+        if bowl_spec is not None:
+            if check_joint_segment_bowl_fence(ik, from_joints_deg, q_target, bowl_spec, allow_pick_mouth=True) < 0.0:
+                return None
+    if cup_fence_xy is not None and cup_rim_z_m is not None:
+        cup_spec = resolve_cup_fence_spec(
+            cup_fence_xy, float(cup_rim_z_m), workspace_cfg, cup_radius_m=cup_radius_m
+        )
+        if cup_spec is not None:
+            if check_joint_segment_cup_fence(ik, from_joints_deg, q_target, cup_spec, allow_drop_mouth=False) < 0.0:
+                return None
+    return q_target
+
+
+def build_bowl_probe_lift_waypoints(
+    ik: SO101Kinematics,
+    pick_xy: tuple[float, float],
+    z_from_m: float,
+    z_hover_m: float,
+    gripper_pct: float,
+    wrist_roll_deg: float,
+    pitch_deg: float,
+    existing_lift_wps: list[Waypoint],
+    workspace_cfg: dict[str, Any],
+    *,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+) -> list[Waypoint]:
+    """Rebuild vertical lift steps from a deeper probed Z back up to LIFT_VERTICAL -> LIFT_CLEAR."""
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    pitched_cfg = workspace_cfg.get("pitched_reach") or {}
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.010))
+    min_wrist_z = float(pitched_cfg.get("min_wrist_z_m", 0.055)) if pitch_deg > -89.9 else None
+
+    tail_clear = [
+        Waypoint(wp.label, {**wp.joints_deg, "gripper": float(gripper_pct)}, duration_s=wp.duration_s)
+        for wp in existing_lift_wps
+        if wp.label == "LIFT_CLEAR"
+    ]
+    if z_hover_m > z_from_m + 0.002:
+        vert_wps = _build_vertical_z_steps(
+            ik,
+            float(pick_xy[0]),
+            float(pick_xy[1]),
+            float(z_from_m),
+            float(z_hover_m),
+            float(gripper_pct),
+            float(wrist_roll_deg),
+            float(pitch_deg),
+            limits,
+            step_m=z_step_m,
+            min_wrist_z_m=min_wrist_z,
+            final_label="LIFT_VERTICAL",
+            mid_prefix="LIFT_VERTICAL_STEP",
+            total_duration_s=0.8,
+        )
+        if vert_wps:
+            return [*vert_wps, *tail_clear]
+
+    return [
+        Waypoint(wp.label, {**wp.joints_deg, "gripper": float(gripper_pct)}, duration_s=wp.duration_s)
+        for wp in existing_lift_wps
+    ]
+
+
+def build_bowl_probe_reenter_waypoints(
+    ik: SO101Kinematics,
+    pick_xy: tuple[float, float],
+    z_hover_m: float,
+    z_target_m: float,
+    open_pct: float,
+    wrist_roll_deg: float,
+    pitch_deg: float,
+    from_joints_deg: dict[str, float],
+    workspace_cfg: dict[str, Any],
+    *,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    bowl_fence_xy: tuple[float, float] | None = None,
+    bowl_rim_z_m: float | None = None,
+    bowl_radius_m: float | None = None,
+    cup_fence_xy: tuple[float, float] | None = None,
+    cup_rim_z_m: float | None = None,
+    cup_radius_m: float | None = None,
+) -> tuple[dict[str, float], list[Waypoint]] | None:
+    """Build fence-safe `(pre_grasp_pose, descend_wps)` to re-enter the bowl from LIFT_CLEAR at a deeper Z."""
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    pitched_cfg = workspace_cfg.get("pitched_reach") or {}
+    z_step_m = float(pitched_cfg.get("z_step_m", 0.008))
+    min_wrist_z = float(pitched_cfg.get("min_wrist_z_m", 0.055)) if pitch_deg > -89.9 else None
+
+    pre_grasp = _try_solve_ik_within_limits(
+        ik,
+        (float(pick_xy[0]), float(pick_xy[1]), float(z_hover_m)),
+        float(open_pct),
+        float(wrist_roll_deg),
+        float(pitch_deg),
+        limits,
+        min_wrist_z_m=min_wrist_z,
+    )
+    if pre_grasp is None:
+        return None
+
+    descend_wps = _build_vertical_z_steps(
+        ik,
+        float(pick_xy[0]),
+        float(pick_xy[1]),
+        float(z_hover_m),
+        float(z_target_m),
+        float(open_pct),
+        float(wrist_roll_deg),
+        float(pitch_deg),
+        limits,
+        step_m=z_step_m,
+        min_wrist_z_m=min_wrist_z,
+        final_label="DESCEND_TO_ITEM",
+        mid_prefix="DESCEND_STEP",
+        total_duration_s=0.9,
+    )
+    if not descend_wps:
+        return None
+
+    from src.skills.cup_fence import (
+        check_joint_segment_bowl_fence,
+        check_joint_segment_cup_fence,
+        resolve_bowl_fence_spec,
+        resolve_cup_fence_spec,
+    )
+
+    bowl_spec = (
+        resolve_bowl_fence_spec(
+            bowl_fence_xy, float(bowl_rim_z_m), workspace_cfg, bowl_radius_m=bowl_radius_m
+        )
+        if bowl_fence_xy is not None and bowl_rim_z_m is not None
+        else None
+    )
+    cup_spec = (
+        resolve_cup_fence_spec(
+            cup_fence_xy, float(cup_rim_z_m), workspace_cfg, cup_radius_m=cup_radius_m
+        )
+        if cup_fence_xy is not None and cup_rim_z_m is not None
+        else None
+    )
+
+    prev = from_joints_deg
+    for wp in (Waypoint("PRE_GRASP", pre_grasp), *descend_wps):
+        if bowl_spec is not None:
+            if check_joint_segment_bowl_fence(ik, prev, wp.joints_deg, bowl_spec, allow_pick_mouth=True) < 0.0:
+                return None
+        if cup_spec is not None:
+            if check_joint_segment_cup_fence(ik, prev, wp.joints_deg, cup_spec, allow_drop_mouth=False) < 0.0:
+                return None
+        prev = wp.joints_deg
+
+    return pre_grasp, descend_wps
+
+
 def build_cup_safe_waypoints(
     ik: SO101Kinematics,
     pick_xyz: tuple[float, float, float],

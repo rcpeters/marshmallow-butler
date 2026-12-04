@@ -283,6 +283,16 @@ def compute_action_targets(
         open_pct = max_open_pct
         close_pct = float(profiles[action.item_type]["close_pct"])
 
+    if is_bowl_pick and bcfg.get("open_jaw_width_m") is not None and max_jaw_m > min_jaw_m:
+        bowl_gap_m = float(bcfg["open_jaw_width_m"])
+        bowl_open_cap = max(
+            12.0,
+            min(max_open_pct, round(((bowl_gap_m - min_jaw_m) / (max_jaw_m - min_jaw_m)) * 100.0, 1)),
+        )
+        if open_pct > bowl_open_cap:
+            open_pct = bowl_open_cap
+            close_pct = min(close_pct, max(0.0, open_pct - 5.0))
+
     wrist_roll_deg = (
         compute_wrist_roll_deg(pinch_angle_rad, (px_cmd, py_cmd), kin_cfg, toy_cfg)
         if (mode == "toy" and toy_cfg.get("use_wrist_roll", True))

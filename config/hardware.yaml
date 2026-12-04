@@ -114,6 +114,8 @@ workspace:
   # Tall supply-bowl picking (vertical rim clearance, steep -90..-55 deg rescue, & tight near-dead-on rim fence)
   bowl_picking:
     fence_enabled: true
+    side_measure_enabled: true  # Slide wrist cam to side view once per new/moved bowl, then cache rim height/diameter
+    remeasure_distance_m: 0.045 # Re-measure if bowl center moves > 4.5cm from cached position
     default_bowl_rim_z_m: 0.080
     default_bowl_radius_m: 0.065
     min_bowl_radius_m: 0.040
@@ -128,8 +130,23 @@ workspace:
     bite_depth_m: 0.012         # Target z_pick = item_top_z - 12mm inside the bowl
     min_bowl_pick_z_m: 0.008    # Floor guard above mat/bowl base
     min_pitch_deg: -55.0        # Steep pitch rescue limit (refuse flat -20 deg to avoid hitting bowl walls)
+    open_jaw_width_m: 0.030     # 3.0cm bowl opening (~21%) so jaws clear neighboring treats & bowl walls
     gripper_closed_radius_m: 0.014
     gripper_open_radius_m: 0.018
+    # In-bowl tactile step-down ("peck-and-pinch") & arm-torque bottom guard
+    probe_enabled: true
+    probe_retract_m: 0.012        # (test_bowl_probe.py) Lift +12mm while re-opening jaws after an air-pinch
+    probe_descend_m: 0.018        # (test_bowl_probe.py) Descend -18mm from retracted Z (net -6mm deeper per step)
+    probe_step_down_m: 0.006      # Net -6mm step-down after LIFT_CLEAR wrist-camera confirmation misses
+    probe_max_steps: 10           # Up to 60mm deeper inside the bowl (guarded by min_bowl_pick_z_m & arm guard)
+    probe_retract_duration_s: 0.35
+    probe_descend_duration_s: 0.45
+    probe_arm_load_delta: 185     # Signed DOWN-vs-DOWN arm load delta (clean<=112, floor~204-252; eliminates UP->DOWN backlash)
+    probe_arm_load_delta_min_lag_ticks: 22 # Require >=22t tracking lag during motion (clean<=14t)
+    probe_arm_load_max: 600       # Hard absolute arm-joint load ceiling (0..1000)
+    probe_arm_stall_ticks: 30     # ~2.6 deg joint lag threshold for stall detection
+    probe_arm_stall_consecutive: 2
+    probe_update_cached_top: true # Update cached bowl pile top height when a deeper probe succeeds
 
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:
@@ -150,10 +167,10 @@ workspace:
       squeeze_extra_pct: 7.0  # Press ~5-6mm deeper into compliant TPU after contact triggers
       toy_soft_profile:       # Gentler tactile stop for marshmallows & soft plush items (Cocoa & Toy Mode)
         enabled: true
-        load_threshold: 250
-        load_delta: 40
+        load_threshold: 240     # Above ~144-152 subdivided 21% free-closing load, gentle enough for marshmallows
+        load_delta: 45
         torque_limit: 550
-        squeeze_extra_pct: 6.0
+        squeeze_extra_pct: 4.0
     sugar_cube:
       close_pct: 22.0
     marshmallow:

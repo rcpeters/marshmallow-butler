@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
 import math
 import threading
@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import cv2
 
-from src.brain.gemini_hydrogen import GeminiHydrogenBrain, PickDropAction, PlanResponse
+from src.brain.gemini_hydrogen import BowlMeasureResponse, GeminiHydrogenBrain, PickDropAction, PlanResponse
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
@@ -22,9 +22,12 @@ from src.skills.cup_fence import CupFenceViolation, check_joint_segment_cup_fenc
 from src.skills.ik_controller import (
     SO101Kinematics,
     Waypoint,
+    build_bowl_probe_lift_waypoints,
+    build_bowl_probe_reenter_waypoints,
     build_cup_safe_waypoints,
     parse_joint_limits,
     resolve_cup_safe_plan,
+    solve_bowl_view_waypoints,
 )
 from src.skills.pick_planner import (
     ResolvedActionTargets,
@@ -44,6 +47,17 @@ from src.voice.audio_pipeline import WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MeasuredBowl:
+    """Cached physical bowl dimensions measured from an angled wrist-camera glance."""
+
+    center_xy: tuple[float, float]
+    rim_height_mm: int
+    diameter_mm: int | None
+    radius_m: float
+    item_top_z_mm: int | None = None
 
 
 class DrinkAssistantOrchestrator:
@@ -74,6 +88,153 @@ class DrinkAssistantOrchestrator:
         )
         self.mode: Literal["cocoa", "toy"] = mode
         self.kinematics = SO101Kinematics(cfg["kinematics"])
+        self._measured_bowl: MeasuredBowl | None = None
+
+    def _bowl_context_prompt(self) -> str:
+        """Return cached bowl measurement hint for subsequent single-image Gemini calls."""
+        b = self._measured_bowl
+        if b is None:
+            return ""
+        diam_str = f", outer rim diameter ~{b.diameter_mm} mm" if b.diameter_mm else ""
+        top_str = f", last observed treat top height ~{b.item_top_z_mm} mm" if b.item_top_z_mm is not None else ""
+        return (
+            f"Known supply bowl measurement (if the bowl is still in the same spot): "
+            f"rim height = {b.rim_height_mm} mm{diam_str}{top_str}. "
+            "Use this measured bowl_rim_height_mm if picking from this bowl, and estimate current item_top_z_mm relative to it."
+        )
+
+    def _call_plan_task(self, overhead_jpeg: bytes, query: str) -> PlanResponse:
+        bowl_ctx = self._bowl_context_prompt()
+        if bowl_ctx:
+            return self.brain.plan_task(overhead_jpeg, query, mode=self.mode, bowl_context=bowl_ctx)
+        return self.brain.plan_task(overhead_jpeg, query, mode=self.mode)
+
+    def _apply_measured_bowl(
+        self,
+        action: PickDropAction,
+        *,
+        override_item_top: bool = False,
+    ) -> PickDropAction:
+        """Apply cached measured bowl rim height (and freshly measured item_top_z) to a bowl action."""
+        b = self._measured_bowl
+        if b is None or (action.bowl_box is None and action.bowl_rim_height_mm is None):
+            return action
+        updates: dict[str, Any] = {"bowl_rim_height_mm": b.rim_height_mm}
+        if override_item_top and b.item_top_z_mm is not None:
+            updates["item_top_z_mm"] = b.item_top_z_mm
+        return action.model_copy(update=updates)
+
+    def _maybe_measure_bowl(
+        self,
+        actions: list[PickDropAction],
+        frame: Any,
+    ) -> bool:
+        """Slide the wrist camera to a side view to measure a new or moved supply bowl.
+
+        Returns True if a fresh measurement was performed on this call.
+        """
+        if frame is None or self.brain is None:
+            return False
+        ws = self.cfg.get("workspace") or {}
+        bcfg = ws.get("bowl_picking") or {}
+        if not bool(bcfg.get("side_measure_enabled", True)):
+            return False
+        first_bowl = next(
+            (a for a in actions if a.bowl_box is not None or a.bowl_rim_height_mm is not None),
+            None,
+        )
+        if first_bowl is None:
+            return False
+
+        t_init = compute_action_targets(self.cfg, self.calibration, first_bowl, mode=self.mode)
+        bowl_xy = t_init.bowl_fence_xy or (t_init.pick_xyz[0], t_init.pick_xyz[1])
+        move_thresh = float(bcfg.get("remeasure_distance_m", 0.045))
+        if self._measured_bowl is not None:
+            dist = math.hypot(
+                bowl_xy[0] - self._measured_bowl.center_xy[0],
+                bowl_xy[1] - self._measured_bowl.center_xy[1],
+            )
+            if dist <= move_thresh:
+                logger.info(
+                    "Using cached bowl measurement (rim=%dmm, diam=%smm, shift=%.1fmm <= %.0fmm).",
+                    self._measured_bowl.rim_height_mm,
+                    self._measured_bowl.diameter_mm if self._measured_bowl.diameter_mm is not None else "n/a",
+                    dist * 1000.0,
+                    move_thresh * 1000.0,
+                )
+                return False
+
+        est_rim_z = t_init.bowl_rim_z_m or float(bcfg.get("default_bowl_rim_z_m", 0.080))
+        est_r = t_init.bowl_radius_m or float(bcfg.get("default_bowl_radius_m", 0.065))
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        view_res = solve_bowl_view_waypoints(
+            self.kinematics,
+            bowl_xy=bowl_xy,
+            bowl_radius_m=est_r,
+            est_bowl_rim_z_m=est_rim_z,
+            home_pose_deg=self.arm.home_pose_deg,
+            workspace_cfg=ws,
+            joint_limits_deg=joint_limits,
+            cup_xy=t_init.cup_fence_xy,
+            cup_rim_z_m=t_init.cup_xyz[2],
+            cup_radius_m=t_init.cup_radius_m,
+        )
+        if view_res is None:
+            logger.warning("No fence-safe side-view standoff reachable for bowl at %s; using overhead estimate.", bowl_xy)
+            return False
+
+        view_wps, cam_z_m = view_res
+        self._speak("One moment, I'm measuring the bowl.")
+        try:
+            self.arm.execute_waypoints(view_wps)
+            side_frame = self.cameras.capture_wrist()
+        except Exception as exc:
+            logger.warning("Bowl side-view capture failed (%s); falling back to overhead estimate.", exc)
+            self.arm.move_home()
+            return False
+        self.arm.move_home()
+
+        debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
+        try:
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(debug_dir / "bowl_measure_debug.jpg"), side_frame)
+        except Exception:
+            pass
+
+        try:
+            overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
+            side_jpeg = self._encode_brain_jpeg(side_frame, "plan")
+            meas = self.brain.measure_bowl(
+                overhead_jpeg,
+                side_jpeg,
+                camera_z_mm=int(round(cam_z_m * 1000.0)),
+                item_type=first_bowl.item_type,
+            )
+        except Exception as exc:
+            logger.warning("Gemini bowl measurement failed (%s); using overhead estimate.", exc)
+            return False
+        if not isinstance(meas, BowlMeasureResponse):
+            return False
+
+        meas_r = (meas.bowl_diameter_mm / 2000.0) if meas.bowl_diameter_mm else est_r
+        self._measured_bowl = MeasuredBowl(
+            center_xy=bowl_xy,
+            rim_height_mm=meas.bowl_rim_height_mm,
+            diameter_mm=meas.bowl_diameter_mm,
+            radius_m=meas_r,
+            item_top_z_mm=meas.item_top_z_mm,
+        )
+        logger.info(
+            "Measured bowl at (%.3f, %.3f): rim=%dmm, diam=%smm, top=%smm, fill=%s (%s)",
+            bowl_xy[0],
+            bowl_xy[1],
+            meas.bowl_rim_height_mm,
+            meas.bowl_diameter_mm if meas.bowl_diameter_mm is not None else "n/a",
+            meas.item_top_z_mm if meas.item_top_z_mm is not None else "n/a",
+            meas.fill_level,
+            meas.reason,
+        )
+        return True
 
     def _speak(self, message: str) -> None:
         if not message:
@@ -249,7 +410,7 @@ class DrinkAssistantOrchestrator:
             frame = self.cameras.capture_overhead()
             overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
             retry_query = request_text.strip() or f"pick the {prev_action.item_type} and put it in the cup"
-            new_plan = self.brain.plan_task(overhead_jpeg, retry_query, mode=self.mode)
+            new_plan = self._call_plan_task(overhead_jpeg, retry_query)
         except Exception as exc:
             logger.warning("Overhead retry re-acquire failed (%s)", exc)
             return None
@@ -410,6 +571,287 @@ class DrinkAssistantOrchestrator:
             )
         return held, chk.fill_ratio
 
+    def _execute_bowl_pick_with_probe(
+        self,
+        t_cur: ResolvedActionTargets,
+        pick_lift: list[Waypoint],
+        action_contact: dict[str, Any] | None,
+        *,
+        use_wrist_pocket: bool,
+        use_tactile: bool,
+        debug_dir: Path,
+        open_frame: Any = None,
+    ) -> tuple[Any, bool, bool, bool]:
+        """Execute bowl descent + grasp, lifting to LIFT_CLEAR for wrist/torque hold checks before stepping deeper.
+
+        Keeps the jaws closed through LIFT_CLEAR so soft marshmallows are never dropped on weak
+        gripper torque alone. Only re-opens (above the rim at PRE_GRASP) and steps `-6 mm` deeper
+        when LIFT_CLEAR confirms empty jaws, stopping immediately if the arm torque guard detects
+        the bowl bottom ("Oh dear, I've hit rock bottom.").
+
+        Returns `(grip_res, hit_rock_bottom, probe_checked, probe_held)`.
+        """
+        grasp_idx = next((i for i, w in enumerate(pick_lift) if w.label.startswith("GRASP_")), None)
+        if grasp_idx is None:
+            res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+            return res, False, False, False
+
+        ws = self.cfg["workspace"]
+        bcfg = ws.get("bowl_picking") or {}
+        retract_m = float(bcfg.get("probe_retract_m", 0.012))
+        descend_m = float(bcfg.get("probe_descend_m", 0.018))
+        step_down_m = max(0.004, float(bcfg.get("probe_step_down_m", descend_m - retract_m)))
+        max_steps = max(0, int(bcfg.get("probe_max_steps", 10)))
+        min_pick_z = float(bcfg.get("min_bowl_pick_z_m", 0.008))
+        arm_load_delta = int(bcfg.get("probe_arm_load_delta", 185))
+        arm_load_delta_min_lag = int(bcfg.get("probe_arm_load_delta_min_lag_ticks", 22))
+        arm_load_max = int(bcfg.get("probe_arm_load_max", 600))
+        arm_stall_ticks = int(bcfg.get("probe_arm_stall_ticks", 30))
+        arm_stall_consec = int(bcfg.get("probe_arm_stall_consecutive", 2))
+        update_cached_top = bool(bcfg.get("probe_update_cached_top", True))
+        bite_depth_m = float(bcfg.get("bite_depth_m", 0.012))
+        rim_hover_clear = float(bcfg.get("rim_hover_clearance_m", 0.025))
+
+        descend_wps = pick_lift[:grasp_idx]
+        grasp_wp = pick_lift[grasp_idx]
+        lift_wps = pick_lift[grasp_idx + 1 :]
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        pick_xy = (t_cur.pick_xyz[0], t_cur.pick_xyz[1])
+        z_hover = max(
+            t_cur.pick_xyz[2] + float(ws["pre_grasp_offset_m"]),
+            (t_cur.bowl_rim_z_m or 0.0) + rim_hover_clear,
+        )
+
+        contact_dict = action_contact or {}
+        tactile_kwargs = {
+            "min_close_pct": float(contact_dict.get("min_close_pct", 0.0)),
+            "load_threshold": int(contact_dict.get("load_threshold", 240)),
+            "load_delta": int(contact_dict.get("load_delta", 45)),
+            "torque_limit": int(contact_dict.get("torque_limit", 550)),
+        }
+        squeeze_extra = float(contact_dict.get("squeeze_extra_pct", 4.0))
+        recheck_after_lift = bool(contact_dict.get("recheck_after_lift", True))
+
+        def _abort_rock_bottom(z_ref_m: float) -> tuple[Any, bool, bool, bool]:
+            logger.warning(
+                "Bowl probe hit rock bottom at z~%.0fmm; lifting out of bowl and aborting pick.",
+                z_ref_m * 1000.0,
+            )
+            abort_lift = build_bowl_probe_lift_waypoints(
+                self.kinematics,
+                pick_xy,
+                z_ref_m,
+                z_hover,
+                t_cur.open_pct,
+                t_cur.wrist_roll_deg,
+                t_cur.pick_pitch_deg,
+                lift_wps,
+                ws,
+                joint_limits_deg=joint_limits,
+            )
+            self.arm.execute_waypoints(abort_lift, contact_cfg=None)
+            self.arm.move_home()
+            self._speak("Oh dear, I've hit rock bottom.")
+            return None, True, True, False
+
+        probe_down_base: dict[str, int] | None = None
+
+        def _run_guarded_descent(wps: list[Waypoint], z_ref_m: float) -> bool:
+            """Execute guarded vertical descent, absorbing UP->DOWN deadband on step 1."""
+            nonlocal probe_down_base
+            pre_base = self.arm.read_arm_loads()
+            down_base: dict[str, int] | None = None
+            last_guard: Any = None
+            for step_i, wp in enumerate(wps):
+                logger.info("Executing guarded bowl waypoint: %s", wp.label)
+                step_base = (
+                    (pre_base if down_base is None else down_base)
+                    if probe_down_base is None
+                    else (pre_base if step_i == 0 else probe_down_base)
+                )
+                step_delta = max(arm_load_delta + 90, 260) if step_i == 0 else arm_load_delta
+                guard = self.arm.move_to_joints_guarded(
+                    wp.joints_deg,
+                    duration_s=wp.duration_s,
+                    baseline_loads=step_base,
+                    load_delta=step_delta,
+                    load_delta_min_lag_ticks=arm_load_delta_min_lag,
+                    load_max=arm_load_max,
+                    stall_ticks=arm_stall_ticks,
+                    stall_consecutive=arm_stall_consec,
+                    log_telemetry=True,
+                )
+                last_guard = guard
+                if getattr(guard, "triggered", False) is True:
+                    return False
+                if step_i == 0 and down_base is None:
+                    fl = getattr(guard, "final_loads", None)
+                    down_base = dict(fl) if isinstance(fl, dict) else self.arm.read_arm_loads()
+            if probe_down_base is None and wps:
+                fl_last = getattr(last_guard, "final_loads", None)
+                probe_down_base = (
+                    dict(fl_last)
+                    if isinstance(fl_last, dict)
+                    else self.arm.read_arm_loads()
+                )
+            return True
+
+        def _close_and_lift_check(z_ref_m: float, *, probed: bool) -> tuple[Any, bool, dict[str, float]]:
+            """Close jaws (without opening), lift straight to LIFT_CLEAR, and run wrist+torque hold check."""
+            if use_tactile:
+                logger.info("Executing waypoint: %s", grasp_wp.label)
+                res = self.arm.close_gripper_until_contact(
+                    **tactile_kwargs,
+                    squeeze_extra_pct=squeeze_extra,
+                )
+                grip_pct = float(res.final_pct)
+            else:
+                res = None
+                grip_pct = float(grasp_wp.joints_deg.get("gripper", t_cur.close_pct))
+                self.arm.move_to_joints(
+                    {**grasp_wp.joints_deg, "gripper": grip_pct},
+                    duration_s=grasp_wp.duration_s,
+                )
+
+            if probed:
+                cur_lift_wps = build_bowl_probe_lift_waypoints(
+                    self.kinematics,
+                    pick_xy,
+                    z_ref_m,
+                    z_hover,
+                    grip_pct,
+                    t_cur.wrist_roll_deg,
+                    t_cur.pick_pitch_deg,
+                    lift_wps,
+                    ws,
+                    joint_limits_deg=joint_limits,
+                )
+            else:
+                cur_lift_wps = [
+                    Waypoint(w.label, {**w.joints_deg, "gripper": grip_pct}, duration_s=w.duration_s)
+                    for w in lift_wps
+                ]
+            self.arm.execute_waypoints(cur_lift_wps, contact_cfg=None)
+            if use_tactile and res is not None and res.contact_detected and recheck_after_lift:
+                res = self.arm.verify_gripper_hold(
+                    held_pct=float(res.final_pct),
+                    **tactile_kwargs,
+                )
+            is_held, _ = self._check_pick_held(
+                res,
+                open_frame,
+                use_wrist_pocket=use_wrist_pocket,
+                use_tactile=use_tactile,
+                debug_dir=debug_dir,
+            )
+            lift_end_pose = dict(cur_lift_wps[-1].joints_deg) if cur_lift_wps else dict(grasp_wp.joints_deg)
+            return res, is_held, lift_end_pose
+
+        # 1. Initial guarded descent, grasp, lift to LIFT_CLEAR, and wrist+torque check
+        z_cur = float(t_cur.pick_xyz[2])
+        if not _run_guarded_descent(descend_wps, z_cur):
+            return _abort_rock_bottom(z_cur)
+
+        grip_res, held, cur_lift_pose = _close_and_lift_check(z_cur, probed=False)
+        if held:
+            return grip_res, False, True, True
+
+        # 2. Lift-and-check bowl step-down loop (-6mm per cycle; opens jaws ONLY above bowl rim)
+        for step_idx in range(1, max_steps + 1):
+            z_next = z_cur - step_down_m
+            if z_next < min_pick_z - 1e-6:
+                if z_cur - min_pick_z >= 0.003:
+                    z_next = min_pick_z
+                else:
+                    logger.info(
+                        "Bowl probe reached min_bowl_pick_z=%.0fmm without holding item; stopping probe.",
+                        min_pick_z * 1000.0,
+                    )
+                    break
+
+            reenter = build_bowl_probe_reenter_waypoints(
+                self.kinematics,
+                pick_xy,
+                z_hover,
+                z_next,
+                t_cur.open_pct,
+                t_cur.wrist_roll_deg,
+                t_cur.pick_pitch_deg,
+                cur_lift_pose,
+                ws,
+                joint_limits_deg=joint_limits,
+                bowl_fence_xy=t_cur.bowl_fence_xy,
+                bowl_rim_z_m=t_cur.bowl_rim_z_m,
+                bowl_radius_m=t_cur.bowl_radius_m,
+                cup_fence_xy=t_cur.cup_fence_xy,
+                cup_rim_z_m=t_cur.cup_xyz[2],
+                cup_radius_m=t_cur.cup_radius_m,
+            )
+            if reenter is None:
+                logger.info(
+                    "Bowl probe step %d/%d re-entry (z=%.0fmm) blocked by IK/fence; stopping probe.",
+                    step_idx,
+                    max_steps,
+                    z_next * 1000.0,
+                )
+                break
+
+            q_pre, reenter_descend = reenter
+            logger.info(
+                "Bowl probe step %d/%d: LIFT_CLEAR check empty at z=%.0fmm -> open above rim & probe z=%.0fmm.",
+                step_idx,
+                max_steps,
+                z_cur * 1000.0,
+                z_next * 1000.0,
+            )
+            self.arm.move_to_joints(q_pre, duration_s=0.7)
+            if not _run_guarded_descent(reenter_descend, z_next):
+                return _abort_rock_bottom(z_next)
+
+            z_cur = z_next
+            grip_res, held, cur_lift_pose = _close_and_lift_check(z_cur, probed=True)
+            if held:
+                logger.info(
+                    "Bowl probe step %d/%d confirmed hold at z=%.0fmm (%s).",
+                    step_idx,
+                    max_steps,
+                    z_cur * 1000.0,
+                    self._format_grip_debug(grip_res),
+                )
+                if update_cached_top and self._measured_bowl is not None:
+                    rim_cap = t_cur.bowl_rim_z_m if t_cur.bowl_rim_z_m is not None else (self._measured_bowl.rim_height_mm / 1000.0)
+                    new_top_mm = max(10, int(round(min(rim_cap, z_cur + bite_depth_m) * 1000.0)))
+                    self._measured_bowl = replace(self._measured_bowl, item_top_z_mm=new_top_mm)
+                    logger.info("Updated cached bowl pile top height to ~%dmm.", new_top_mm)
+                return grip_res, False, True, True
+
+        return grip_res, False, True, False
+
+    def _run_pick_and_lift(
+        self,
+        t_cur: ResolvedActionTargets,
+        pick_lift: list[Waypoint],
+        action_contact: dict[str, Any] | None,
+        *,
+        use_wrist_pocket: bool,
+        use_tactile: bool,
+        debug_dir: Path,
+        open_frame: Any = None,
+    ) -> tuple[Any, bool, bool, bool]:
+        """Run pick-and-lift stage, enabling lift-and-check bowl step-down probing when configured."""
+        bcfg = (self.cfg.get("workspace") or {}).get("bowl_picking") or {}
+        if t_cur.is_bowl_pick and (use_wrist_pocket or use_tactile) and bool(bcfg.get("probe_enabled", True)):
+            return self._execute_bowl_pick_with_probe(
+                t_cur,
+                pick_lift,
+                action_contact,
+                use_wrist_pocket=use_wrist_pocket,
+                use_tactile=use_tactile,
+                debug_dir=debug_dir,
+                open_frame=open_frame,
+            )
+        return self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact), False, False, False
+
     def _execute_action_with_wrist(
         self,
         action: PickDropAction,
@@ -453,42 +895,56 @@ class DrinkAssistantOrchestrator:
                     )
             t_cur, rebuilt, open_frame = t, waypoints, None
 
-        _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-        grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
-
-        max_regrabs = int(scfg.get("max_regrab_attempts", 1))
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
+        max_regrabs = int(scfg.get("max_regrab_attempts", 1))
+        _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+        grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
+            t_cur,
+            pick_lift,
+            action_contact,
+            use_wrist_pocket=use_wrist_pocket,
+            use_tactile=use_tactile,
+            debug_dir=debug_dir,
+            open_frame=open_frame,
+        )
+        if hit_rock_bottom:
+            return False
+
         reacquired = False
         held = True
-        if (use_wrist_pocket or use_tactile) and max_regrabs > 0:
+        if probe_checked and probe_held:
+            held = True
+        elif (use_wrist_pocket or use_tactile) and max_regrabs > 0:
             held = False
             for attempt in range(max_regrabs):
-                held, fill_ratio = self._check_pick_held(
-                    grip_res,
-                    open_frame,
-                    use_wrist_pocket=use_wrist_pocket,
-                    use_tactile=use_tactile,
-                    debug_dir=debug_dir,
-                )
-                if held:
-                    break
-
-                grip_dbg = self._format_grip_debug(grip_res)
-                if fill_ratio is not None:
-                    logger.warning(
-                        "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); re-acquiring target.",
-                        fill_ratio,
-                        grip_dbg,
-                        attempt + 1,
-                        max_regrabs,
-                    )
+                if attempt == 0 and probe_checked:
+                    pass  # Already checked LIFT_CLEAR at end of bowl probe; proceed directly to retry
                 else:
-                    logger.warning(
-                        "Post-lift torque check: jaws appear empty (%s, retry %d/%d); re-acquiring target.",
-                        grip_dbg,
-                        attempt + 1,
-                        max_regrabs,
+                    held, fill_ratio = self._check_pick_held(
+                        grip_res,
+                        open_frame,
+                        use_wrist_pocket=use_wrist_pocket,
+                        use_tactile=use_tactile,
+                        debug_dir=debug_dir,
                     )
+                    if held:
+                        break
+                    grip_dbg = self._format_grip_debug(grip_res)
+                    if fill_ratio is not None:
+                        logger.warning(
+                            "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); re-acquiring target.",
+                            fill_ratio,
+                            grip_dbg,
+                            attempt + 1,
+                            max_regrabs,
+                        )
+                    else:
+                        logger.warning(
+                            "Post-lift torque check: jaws appear empty (%s, retry %d/%d); re-acquiring target.",
+                            grip_dbg,
+                            attempt + 1,
+                            max_regrabs,
+                        )
                 reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
                 if reacq is not None:
                     new_plan, resolved_new = reacq
@@ -510,7 +966,21 @@ class DrinkAssistantOrchestrator:
                     if run_nudge:
                         t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
                     _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-                    grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+                    grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
+                        t_cur,
+                        pick_lift,
+                        action_contact,
+                        use_wrist_pocket=use_wrist_pocket,
+                        use_tactile=use_tactile,
+                        debug_dir=debug_dir,
+                        open_frame=open_frame,
+                    )
+                    if hit_rock_bottom:
+                        return False
+                    if probe_checked:
+                        held = probe_held
+                        if held:
+                            break
                     continue
 
                 pre_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
@@ -520,8 +990,18 @@ class DrinkAssistantOrchestrator:
                 if run_nudge:
                     t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
                 _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-                grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
-                held = True
+                grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
+                    t_cur,
+                    pick_lift,
+                    action_contact,
+                    use_wrist_pocket=use_wrist_pocket,
+                    use_tactile=use_tactile,
+                    debug_dir=debug_dir,
+                    open_frame=open_frame,
+                )
+                if hit_rock_bottom:
+                    return False
+                held = probe_held if probe_checked else True
 
             if reacquired and not held:
                 held, fill_ratio = self._check_pick_held(
@@ -599,7 +1079,7 @@ class DrinkAssistantOrchestrator:
         )
         try:
             jpeg = self._encode_brain_jpeg(replan_img, "plan")
-            alt_plan = self.brain.plan_task(jpeg, alt_query, mode=self.mode)
+            alt_plan = self._call_plan_task(jpeg, alt_query)
         except Exception as exc:
             logger.warning("Alternate-pick replan failed (%s)", exc)
             return None
@@ -624,9 +1104,12 @@ class DrinkAssistantOrchestrator:
         rejected: list[tuple[PickDropAction, ResolvedActionTargets, str, str]] = []
         planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
         last_speak_error = ""
+        fresh_bowl_measured = self._maybe_measure_bowl(plan.actions, frame)
 
         for idx, initial_action in enumerate(plan.actions, start=1):
-            cand_action: PickDropAction | None = initial_action
+            cand_action: PickDropAction | None = self._apply_measured_bowl(
+                initial_action, override_item_top=fresh_bowl_measured
+            )
             slot_resolved = False
             for alt_try in range(max_alt_picks + 1):
                 if cand_action is None:
@@ -896,7 +1379,7 @@ class DrinkAssistantOrchestrator:
                 try:
                     frame = self.cameras.capture_overhead()
                     overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                    plan = self.brain.plan_task(overhead_jpeg, request_text, mode=self.mode)
+                    plan = self._call_plan_task(overhead_jpeg, request_text)
                 except Exception as exc:
                     pre_thread.join(timeout=15.0)
                     logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
@@ -909,7 +1392,7 @@ class DrinkAssistantOrchestrator:
             try:
                 frame = self.cameras.capture_overhead()
                 overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                plan = self.brain.plan_task(overhead_jpeg, request_text, mode=self.mode)
+                plan = self._call_plan_task(overhead_jpeg, request_text)
             except Exception as exc:
                 logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
                 self._speak("Beg pardon, I had trouble checking the tabletop camera just now.")

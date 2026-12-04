@@ -20,6 +20,9 @@ from src.skills.ik_controller import ARM_JOINTS, Waypoint
 logger = logging.getLogger(__name__)
 
 
+ARM_GUARD_JOINTS: tuple[str, ...] = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex")
+
+
 @dataclass(frozen=True)
 class GripResult:
     """Telemetry from STS3215 tactile contact-detection closing."""
@@ -32,6 +35,23 @@ class GripResult:
     final_load: int | None = None
     lag_ticks: int | None = None
     torque_limit: int | None = None
+
+
+@dataclass(frozen=True)
+class ArmGuardResult:
+    """Telemetry from a torque/lag-guarded arm motion (e.g. bowl step-down probe)."""
+
+    triggered: bool
+    reason: str
+    joint: str | None = None
+    load: int | None = None
+    baseline_load: int | None = None
+    load_delta: int | None = None
+    lag_ticks: int | None = None
+    max_load_deltas: dict[str, int] | None = None
+    max_lags: dict[str, int] | None = None
+    final_loads: dict[str, int] | None = None
+    stopped_pose_deg: dict[str, float] | None = None
 
 
 class SafeSO101Arm:
@@ -174,6 +194,191 @@ class SafeSO101Arm:
                 self._bus.write_position(self._calibration.joints[j].motor_id, ticks[j])
             time.sleep(dt)
 
+    def read_arm_loads(self, joints: tuple[str, ...] = ARM_GUARD_JOINTS) -> dict[str, int]:
+        """Read signed STS3215 Present Load (-1000..1000) for selected arm joints."""
+        if self.dry_run or self._bus is None or self._calibration is None:
+            return {j: 0 for j in joints}
+        return {
+            j: self._bus.read_load(self._calibration.joints[j].motor_id)
+            for j in joints
+        }
+
+    def move_to_joints_guarded(
+        self,
+        target_deg: dict[str, float],
+        duration_s: float = 0.45,
+        *,
+        monitored_joints: tuple[str, ...] = ARM_GUARD_JOINTS,
+        baseline_loads: dict[str, int] | None = None,
+        load_delta: int = 185,
+        load_delta_min_lag_ticks: int = 22,
+        load_max: int = 600,
+        stall_ticks: int = 30,
+        stall_consecutive: int = 2,
+        poll_interval_steps: int = 2,
+        settle_delay_s: float = 0.07,
+        log_telemetry: bool = True,
+    ) -> ArmGuardResult:
+        """Interpolate to target_deg while monitoring arm joints for obstruction.
+
+        During active motion, `load_delta` requires simultaneous tracking error
+        (`abs(lag) >= load_delta_min_lag_ticks`) so normal gravity-direction or
+        stiction breakaway swings in free air do not false-trip. After the step
+        reaches its final setpoint (`speed ~ 0`), a stationary settled check compares
+        resting load directly against `baseline_loads`.
+        """
+        self.ensure_torque_enabled()
+        goal = self.clamp_joints(target_deg)
+        dur = max(0.2, float(duration_s))
+
+        if self.dry_run:
+            logger.info("[DRY-RUN] Guarded move (%.2fs) -> %s", dur, {k: round(v, 1) for k, v in goal.items()})
+            self._virtual_pose = goal
+            return ArmGuardResult(
+                triggered=False,
+                reason="ok",
+                max_load_deltas={j: 0 for j in monitored_joints},
+                max_lags={j: 0 for j in monitored_joints},
+                final_loads={j: 0 for j in monitored_joints},
+                stopped_pose_deg=dict(goal),
+            )
+
+        assert self._bus is not None and self._calibration is not None
+        start = self.get_current_pose_deg()
+        base = (
+            {j: int(baseline_loads[j]) for j in monitored_joints}
+            if baseline_loads is not None
+            else self.read_arm_loads(monitored_joints)
+        )
+        steps = max(1, int(dur * self.control_hz))
+        dt = dur / steps
+        poll_every = max(1, int(poll_interval_steps))
+        stall_req = max(1, int(stall_consecutive))
+        min_lag_for_delta = max(0, int(load_delta_min_lag_ticks))
+
+        stall_counts = {j: 0 for j in monitored_joints}
+        max_deltas = {j: 0 for j in monitored_joints}
+        max_lags = {j: 0 for j in monitored_joints}
+        last_loads = dict(base)
+
+        def _fmt_summary() -> str:
+            return " ".join(
+                f"{j}={last_loads[j]:+d}(base={base[j]:+d},maxΔ={max_deltas[j]},maxLag={max_lags[j]}t)"
+                for j in monitored_joints
+            )
+
+        def _freeze_and_return(reason: str, j: str, signed_load: int, delta: int, lag: int) -> ArmGuardResult:
+            motor_map = {name: self._calibration.joints[name].motor_id for name in ARM_JOINTS}
+            actual_all = self._bus.read_all_positions(motor_map)
+            for name in ARM_JOINTS:
+                self._bus.write_position(motor_map[name], actual_all[name])
+            stopped_pose = ticks_to_joints(actual_all, self._calibration)
+            logger.warning(
+                "Arm torque guard TRIPPED (%s on %s: load=%+d base=%+d Δ=%d/%d lag=%+dt/%dt) | %s",
+                reason,
+                j,
+                signed_load,
+                base[j],
+                delta,
+                int(load_delta),
+                lag,
+                int(stall_ticks),
+                _fmt_summary(),
+            )
+            return ArmGuardResult(
+                triggered=True,
+                reason=reason,
+                joint=j,
+                load=signed_load,
+                baseline_load=base[j],
+                load_delta=delta,
+                lag_ticks=lag,
+                max_load_deltas=max_deltas,
+                max_lags=max_lags,
+                final_loads=last_loads,
+                stopped_pose_deg=stopped_pose,
+            )
+
+        final_ticks = joints_to_ticks(goal, self._calibration)
+        for step in range(1, steps + 1):
+            t = step / steps
+            alpha = 0.5 * (1.0 - math.cos(math.pi * t))
+            interp = {
+                j: start[j] + (goal[j] - start[j]) * alpha
+                for j in ARM_JOINTS
+            }
+            ticks = joints_to_ticks(interp, self._calibration)
+            for j in ARM_JOINTS:
+                self._bus.write_position(self._calibration.joints[j].motor_id, ticks[j])
+            time.sleep(dt)
+
+            if step % poll_every != 0 and step != steps:
+                continue
+
+            for j in monitored_joints:
+                mid = self._calibration.joints[j].motor_id
+                signed_load = self._bus.read_load(mid)
+                actual_tick = self._bus.read_position(mid)
+                delta = abs(signed_load - base[j])
+                lag = actual_tick - ticks[j]
+                abs_lag = abs(lag)
+                last_loads[j] = signed_load
+                if delta > max_deltas[j]:
+                    max_deltas[j] = delta
+                if abs_lag > max_lags[j]:
+                    max_lags[j] = abs_lag
+                if abs_lag >= int(stall_ticks):
+                    stall_counts[j] += 1
+                else:
+                    stall_counts[j] = 0
+
+                reason = ""
+                if delta >= int(load_delta) and abs_lag >= min_lag_for_delta:
+                    reason = "load_delta"
+                elif abs(signed_load) >= int(load_max):
+                    reason = "load_max"
+                elif stall_counts[j] >= stall_req:
+                    reason = "stall_lag"
+
+                if reason:
+                    return _freeze_and_return(reason, j, signed_load, delta, lag)
+
+        # Stationary settled check after reaching goal setpoint (immune to motion breakaway transients)
+        if float(settle_delay_s) > 0.0:
+            time.sleep(float(settle_delay_s))
+        for j in monitored_joints:
+            mid = self._calibration.joints[j].motor_id
+            signed_load = self._bus.read_load(mid)
+            actual_tick = self._bus.read_position(mid)
+            delta = abs(signed_load - base[j])
+            lag = actual_tick - final_ticks[j]
+            abs_lag = abs(lag)
+            last_loads[j] = signed_load
+            if abs_lag > max_lags[j]:
+                max_lags[j] = abs_lag
+
+            reason = ""
+            if delta >= int(load_delta):
+                reason = "load_delta"
+            elif abs(signed_load) >= int(load_max):
+                reason = "load_max"
+            elif abs_lag >= int(stall_ticks):
+                reason = "stall_lag"
+
+            if reason:
+                return _freeze_and_return(reason, j, signed_load, delta, lag)
+
+        if log_telemetry:
+            logger.info("Guarded descent OK (%.2fs): %s", dur, _fmt_summary())
+        return ArmGuardResult(
+            triggered=False,
+            reason="ok",
+            max_load_deltas=max_deltas,
+            max_lags=max_lags,
+            final_loads=last_loads,
+            stopped_pose_deg=dict(goal),
+        )
+
     def close_gripper_until_contact(
         self,
         min_close_pct: float = 0.0,
@@ -207,6 +412,11 @@ class SafeSO101Arm:
         self._bus.set_torque_limit(mid, torque_limit)
         try:
             cmd_pct = current_pct
+            span_pct = max(0.0, current_pct - target_min)
+            eff_step = max(0.5, float(step_pct))
+            if span_pct > 6.0 and eff_step > 0.8:
+                # Subdivide short spans (e.g. 21% -> 0% = ~3cm bowl opening) so steps 4-6 sample baseline before pinch contact
+                eff_step = max(0.8, min(eff_step, span_pct / 20.0))
             settle_reads = 0
             actual_tick = prev_tick
             actual_pct = current_pct
@@ -216,7 +426,7 @@ class SafeSO101Arm:
             while cmd_pct > target_min or settle_reads < 3 or (step_idx < 7 and lag_ticks >= stall_ticks):
                 step_idx += 1
                 if cmd_pct > target_min:
-                    cmd_pct = max(target_min, cmd_pct - max(0.5, float(step_pct)))
+                    cmd_pct = max(target_min, cmd_pct - eff_step)
                 else:
                     settle_reads += 1
                 cmd_tick = grip_cal.pct_to_tick(cmd_pct)
@@ -244,13 +454,14 @@ class SafeSO101Arm:
                         f"load={load:4d}/1000 {current_ma:5.0f}mA lag={lag_ticks:+4d}t{base_str}"
                     )
 
-                if step_idx >= 5 and abs(actual_tick - prev_tick) <= 4 and lag_ticks >= stall_ticks:
+                not_at_empty_stop = actual_pct > (target_min + 2.2)
+                if step_idx >= 5 and not_at_empty_stop and abs(actual_tick - prev_tick) <= 4 and lag_ticks >= stall_ticks:
                     stall_count += 1
                 else:
                     stall_count = 0
                 prev_tick = actual_tick
 
-                load_rise_hit = step_idx >= 7 and load >= (baseline_load + load_delta) and lag_ticks >= stall_ticks
+                load_rise_hit = step_idx >= 7 and not_at_empty_stop and load >= (baseline_load + load_delta) and lag_ticks >= stall_ticks
                 hard_cap_hit = step_idx >= 7 and load >= load_threshold
                 if stall_count >= 2 or load_rise_hit or hard_cap_hit:
                     hold_pct = max(target_min, actual_pct - float(squeeze_extra_pct))
@@ -332,7 +543,7 @@ class SafeSO101Arm:
         load = abs(self._bus.read_load(mid))
         current_ma = self._bus.read_current_ma(mid)
 
-        if actual_pct > target_min + 1.0 and (load >= load_threshold or lag_ticks >= stall_ticks):
+        if actual_pct > target_min + 2.2 and (load >= load_threshold or lag_ticks >= stall_ticks):
             logger.info(
                 "Post-lift hold confirmed at %.1f%% (%.1fdeg, cmd=%.1f%%, load=%d/%d, torque_lim=%d, lag=%+dt, %.0fmA)",
                 actual_pct,

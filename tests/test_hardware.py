@@ -359,6 +359,16 @@ def test_post_lift_verify_gripper_hold_and_drop_detection(monkeypatch) -> None:
     assert res_empty.final_load == 90
     assert res_empty.torque_limit == 550
 
+    # 2b) Empty jaws sitting at 0% closed endstop with +16t residual lag must NOT false-trigger stall_count
+    arm._bus.read_all_positions.return_value = {j: 2048 for j in cal.joints} | {"gripper": 1208}
+    arm._bus.read_position.side_effect = lambda _mid: max(1010, last_written["tick"] + 16)
+    arm._bus.read_load.return_value = 64
+    res_endstop = arm.close_gripper_until_contact(
+        min_close_pct=0.0, load_threshold=290, load_delta=45, torque_limit=550, squeeze_extra_pct=6.0
+    )
+    assert res_endstop.contact_detected is False
+    assert arm.verify_gripper_hold(held_pct=0.0, load_threshold=290, load_delta=45, torque_limit=550).contact_detected is False
+
     # 3) End-to-end execute_waypoints: GRASP hits mat load, LIFT_CLEAR re-check catches empty jaws
     poses = {j: 0.0 for j in arm_cfg["home_pose_deg"]}
     grasp_poses = {**poses, "gripper": 40.0}
@@ -459,3 +469,196 @@ def test_relax_at_home_disables_torque_only_at_home_and_reenables_on_move(monkey
     assert arm.relax_at_home() is False
     assert arm._torque_enabled is True
     arm._bus.set_torque.assert_not_called()
+
+
+def test_move_to_joints_guarded_detects_signed_load_delta_ceiling_and_stall(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr("src.hardware.arm.time.sleep", lambda _s: None)
+    pose0 = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": 0.0,
+        "elbow_flex": 0.0,
+        "wrist_flex": 0.0,
+        "wrist_roll": 0.0,
+        "gripper": 75.0,
+    }
+    target = {**pose0, "shoulder_lift": 10.0, "elbow_flex": -10.0}
+    arm_cfg = {
+        "port": "/dev/null",
+        "id": "test",
+        "control_hz": 20,
+        "home_pose_deg": pose0,
+        "joint_limits_deg": {
+            "shoulder_pan": [-110.0, 110.0],
+            "shoulder_lift": [-95.0, 95.0],
+            "elbow_flex": [-100.0, 181.0],
+            "wrist_flex": [-100.0, 110.0],
+            "wrist_roll": [-150.0, 150.0],
+            "gripper": [0.0, 100.0],
+        },
+    }
+    cal = ArmCalibration(
+        robot_id="test",
+        joints={
+            "shoulder_pan": JointCalibration(1, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "shoulder_lift": JointCalibration(2, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "elbow_flex": JointCalibration(3, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "wrist_flex": JointCalibration(4, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "wrist_roll": JointCalibration(5, zero_tick=2048, min_tick=1024, max_tick=3072),
+            "gripper": JointCalibration(6, zero_tick=1500, min_tick=1000, max_tick=2000),
+        },
+    )
+    arm = SafeSO101Arm(arm_cfg, dry_run=False)
+    arm._calibration = cal
+    arm._bus = MagicMock()
+    arm._torque_enabled = True
+
+    written: dict[int, int] = {jc.motor_id: jc.zero_tick for jc in cal.joints.values()}
+    written[6] = cal.joints["gripper"].pct_to_tick(75.0)
+    arm._bus.write_position.side_effect = lambda mid, tick: written.__setitem__(mid, tick)
+    arm._bus.read_all_positions.side_effect = lambda m: {j: written[mid] for j, mid in m.items()}
+    arm._bus.read_position.side_effect = lambda mid: written[mid]
+
+    # 1) Clean move with normal steady gravity load (+240 on shoulder_lift) -> no trigger
+    base = {"shoulder_pan": 10, "shoulder_lift": 240, "elbow_flex": -180, "wrist_flex": 40}
+    arm._bus.read_load.side_effect = lambda mid: {1: 15, 2: 265, 3: -160, 4: 45}[mid]
+    res_ok = arm.move_to_joints_guarded(target, duration_s=0.3, baseline_loads=base, load_delta=150)
+    assert res_ok.triggered is False
+    assert res_ok.reason == "ok"
+
+    # 1b) Free-air motion breakaway PWM swing (elbow_flex +116 -> -52 with lag=-9t < min_lag) settling back to +110 MUST NOT trip!
+    written.update({1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048})
+    base2 = {"shoulder_pan": -26, "shoulder_lift": 163, "elbow_flex": 116, "wrist_flex": 36}
+    poll_count = {"n": 0}
+
+    def _free_air_breakaway_load(mid: int) -> int:
+        if mid == 3:
+            poll_count["n"] += 1
+            # First few motion polls swing negative during downward breakaway, final settled poll returns near baseline
+            return -52 if poll_count["n"] <= 3 else 110
+        return {1: -26, 2: 145, 4: 36}[mid]
+
+    arm._bus.read_load.side_effect = _free_air_breakaway_load
+    arm._bus.read_position.side_effect = lambda mid: (written[mid] - 9) if mid == 3 and poll_count["n"] < 3 else written[mid]
+    res_breakaway = arm.move_to_joints_guarded(
+        target,
+        duration_s=0.3,
+        baseline_loads=base2,
+        load_delta=150,
+        load_delta_min_lag_ticks=16,
+    )
+    assert res_breakaway.triggered is False
+    assert res_breakaway.reason == "ok"
+
+    # 2) Bowl floor relieves/reverses gravity load on shoulder_lift (+240 -> +40, signed Δ=200 >= 150) at settle -> triggers!
+    written.update({1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048})
+    arm._bus.read_position.side_effect = lambda mid: written[mid]
+    arm._bus.read_load.side_effect = lambda mid: {1: 10, 2: 40, 3: -180, 4: 40}[mid]
+    res_delta = arm.move_to_joints_guarded(target, duration_s=0.3, baseline_loads=base, load_delta=150)
+    assert res_delta.triggered is True
+    assert res_delta.reason == "load_delta"
+    assert res_delta.joint == "shoulder_lift"
+    assert res_delta.load_delta == 200
+
+    # 3) Mechanical stall lag on elbow_flex (>= 30 ticks for 2 consecutive polls) -> triggers!
+    written.update({1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048})
+    arm._bus.read_load.side_effect = lambda mid: {1: 10, 2: 240, 3: -180, 4: 40}[mid]
+    arm._bus.read_position.side_effect = lambda mid: (written[mid] + 45) if mid == 3 else written[mid]
+    res_stall = arm.move_to_joints_guarded(
+        target, duration_s=0.4, baseline_loads=base, load_delta=150, stall_ticks=30, stall_consecutive=2
+    )
+    assert res_stall.triggered is True
+    assert res_stall.reason == "stall_lag"
+    assert res_stall.joint == "elbow_flex"
+
+
+def test_bowl_probe_debug_script_dry_run_catch_and_rock_bottom() -> None:
+    from unittest.mock import MagicMock
+
+    from scripts.test_bowl_probe import main as bowl_probe_main
+    from scripts.test_bowl_probe import run_bowl_probe_debug
+    from src.config import load_hardware_config
+    from src.hardware.arm import ArmGuardResult, GripResult
+
+    # 1) CLI dry-run against real config/hardware.yaml succeeds cleanly
+    assert bowl_probe_main(["--xy", "0.200", "0.000", "--rim-height-mm", "80", "--start-z-mm", "55", "--dry-run"]) == 0
+
+    cfg = load_hardware_config("config/hardware.yaml")
+
+    # 2) Mocked arm: misses initial pinch, misses step 1, catches on step 2
+    arm_catch = MagicMock()
+    arm_catch.read_arm_loads.return_value = {"shoulder_pan": 0, "shoulder_lift": 220, "elbow_flex": -140, "wrist_flex": 30}
+    arm_catch.move_to_joints_guarded.return_value = ArmGuardResult(
+        triggered=False,
+        reason="ok",
+        max_load_deltas={"shoulder_pan": 8, "shoulder_lift": 35, "elbow_flex": 24, "wrist_flex": 12},
+        max_lags={"shoulder_pan": 2, "shoulder_lift": 6, "elbow_flex": 5, "wrist_flex": 3},
+        final_loads={"shoulder_pan": 4, "shoulder_lift": 245, "elbow_flex": -130, "wrist_flex": 35},
+    )
+    arm_catch.close_gripper_until_contact.side_effect = [
+        GripResult(contact_detected=False, final_pct=0.0, peak_load=80, peak_current_ma=40.0),
+        GripResult(contact_detected=False, final_pct=0.0, peak_load=85, peak_current_ma=45.0),
+        GripResult(contact_detected=True, final_pct=15.0, peak_load=255, peak_current_ma=130.0),
+    ]
+    arm_catch.verify_gripper_hold.return_value = GripResult(
+        contact_detected=True, final_pct=15.0, peak_load=255, peak_current_ma=130.0
+    )
+
+    s_catch = run_bowl_probe_debug(
+        cfg,
+        x_m=0.200,
+        y_m=0.000,
+        rim_height_mm=80,
+        start_z_mm=55,
+        retract_mm=12,
+        descend_mm=18,
+        max_steps=6,
+        release_back=False,
+        dry_run=True,
+        arm_instance=arm_catch,
+    )
+    assert s_catch.outcome == "CAUGHT"
+    assert s_catch.probe_steps_run == 2
+    assert s_catch.post_lift_held is True
+    assert s_catch.final_z_m == pytest.approx(s_catch.start_z_m - 0.012, abs=1e-4)
+    assert s_catch.peak_clean_load_deltas["shoulder_lift"] == 35
+    # Verify bowl debug script defaults to 3.0cm (~20.8%) jaw opening, not 75%
+    pre_call_pose = arm_catch.move_to_joints.call_args_list[1].args[0]
+    assert 19.0 <= pre_call_pose["gripper"] <= 23.0
+    arm_catch.move_home.assert_called()
+
+    # 3) Mocked arm: trips rock-bottom guard on probe step 1 -> aborts cleanly
+    arm_rb = MagicMock()
+    arm_rb.read_arm_loads.return_value = {"shoulder_pan": 0, "shoulder_lift": 220, "elbow_flex": -140, "wrist_flex": 30}
+    arm_rb.close_gripper_until_contact.return_value = GripResult(
+        contact_detected=False, final_pct=0.0, peak_load=80, peak_current_ma=40.0
+    )
+    arm_rb.move_to_joints_guarded.side_effect = lambda *_a, **_kw: (
+        ArmGuardResult(
+            triggered=True,
+            reason="load_delta",
+            joint="shoulder_lift",
+            load=30,
+            baseline_load=220,
+            load_delta=190,
+            lag_ticks=14,
+        )
+        if arm_rb.close_gripper_until_contact.call_count >= 1
+        else ArmGuardResult(triggered=False, reason="ok")
+    )
+
+    s_rb = run_bowl_probe_debug(
+        cfg,
+        x_m=0.200,
+        y_m=0.000,
+        rim_height_mm=80,
+        start_z_mm=55,
+        release_back=False,
+        dry_run=True,
+        arm_instance=arm_rb,
+    )
+    assert s_rb.outcome == "ROCK_BOTTOM"
+    assert s_rb.rock_bottom_guard is not None
+    assert s_rb.rock_bottom_guard.triggered is True
+    arm_rb.move_home.assert_called()
