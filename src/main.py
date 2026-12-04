@@ -61,7 +61,7 @@ class MeasuredBowl:
 
 
 class DrinkAssistantOrchestrator:
-    """Executes zero-shot cocoa-treat and toy-mode tabletop pick-and-drop requests."""
+    """Executes zero-shot tabletop pick-and-drop requests (treats and small objects)."""
 
     def __init__(
         self,
@@ -72,8 +72,9 @@ class DrinkAssistantOrchestrator:
         arm: SafeSO101Arm,
         gatekeeper: VoiceGatekeeper | None = None,
         verify_drops: bool | None = None,
-        mode: Literal["cocoa", "toy"] = "cocoa",
+        mode: str = "toy",
     ) -> None:
+        del mode
         self.cfg = cfg
         self.calibration = calibration
         self.brain = brain
@@ -86,7 +87,7 @@ class DrinkAssistantOrchestrator:
             if verify_drops is None
             else bool(verify_drops)
         )
-        self.mode: Literal["cocoa", "toy"] = mode
+        self.mode: str = "toy"
         self.kinematics = SO101Kinematics(cfg["kinematics"])
         self._measured_bowl: MeasuredBowl | None = None
 
@@ -289,7 +290,7 @@ class DrinkAssistantOrchestrator:
                 open_frame,
                 self.cfg,
                 pitch_deg=t_cur.pick_pitch_deg,
-                prefer_bright=(self.mode == "cocoa"),
+                prefer_bright=(action.item_type in ("marshmallow", "sugar_cube")),
             )
             dbg_name = "wrist_servo_debug.jpg" if pass_idx == 0 else "wrist_servo_trim_debug.jpg"
             cv2.imwrite(str(debug_dir / dbg_name), vis)
@@ -540,7 +541,7 @@ class DrinkAssistantOrchestrator:
             closed_frame,
             self.cfg,
             reference_open_bgr=open_frame,
-            prefer_bright=(self.mode == "cocoa"),
+            prefer_bright=False,
         )
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
@@ -1453,27 +1454,16 @@ class DrinkAssistantOrchestrator:
 
 
 def run_cli(orchestrator: DrinkAssistantOrchestrator) -> None:
-    """Interactive text CLI loop supporting live switching between cocoa and toy modes."""
-    print(
-        f"SO-101 Marshmallow Butler CLI ready (mode={orchestrator.mode}). "
-        "Type a request, 'toy mode', 'cocoa mode', or 'quit'."
-    )
+    """Interactive text CLI loop for tabletop pick-and-place requests."""
+    print("SO-101 Marshmallow Butler CLI ready. Type a request or 'quit'.")
     while True:
         try:
-            text = input(f"\n[{orchestrator.mode}] Request> ").strip()
+            text = input("\nRequest> ").strip()
         except (EOFError, KeyboardInterrupt):
             break
         low = text.lower()
         if not text or low in {"q", "quit", "exit"}:
             break
-        if low in {"toy", "toy mode", "play mode"}:
-            orchestrator.mode = "toy"
-            print("Switched to TOY mode (general mini-manipulator + width/height/wrist-roll adaptation).")
-            continue
-        if low in {"cocoa", "cocoa mode", "drink mode"}:
-            orchestrator.mode = "cocoa"
-            print("Switched to COCOA mode (kid-safe drink treats only).")
-            continue
         orchestrator.handle_request(text)
 
 
@@ -1482,27 +1472,21 @@ def handle_voice_transcript(
     gatekeeper: VoiceGatekeeper,
     transcript: str,
 ) -> bool:
-    """Evaluate one transcript with local Gemma and dispatch or switch mode. Returns True if handled."""
+    """Evaluate one transcript with local Gemma and dispatch if actionable. Returns True if handled."""
     text = transcript.strip()
     if not text or gatekeeper.is_muted:
         return False
 
     logger.info("Heard transcript: %s", text)
-    decision = fast_match_transcript(text, mode=orchestrator.mode)
+    decision = fast_match_transcript(text)
     if decision is not None:
         logger.info("Fast-matched command -> %s", decision)
     else:
         try:
-            decision = gatekeeper.evaluate_transcript(text, mode=orchestrator.mode)
+            decision = gatekeeper.evaluate_transcript(text)
         except Exception as exc:
             logger.warning("Local Gemma gatekeeper request failed (%s); ignoring transcript.", exc)
             return False
-    if decision.mode_switch in ("cocoa", "toy"):
-        orchestrator.mode = decision.mode_switch
-        logger.info("Switched assistant mode -> %s", orchestrator.mode)
-        if decision.reply:
-            gatekeeper.speak(decision.reply)
-        return True
 
     if not decision.dispatch:
         if decision.reply:
@@ -1523,16 +1507,12 @@ def run_voice_loop(
     voice_cfg = orchestrator.cfg["voice"]
     gatekeeper.warmup_tts()
     gatekeeper.warmup_llm()
-    ready_greeting = (
-        "At your service. Mr. S More here, ready to serve cocoa treats."
-        if orchestrator.mode == "cocoa"
-        else "At your service. Mr. S More here in toy mode, ready to tidy up."
-    )
+    ready_greeting = "At your service. Mr. S More here, ready to help."
     print(f"[ROBOT] {ready_greeting}")
     gatekeeper.speak(ready_greeting)
 
     if use_stdin:
-        print(f"Voice gatekeeper active (stdin mode, mode={orchestrator.mode}). Waiting for transcripts...")
+        print("Voice gatekeeper active (stdin mode). Waiting for transcripts...")
         while True:
             try:
                 transcript = input().strip()
@@ -1543,8 +1523,7 @@ def run_voice_loop(
 
     print(
         f"Voice gatekeeper active (mic={voice_cfg.get('capture_device', 'default')}, "
-        f"speaker={voice_cfg.get('playback_device', 'default')}, "
-        f"mode={orchestrator.mode}). Listening..."
+        f"speaker={voice_cfg.get('playback_device', 'default')}). Listening..."
     )
     asr = WhisperASRClient(voice_cfg)
     stop_event = threading.Event()
@@ -1632,7 +1611,7 @@ def main() -> None:
     parser.add_argument("--config", default="config/hardware.yaml")
     parser.add_argument("--calibration", default="config/calibration.yaml")
     parser.add_argument("--mode", choices=["cli", "voice"], default="cli")
-    parser.add_argument("--toy-mode", action="store_true", help="Start in general Toy Mode instead of Cocoa Mode.")
+    parser.add_argument("--toy-mode", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stdin", action="store_true", help="In voice mode, read transcripts from stdin instead of mic/Whisper ASR.")
     parser.add_argument("--dry-run", action="store_true", help="Plan and solve IK without moving hardware.")
     parser.add_argument("--no-verify", action="store_true", help="Skip post-drop Gemini verification.")
@@ -1672,10 +1651,6 @@ def main() -> None:
     )
     cameras = DualCameraRig(cfg["cameras"])
     gatekeeper = VoiceGatekeeper(cfg["voice"]) if args.mode == "voice" else None
-    default_mode = str(cfg.get("workspace", {}).get("default_mode", "cocoa")).strip().lower()
-    initial_mode: Literal["cocoa", "toy"] = (
-        "toy" if (args.toy_mode or default_mode == "toy") else "cocoa"
-    )
 
     with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
         arm.move_home()
@@ -1690,7 +1665,6 @@ def main() -> None:
             arm=arm,
             gatekeeper=gatekeeper,
             verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
-            mode=initial_mode,
         )
         if args.mode == "voice":
             assert gatekeeper is not None

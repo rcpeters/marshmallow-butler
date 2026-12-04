@@ -9,7 +9,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator
 
 import httpx
 
@@ -170,17 +170,18 @@ class VoiceGatekeeper:
     def evaluate_transcript(
         self,
         transcript: str,
-        mode: Literal["cocoa", "toy"] = "cocoa",
+        mode: str = "toy",
         timeout_s: float = 30.0,
     ) -> GatekeeperDecision:
         """Send an ASR transcript to local Gemma to filter chatter vs. actionable requests."""
+        del mode
         text = transcript.strip()
-        if not should_evaluate_transcript(text, mode=mode):
+        if not should_evaluate_transcript(text):
             return GatekeeperDecision(dispatch=False, reply="", request_text="")
 
         payload = {
             "model": self.gemma_model,
-            "messages": build_gatekeeper_messages(text, mode),
+            "messages": build_gatekeeper_messages(text),
             "temperature": 0.25,
             "max_tokens": 70,
             "response_format": {"type": "json_object"},
@@ -193,11 +194,8 @@ class VoiceGatekeeper:
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
         decision = parse_gatekeeper_json(content)
-        if not decision.dispatch and decision.mode_switch == "none" and not addresses_mr_smore(text):
-            low_reply = decision.reply.lower()
-            is_cocoa_refusal = mode == "cocoa" and ("cocoa mode" in low_reply or "toy mode" in low_reply)
-            if not is_cocoa_refusal:
-                return GatekeeperDecision(dispatch=False, reply="", request_text="", mode_switch="none")
+        if not decision.dispatch and not addresses_mr_smore(text):
+            return GatekeeperDecision(dispatch=False, reply="", request_text="")
         return decision
 
     def warmup_llm(self, timeout_s: float = 60.0) -> None:

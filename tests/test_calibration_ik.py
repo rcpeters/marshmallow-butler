@@ -360,12 +360,13 @@ def test_toy_mode_heights_roll_window_and_gatekeeper_switch() -> None:
         servo_deg = -1.0 * raw_roll
         assert -40.0 <= servo_deg <= 140.0
 
-    switch_decision = parse_gatekeeper_json(
-        '{"dispatch": false, "mode_switch": "toy", "reply": "Toy mode ready!", "request_text": ""}'
+    # Check unified height + wrist_roll window + gatekeeper JSON parsing
+    ok_decision = parse_gatekeeper_json(
+        '{"dispatch": true, "reply": "Right away!", "request_text": "put marshmallow in cup"}'
     )
-    assert switch_decision.dispatch is False
-    assert switch_decision.mode_switch == "toy"
-    assert switch_decision.reply == "Toy mode ready!"
+    assert ok_decision.dispatch is True
+    assert ok_decision.reply == "Right away!"
+    assert ok_decision.request_text == "put marshmallow in cup"
 
 
 def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
@@ -1326,7 +1327,7 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
         bowl_rim_height_mm=85,
         item_top_z_mm=60,
     )
-    t_bowl = compute_action_targets(cfg, cal, bowl_action, mode="cocoa")
+    t_bowl = compute_action_targets(cfg, cal, bowl_action)
     assert t_bowl.is_bowl_pick is True
     assert t_bowl.bowl_rim_z_m == pytest.approx(0.085, abs=1e-4)
     assert t_bowl.item_top_z_m == pytest.approx(0.060, abs=1e-4)

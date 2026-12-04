@@ -8,7 +8,7 @@ A brief end-to-end summary of what happens from a spoken/CLI request to dropping
 
 ## 2. 3D Target Mapping & Reach Strategy
 1. `MatCalibration.pixel_to_base_xyz` (`src/skills/calibration.py`) removes wide-angle barrel distortion (`lens_k1`), applies the 6-marker ArUco homography, and adjusts for camera height parallax (`item_point_z_m` and cup rim height).
-2. `pick_planner.py` computes snug open/close gripper percentages from the marshmallow width and applies signed **radial sag / reach compensation** around `sag_ref_r_m` (`0.20 m`).
+2. `pick_planner.py` computes snug open/close gripper percentages from the item width, applies toy-style height/wrist-roll adaptation for tabletop picks, and applies signed **radial sag / reach compensation** around `sag_ref_r_m` (`0.20 m`).
 3. `ik_controller.py` chooses a strictly **-90° top-down** pick inside the inner `90` / `90/20` green zones (`r <= ~27 cm`, `#162619` / `#1d2d1f`) or a **-20° pitched** pick in the outer `20` zone (`~28–42 cm`, `#233224`, where it adds `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y` offsets). Cup drops use `-90°`, `-20°`, or a steep `-85°..-35°` rescue angle for tall close-in mugs.
 
 ## 3. 3D Cup Fencing & Alternate-Pick Fallback

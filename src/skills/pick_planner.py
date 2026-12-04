@@ -158,9 +158,10 @@ def compute_action_targets(
     cfg: dict[str, Any],
     calibration: MatCalibration,
     action: PickDropAction,
-    mode: Literal["cocoa", "toy"] = "cocoa",
+    mode: str = "toy",
 ) -> ResolvedActionTargets:
     """Convert one Gemini PickDropAction into calibrated 3D pose, grip width, and wrist roll."""
+    del mode
     ws = cfg["workspace"]
     kin_cfg = cfg["kinematics"]
     profiles = ws["gripper_profiles"]
@@ -192,7 +193,7 @@ def compute_action_targets(
         bite_depth_m = float(bcfg.get("bite_depth_m", 0.012))
         min_bowl_floor = float(bcfg.get("min_bowl_pick_z_m", 0.008))
         z_pick = max(min_bowl_floor, item_top_z_m - bite_depth_m)
-    elif mode == "toy" and toy_cfg.get("use_estimated_height", True):
+    elif toy_cfg.get("use_estimated_height", True):
         z_visual, z_pick = resolve_toy_pick_heights(
             action.estimated_height_mm,
             toy_cfg=toy_cfg,
@@ -263,9 +264,7 @@ def compute_action_targets(
     width_m = pinch_w_m if pinch_w_m > 0.002 else box_w_m
     length_m = max(width_m, box_l_m)
 
-    max_open_pct = (
-        float(toy_cfg.get("open_pct", profiles["open_pct"])) if mode == "toy" else float(profiles["open_pct"])
-    )
+    max_open_pct = float(toy_cfg.get("open_pct", profiles["open_pct"]))
     max_jaw_m = float(profiles.get("max_jaw_width_m", 0.055))
     min_jaw_m = float(profiles.get("min_jaw_width_m", 0.0))
     open_jaw_limit_m = min_jaw_m + (max_open_pct / 100.0) * (max_jaw_m - min_jaw_m)
@@ -295,7 +294,7 @@ def compute_action_targets(
 
     wrist_roll_deg = (
         compute_wrist_roll_deg(pinch_angle_rad, (px_cmd, py_cmd), kin_cfg, toy_cfg)
-        if (mode == "toy" and toy_cfg.get("use_wrist_roll", True))
+        if toy_cfg.get("use_wrist_roll", True)
         else 0.0
     )
 
@@ -573,7 +572,7 @@ def mark_rejected_pick_overlay(
 def resolve_action_contact_cfg(
     contact_cfg: dict[str, Any] | None,
     item_type: str,
-    mode: Literal["cocoa", "toy"] = "cocoa",
+    mode: str = "toy",
 ) -> dict[str, Any] | None:
     """Resolve STS3215 tactile contact parameters for one item_type (mode kept for signature compatibility)."""
     del mode

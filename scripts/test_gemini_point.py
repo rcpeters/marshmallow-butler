@@ -24,7 +24,7 @@ def main() -> None:
     parser.add_argument("--config", default="config/hardware.yaml")
     parser.add_argument("--calibration", default="config/calibration.yaml")
     parser.add_argument("--prompt", default="Put one mini marshmallow in the cup")
-    parser.add_argument("--toy-mode", action="store_true", help="Test general Toy Mode planner + height/roll adaptation.")
+    parser.add_argument("--toy-mode", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--image", default=None, help="Optional static overhead image for offline test.")
     parser.add_argument("--out", default="data/gemini_points_debug.png")
     parser.add_argument("--move-pregrasp", action="store_true", help="Move arm 5cm above first pick point.")
@@ -33,7 +33,7 @@ def main() -> None:
 
     cfg = load_hardware_config(args.config)
     cameras = DualCameraRig(cfg["cameras"])
-    planner_mode = "toy" if args.toy_mode else "cocoa"
+    planner_mode = "toy"
 
     arm_ctx: contextlib.AbstractContextManager[SafeSO101Arm | None] = (
         SafeSO101Arm(cfg["arm"], dry_run=args.dry_run)

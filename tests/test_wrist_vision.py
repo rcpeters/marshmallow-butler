@@ -152,7 +152,7 @@ def test_orchestrator_wrist_nudge_and_regrab_on_empty_pocket(tmp_path) -> None:
         arm=arm,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     plan = PlanResponse(
         feasible=True,
@@ -501,7 +501,7 @@ def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp
         arm=arm,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     initial_plan = PlanResponse(
         feasible=True,
@@ -539,7 +539,7 @@ def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp
         arm=arm2,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     assert orch2._execute_plan(initial_plan, frame=None, request_text="marshmallow") is False
     executed_labels = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
@@ -628,7 +628,7 @@ def test_wrist_disabled_skips_wrist_camera_and_retries_on_tactile_miss() -> None
         arm=arm,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     assert orch._execute_plan(initial_plan, frame=None, request_text="marshmallow") is True
     cams.capture_wrist.assert_not_called()
@@ -687,7 +687,7 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
         arm=MagicMock(),
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
 
     # 1) Default ('or'): empty wrist + tactile True -> held=True
@@ -871,7 +871,7 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
         arm=arm,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     plan = PlanResponse(
         feasible=True,
@@ -1034,7 +1034,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
         arm=arm,
         gatekeeper=gk,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
 
     # 1) First request: measures bowl via side view & speaks announcement
@@ -1179,7 +1179,7 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
         arm=arm1,
         gatekeeper=None,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     orch1._measured_bowl = MeasuredBowl(
         center_xy=(0.210, -0.070), rim_height_mm=85, diameter_mm=130, radius_m=0.065, item_top_z_mm=60
@@ -1232,7 +1232,7 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
         arm=arm2,
         gatekeeper=gk2,
         verify_drops=False,
-        mode="cocoa",
+        mode="toy",
     )
     assert orch2._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is False
     assert arm2.move_home.call_count == 1

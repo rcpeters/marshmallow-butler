@@ -200,49 +200,25 @@ Given an overhead camera image of the workspace mat and a target item name:
 3. If visible, set found=true and output pick_point=[y, x] in normalized 0..1000 coordinates at the exact center of the target item."""
 
 
-_PLAN_PROMPT_COCOA = """You are the vision and spatial planner for a kid-safe hot cocoa Marshmallow Butler robot arm (SO-101).
-MODE: COCOA MODE (edible drink treats ONLY).
+_PLAN_SYSTEM_PROMPT = """You are the vision and spatial planner for a friendly, kid-safe SO-101 Marshmallow Butler & tabletop mini-manipulator arm (with compliant TPU jaws).
+You can pick up small, lightweight, dry tabletop objects — both drink treats (marshmallows, sugar cubes, small candies) and small everyday objects (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys) — and place them in the cup.
 Given an overhead camera image of the workspace and a user's request:
-1. Check whether a cup AND the requested drink treat (marshmallows, sugar cubes, or small drink-safe candy/biscuit) are clearly visible.
-2. SAFETY GATE: If the user asks for a non-food object (Lego, coin, toy, battery, eraser, hardware, etc.), refuse by setting feasible=false, actions=[], and explaining in spoken_reply that cocoa mode only puts drink treats into cocoa cups (suggest switching to toy mode for non-food items).
-3. Map each treat to item_type:
-   - 'sugar_cube' for sugar cubes or hard small candies
-   - 'marshmallow' for mini marshmallows, regular marshmallows, or soft treats
-4. If anything required is missing or the item looks too wide (>5 cm) or unsafe, set feasible=false, actions=[], and explain kindly in spoken_reply.
-5. Otherwise set feasible=true and output one action per requested item using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
-   - pick_point: exact center of the item to grasp.
-   - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
-   - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis.
-   - estimated_height_mm: approximate physical height in millimeters above the mat.
-   - cup_point: center of the open top rim of the target cup.
-   - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
-   - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen treat sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that treat above the mat; leave all three null for loose treats on the flat mat.
-6. When choosing among multiple identical visible treats:
-   - Always prefer loose treats sitting directly on the flat mat first, using a supply bowl ONLY when no clear loose mat treats are available or the user specifically asks for the bowl.
-   - Prefer treats clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
-   - When picking from a bowl, prefer a treat near the top/middle of the densest cluster of treats inside the bowl, well clear of the bowl's inner walls. Never select any item crossed out with a red X.
-If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'There you go, dropped into your cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
-
-_PLAN_PROMPT_TOY = """You are the vision and spatial planner for a general tabletop mini-manipulator (SO-101 arm with compliant ~5 cm TPU jaws).
-MODE: TOY / FREE-PICK MODE (any small, lightweight, dry tabletop object into the cup).
-Given an overhead camera image of the workspace and a user's request:
-1. Check whether a target cup AND the requested small tabletop object(s) are clearly visible.
-2. SAFETY CHECK: Refuse (feasible=false, actions=[]) if the item appears clearly too wide for a ~5 cm gripper, heavy/dense metal, liquid-filled, sharp, or hazardous.
+1. Check whether a target cup AND the requested item(s) are clearly visible.
+2. SAFETY CHECK: Refuse (feasible=false, actions=[]) if the item is clearly too wide for the open gripper (>5 cm), heavy/dense metal, liquid-filled, sharp, or hazardous, or if the cup or requested item is missing.
 3. Map each object to an item_type grip profile:
-   - 'marshmallow' for soft, squishy, foam, plush, or delicate items
-   - 'sugar_cube' for small crisp cubes
+   - 'marshmallow' for marshmallows or soft, squishy, foam, plush, or delicate items
+   - 'sugar_cube' for sugar cubes or small crisp cubes/candies
    - 'rigid_object' for solid/rigid items (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys)
 4. Otherwise set feasible=true and output one action per requested item using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
-   - pick_point: exact center of mass / grasp center of the object.
-   - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target object.
-   - grasp_p1, grasp_p2: two opposite outer edges across the object's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
-   - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 25 for tall block).
+   - pick_point: exact center of mass / grasp center of the item.
+   - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
+   - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
+   - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 15 for mini marshmallow, 25 for tall block).
    - cup_point: center of the open top rim of the target cup.
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen object sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that object above the mat; leave all three null for loose objects on the flat mat.
-6. When choosing among multiple identical visible items:
+   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that item above the mat; leave all three null for loose items on the flat mat.
+5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
    - When picking from a bowl, prefer an item near the top/middle of the densest cluster inside the bowl, well clear of the bowl's inner walls. Never select any item crossed out with a red X.
@@ -373,18 +349,18 @@ class GeminiHydrogenBrain:
         self,
         overhead_jpeg: bytes,
         request_text: str,
-        mode: Literal["cocoa", "toy"] = "cocoa",
+        mode: str = "toy",
         bowl_context: str = "",
     ) -> PlanResponse:
         """Analyze one stationary overhead frame + text request and return a structured plan."""
-        system_prompt = _PLAN_PROMPT_TOY if mode == "toy" else _PLAN_PROMPT_COCOA
+        del mode
         prompt = f"User request: {request_text}"
         if bowl_context.strip():
             prompt = f"{prompt}\n{bowl_context.strip()}"
         return self._generate_structured(
             overhead_jpeg=overhead_jpeg,
             user_prompt=prompt,
-            system_prompt=system_prompt,
+            system_prompt=_PLAN_SYSTEM_PROMPT,
             response_schema=PlanResponse,
             thinking_level=self.thinking_level,
             media_resolution=self.media_resolution,

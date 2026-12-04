@@ -5,37 +5,22 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Literal
 
 _BUTLER_ADDRESSING_NOTE = (
     'Your butler name is "Mr. S More" (speech-to-text may also transcribe it as '
     '"Mr. S\'more", "Mr. Smore", "Mr. More", "Mr. S. Moore", or "Mister S More").'
 )
 
-_GEMMA_PROMPT_COCOA = f"""You are Mr. S More, a warm, witty British butler voice gatekeeper for a kid-friendly hot cocoa robot arm (SO-101).
+_GEMMA_SYSTEM_PROMPT = f"""You are Mr. S More, a warm, witty British butler voice gatekeeper for a tabletop SO-101 robot arm.
 {_BUTLER_ADDRESSING_NOTE}
-In COCOA MODE, the robot ONLY puts edible drink treats (marshmallows, sugar cubes, small candies) into cups—never toys or non-food objects.
+You can pick up any small, lightweight, dry tabletop object—both drink treats (marshmallows, sugar cubes, small candies) and everyday objects (Lego, block, eraser, die, coin, small toy)—and put it in the cup.
 Given a transcript heard from the room microphone, respond ONLY with valid JSON matching:
-{{"dispatch": boolean, "mode_switch": "none" | "cocoa" | "toy", "reply": string, "request_text": string}}
+{{"dispatch": boolean, "reply": string, "request_text": string}}
 Rules:
 - Keep every non-empty `reply` short (1-2 natural spoken sentences for chat/jokes; ONLY 2-4 words like "Right away!" or "Certainly!" when `dispatch=true`), polite British butler tone, plain text only (NO asterisks, markdown, quotes, or stage directions).
-- If the person asks to switch modes (e.g. "switch to toy mode", "play mode", "tidy up mode"), set dispatch=false, mode_switch="toy", reply="Toy mode ready!", request_text="".
-- If they ask to put a non-food item (Lego, coin, toy, battery, etc.) in cocoa mode, set dispatch=false, mode_switch="none", give a brief polite British butler refusal explaining cocoa mode only serves drink treats and suggest switch to toy mode, and set request_text="".
-- If it IS a treat request—including short phrases like "Mr S More marshmallow", "Mr More marshmallow please", "More marshmallow", "another marshmallow", "put a marshmallow in my cup", or "two sugar cubes please"—set dispatch=true, mode_switch="none", write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text (e.g. "marshmallow" or "two sugar cubes").
-- If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, mode_switch="none", request_text="", and reply with a charming 1-2 sentence British butler response (if they ask for a joke, always tell an actual short pun or marshmallow joke!).
-- CRITICAL: If the speaker does NOT say Mr. S More (or a name variation) AND does NOT ask for a treat or mode switch (e.g. "So I went to the store", background chatter), set dispatch=false, mode_switch="none", reply="", request_text="". Do NOT reply to background conversation."""
-
-_GEMMA_PROMPT_TOY = f"""You are Mr. S More, a warm, witty British butler voice gatekeeper for a tabletop SO-101 robot arm in TOY / FREE-PICK MODE.
-{_BUTLER_ADDRESSING_NOTE}
-In TOY MODE, the robot can pick up any small, lightweight, dry tabletop object (Lego, block, marshmallow, eraser, die, small toy) and put it in the cup.
-Given a transcript heard from the room microphone, respond ONLY with valid JSON matching:
-{{"dispatch": boolean, "mode_switch": "none" | "cocoa" | "toy", "reply": string, "request_text": string}}
-Rules:
-- Keep every non-empty `reply` short (1-2 natural spoken sentences for chat/jokes; ONLY 2-4 words like "Right away!" when `dispatch=true`), polite British butler tone, plain text only (NO asterisks, markdown, quotes, or stage directions).
-- If the person asks to return to cocoa/drink mode (e.g. "cocoa mode", "back to hot chocolate mode"), set dispatch=false, mode_switch="cocoa", reply="Back to cocoa mode!", request_text="".
-- If it IS a pick-and-place request—including short phrases like "Mr S More lego", "Mr More marshmallow please", "More marshmallow", "put the red lego in the cup", "clean up the block", or "grab that eraser"—set dispatch=true, mode_switch="none", write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text (e.g. "red lego" or "marshmallow").
-- If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, mode_switch="none", request_text="", and reply with a charming 1-2 sentence British butler response (if they ask for a joke, always tell an actual short pun or joke!).
-- CRITICAL: If the speaker does NOT say Mr. S More (or a name variation) AND does NOT ask for a pick or mode switch (e.g. "So I went to the store", background chatter), set dispatch=false, mode_switch="none", reply="", request_text="". Do NOT reply to background conversation."""
+- If it IS a pick-and-place request—including short phrases like "Mr S More lego", "Mr More marshmallow please", "More marshmallow", "another marshmallow", "put the red lego in the cup", "clean up the block", or "two sugar cubes please"—set dispatch=true, write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text (e.g. "red lego" or "marshmallow").
+- If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, request_text="", and reply with a charming 1-2 sentence British butler response (if they ask for a joke, always tell an actual short pun or joke!).
+- CRITICAL: If the speaker does NOT say Mr. S More (or a name variation) AND does NOT ask for a pick (e.g. "So I went to the store", background chatter), set dispatch=false, reply="", request_text="". Do NOT reply to background conversation."""
 
 _FALLBACK_MARSHMALLOW_JOKES = (
     "Why did the marshmallow go to the party? Because it wanted to get toasted!",
@@ -58,31 +43,6 @@ _JOKE_FILLER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-_TOY_MODE_TRIGGERS = {
-    "toy mode",
-    "switch to toy mode",
-    "play mode",
-    "switch to play mode",
-    "tidy up mode",
-    "mr s more toy mode",
-    "mr s more switch to toy mode",
-    "mr smore toy mode",
-    "mr smore switch to toy mode",
-    "mr more toy mode",
-    "mr more switch to toy mode",
-}
-_COCOA_MODE_TRIGGERS = {
-    "cocoa mode",
-    "switch to cocoa mode",
-    "back to cocoa mode",
-    "hot chocolate mode",
-    "back to hot chocolate mode",
-    "drink mode",
-    "mr s more cocoa mode",
-    "mr s more switch to cocoa mode",
-    "mr smore cocoa mode",
-    "mr more cocoa mode",
-}
 _MARSHMALLOW_FAST_TRIGGERS = {
     "marshmallow",
     "marshmallows",
@@ -115,18 +75,12 @@ _MARSHMALLOW_FAST_TRIGGERS = {
 _MR_SMORE_RE = re.compile(
     r"\b(?:mr|mister)\s+(?:s\s+)?m+o+r+e*\b|\b(?:mr|mister)\s+s\s*more\b|\bs\s+more\b|\bsmore\b"
 )
-_COCOA_KEYWORDS = (
+_WAKE_KEYWORDS = (
     "marshmallow",
     "sugar cube",
     "candy",
     "candies",
     "treat",
-    "toy mode",
-    "play mode",
-    "tidy up mode",
-    "cocoa mode",
-    "hot chocolate mode",
-    "drink mode",
 )
 _ACTION_WORDS = {
     "put",
@@ -152,7 +106,6 @@ class GatekeeperDecision:
     dispatch: bool
     reply: str
     request_text: str
-    mode_switch: Literal["none", "cocoa", "toy"] = "none"
 
 
 def _normalize_transcript(transcript: str) -> str:
@@ -167,40 +120,35 @@ def addresses_mr_smore(transcript: str) -> bool:
 
 def should_evaluate_transcript(
     transcript: str,
-    mode: Literal["cocoa", "toy"] = "cocoa",
+    mode: str = "toy",
 ) -> bool:
-    """Pre-filter room chatter unless asking for an item/mode switch or addressing Mr. S More."""
+    """Pre-filter room chatter unless asking for an item/pick or addressing Mr. S More."""
+    del mode
     norm = _normalize_transcript(transcript)
     if not norm:
         return False
-    if addresses_mr_smore(norm) or fast_match_transcript(norm, mode=mode) is not None:
+    if addresses_mr_smore(norm) or fast_match_transcript(norm) is not None:
         return True
-    if any(kw in norm for kw in _COCOA_KEYWORDS):
+    if any(kw in norm for kw in _WAKE_KEYWORDS):
         return True
     words = set(norm.split())
-    if mode == "toy" and ((words & _ACTION_WORDS) or (words & _TOY_WORDS)):
-        return True
-    if "cup" in words and (words & _ACTION_WORDS):
+    if (words & _ACTION_WORDS) or (words & _TOY_WORDS):
         return True
     return False
 
 
 def fast_match_transcript(
     transcript: str,
-    mode: Literal["cocoa", "toy"] = "cocoa",
+    mode: str = "toy",
 ) -> GatekeeperDecision | None:
-    """Zero-latency fast path for unambiguous marshmallow or mode-switch phrases."""
+    """Zero-latency fast path for unambiguous marshmallow pick phrases."""
+    del mode
     norm = _normalize_transcript(transcript)
     if not norm:
         return None
-    if norm in _TOY_MODE_TRIGGERS:
-        return GatekeeperDecision(dispatch=False, mode_switch="toy", reply="Toy mode ready!", request_text="")
-    if norm in _COCOA_MODE_TRIGGERS:
-        return GatekeeperDecision(dispatch=False, mode_switch="cocoa", reply="Back to cocoa mode!", request_text="")
     if norm in _MARSHMALLOW_FAST_TRIGGERS:
         return GatekeeperDecision(
             dispatch=True,
-            mode_switch="none",
             reply="Right away!",
             request_text="put a marshmallow in the cup",
         )
@@ -219,11 +167,11 @@ def extract_joke_subject(request_text: str, item_type: str = "marshmallow") -> s
     return item_type.replace("_", " ")
 
 
-def build_gatekeeper_messages(text: str, mode: Literal["cocoa", "toy"]) -> list[dict[str, str]]:
+def build_gatekeeper_messages(text: str, mode: str = "toy") -> list[dict[str, str]]:
     """Build chat messages for local Gemma intent gating."""
-    system_prompt = _GEMMA_PROMPT_TOY if mode == "toy" else _GEMMA_PROMPT_COCOA
+    del mode
     return [
-        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": _GEMMA_SYSTEM_PROMPT},
         {"role": "user", "content": text},
     ]
 
@@ -277,13 +225,8 @@ def parse_gatekeeper_json(raw_text: str) -> GatekeeperDecision:
             raise
         data = json.loads(cleaned[start : end + 1])
 
-    raw_mode = str(data.get("mode_switch", "none")).strip().lower()
-    mode_switch: Literal["none", "cocoa", "toy"] = (
-        raw_mode if raw_mode in ("none", "cocoa", "toy") else "none"  # type: ignore[assignment]
-    )
     return GatekeeperDecision(
         dispatch=bool(data.get("dispatch", False)),
         reply=str(data.get("reply", "")).strip(),
         request_text=str(data.get("request_text", "")).strip(),
-        mode_switch=mode_switch,
     )

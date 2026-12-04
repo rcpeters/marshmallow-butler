@@ -69,7 +69,7 @@ def test_parse_gatekeeper_json_strips_fences() -> None:
 
 
 def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
-    thought_raw = '<think>considering cocoa rules</think>\n{"dispatch": true, "mode_switch": "none", "reply": "On it!", "request_text": "put a marshmallow in the cup"}'
+    thought_raw = '<think>considering request</think>\n{"dispatch": true, "reply": "On it!", "request_text": "put a marshmallow in the cup"}'
     parsed = parse_gatekeeper_json(thought_raw)
     assert parsed.dispatch is True
     assert parsed.reply == "On it!"
@@ -106,28 +106,15 @@ def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
     )
 
     orch = MagicMock()
-    orch.mode = "cocoa"
     gk = MagicMock()
     gk.is_muted = True
     assert handle_voice_transcript(orch, gk, "put a lego in") is False
     gk.evaluate_transcript.assert_not_called()
 
     gk.is_muted = False
-    gk.evaluate_transcript.return_value = GatekeeperDecision(
-        dispatch=False,
-        mode_switch="toy",
-        reply="Toy mode ready!",
-        request_text="",
-    )
-    assert handle_voice_transcript(orch, gk, "switch to toy mode") is True
-    assert orch.mode == "toy"
-    gk.speak.assert_called_once_with("Toy mode ready!")
-    orch.handle_request.assert_not_called()
-
     gk.speak.reset_mock()
     gk.evaluate_transcript.return_value = GatekeeperDecision(
         dispatch=False,
-        mode_switch="none",
         reply="Why did the marshmallow cross the road? To get toasted on the other side!",
         request_text="",
     )
@@ -138,7 +125,6 @@ def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
     gk.speak.reset_mock()
     gk.evaluate_transcript.return_value = GatekeeperDecision(
         dispatch=True,
-        mode_switch="none",
         reply="Grabbing the block!",
         request_text="put the block in the cup",
     )
@@ -146,16 +132,13 @@ def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
     gk.speak.assert_not_called()
     orch.handle_request.assert_called_once_with("put the block in the cup", pre_speak="Grabbing the block!")
 
-    fast_m = fast_match_transcript("Mr. More marshmallow, please!", mode="cocoa")
+    fast_m = fast_match_transcript("Mr. More marshmallow, please!")
     assert fast_m is not None
     assert fast_m.dispatch is True
     assert "marshmallow" in fast_m.request_text
 
-    fast_mode = fast_match_transcript("switch to toy mode", mode="cocoa")
-    assert fast_mode is not None and fast_mode.mode_switch == "toy"
-
-    assert fast_match_transcript("Hey Mr. S More, tell me a marshmallow joke", mode="cocoa") is None
-    assert fast_match_transcript("So I went to the store", mode="cocoa") is None
+    assert fast_match_transcript("Hey Mr. S More, tell me a marshmallow joke") is None
+    assert fast_match_transcript("So I went to the store") is None
 
     assert addresses_mr_smore("Hey Mr. S More, how are you?") is True
     assert addresses_mr_smore("Mr. S'more tell me a joke") is True
@@ -163,11 +146,11 @@ def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
     assert addresses_mr_smore("So anyway I went to the store") is False
     assert addresses_mr_smore("Can I have more coffee") is False
 
-    assert should_evaluate_transcript("How is the weather today?", mode="cocoa") is False
-    assert should_evaluate_transcript("Tell me a joke", mode="cocoa") is False
-    assert should_evaluate_transcript("Hey Mr. S More, tell me a joke", mode="cocoa") is True
-    assert should_evaluate_transcript("I want a marshmallow", mode="cocoa") is True
-    assert should_evaluate_transcript("put the red lego in the cup", mode="toy") is True
+    assert should_evaluate_transcript("How is the weather today?") is False
+    assert should_evaluate_transcript("Tell me a joke") is False
+    assert should_evaluate_transcript("Hey Mr. S More, tell me a joke") is True
+    assert should_evaluate_transcript("I want a marshmallow") is True
+    assert should_evaluate_transcript("put the red lego in the cup") is True
 
 
 def test_butler_nested_mute_joke_and_missing_item_speech() -> None:
@@ -223,7 +206,6 @@ def test_butler_nested_mute_joke_and_missing_item_speech() -> None:
         arm=MagicMock(home_pose_deg={"shoulder_pan": 0.0}),
         gatekeeper=mock_gk,
         verify_drops=False,
-        mode="cocoa",
     )
     assert orch.handle_request("put a marshmallow in the cup") is False
     mock_gk.speak.assert_called_once_with("I cannot see any marshmallow on the mat right now.")
@@ -285,7 +267,7 @@ def test_gemini_minimal_thinking_media_resolution_and_jpeg_downscale(monkeypatch
         verify_media_resolution="low",
         api_key="test-key",
     )
-    brain.plan_task(b"jpg", "grab block", mode="toy")
+    brain.plan_task(b"jpg", "grab block")
     brain.verify_drop(b"jpg", "grab block")
 
     assert len(captured_calls) == 2

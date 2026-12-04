@@ -165,7 +165,7 @@ workspace:
       load_delta: 90          # Firm contact rise above baseline before clamping
       torque_limit: 650       # Closing torque limit (0..1000) for solid TPU grip
       squeeze_extra_pct: 7.0  # Press ~5-6mm deeper into compliant TPU after contact triggers
-      toy_soft_profile:       # Gentler tactile stop for marshmallows & soft plush items (Cocoa & Toy Mode)
+      toy_soft_profile:       # Gentler tactile stop for marshmallows & soft plush items
         enabled: true
         load_threshold: 240     # Above ~144-152 subdivided 21% free-closing load, gentle enough for marshmallows
         load_delta: 45
@@ -179,10 +179,9 @@ workspace:
     rigid_object:
       close_pct: 18.0         # Firm grasp for small rigid test objects (e.g. Lego)
 
-  # Behavior when switched to toy mode (--toy-mode or "toy mode" command)
-  default_mode: "cocoa"       # "cocoa" (kid-safe drink treats only) or "toy" (general mini-manipulator)
+  # Unified height, open-width, and wrist-roll policy (based on Toy Mode for treats & tabletop objects)
   toy_mode:
-    open_pct: 90.0            # Open wider (~5cm) in toy mode for varied tabletop objects
+    open_pct: 90.0            # Open wider (~5cm) on mat for varied tabletop objects; bowls still cap to 3cm
     use_estimated_height: true
     use_wrist_roll: true      # Align wrist_roll to narrowest grasp axis
     wrist_zero_pinch_axis: "y" # Pinch axis when wrist_roll=0 ("y" lateral or "x" radial)
@@ -197,7 +196,7 @@ workspace:
   wrist_servo:
     enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` at (0.200, 0) (dot=-0.05)
     pinch_uv: [311, 155]      # Closed-tip [266,155] shifted +45px (~12mm) toward moving jaw so fixed jaw clears
-    pocket_uv: [262, 315]     # Tight closed jaw-tip pinch center in 640x480 wrist view
+    pocket_uv: [262, 338]     # Centered inside the compliant TPU jaw pocket arch (clear of dark tips above)
     pocket_half_size_px: [28, 28]
     roi_radius_px: [110, 95]
     mm_per_px: 0.2648         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`

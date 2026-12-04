@@ -149,7 +149,7 @@ def detect_target_in_wrist_frame(
     if ignore_dark:
         dist = np.where(lab[..., 0] < jaw_dark_l, 0.0, dist)
     if use_bright:
-        # In Cocoa Mode on the dark-green/maroon mat, suppress dark cast shadows, zone/margin borders,
+        # Suppress dark cast shadows, zone/margin borders, and highly saturated mat stripes while keeping bright treats.
         # and highly saturated areas while still keeping mild jaw-shaded white marshmallows (L >= bg_l - 8).
         chroma_neutral = np.sqrt((lab[..., 1] - 128.0) ** 2 + (lab[..., 2] - 128.0) ** 2)
         bg_l = float(bg_lab[0])
@@ -270,7 +270,7 @@ def check_pocket_occupied(
     l_chan = pocket_lab[..., 0]
     thresh = float(scfg.get("pocket_fill_threshold", 0.14))
     if prefer_bright or bool(scfg.get("prefer_bright_target", False)):
-        # In Cocoa Mode, examine the inner pocket core (avoiding the top open-tip mat sliver):
+        # Bright-target mode: examine the inner pocket core (avoiding the top open-tip mat sliver).
         # an empty closed pocket is dark TPU (L<55) with at most narrow edge glare, whereas a held
         # white marshmallow fills the gap solidly even when shaded (L~65-125).
         ph_i, pw_i = pocket.shape[:2]
