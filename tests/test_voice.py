@@ -351,5 +351,337 @@ def test_orchestrator_skips_cup_verification_when_brain_verify_drops_false() -> 
     )
     assert orch2.handle_request("put a marshmallow in the cup") is True
     assert any("all done" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
+    assert any("at least 1 marshmallow." in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
     assert not any("i'll pick up" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
     orch2.arm.relax_at_home.assert_called_once_with()
+
+
+def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> None:
+    """Explicit marshmallow drop counters track per-request and cumulative cup drops across success and partial abort."""
+    from src.brain.gemini_hydrogen import PickDropAction, VerificationResponse
+    from src.hardware.arm import GripResult
+    from src.skills.calibration import MatCalibration
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    home = {
+        j: 0.0
+        for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "item_pick_z_m": {"marshmallow": 0.018, "rigid_object": 0.012},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow", "rigid_object"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+        },
+        "wrist_servo": {"enabled": False, "max_regrab_attempts": 1},
+    }
+    m1 = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[0, 200],
+        pick_box=[0, 190, 20, 210],
+        grasp_p1=[0, 190],
+        grasp_p2=[0, 210],
+        estimated_height_mm=15,
+        cup_point=[120, 160],
+    )
+    m2 = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[30, 220],
+        pick_box=[20, 210, 40, 230],
+        grasp_p1=[30, 210],
+        grasp_p2=[30, 230],
+        estimated_height_mm=15,
+        cup_point=[120, 160],
+    )
+    toy = PickDropAction(
+        item_type="rigid_object",
+        pick_point=[30, 220],
+        pick_box=[20, 210, 40, 230],
+        grasp_p1=[30, 210],
+        grasp_p2=[30, 230],
+        estimated_height_mm=15,
+        cup_point=[120, 160],
+    )
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpeg"
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=40, peak_current_ma=10.0)
+    arm = MagicMock(home_pose_deg=home)
+    arm.execute_waypoints.return_value = held_grip
+    arm.verify_gripper_hold.return_value = held_grip
+
+    brain = MagicMock()
+    brain.verify_drop.return_value = VerificationResponse(success=True, reason="Dropped cleanly.", spoken_reply="Cheers!")
+    gk = MagicMock()
+    gk.generate_item_joke.return_value = "Soft and fluffy!"
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": True, "max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+    )
+
+    # 1) Multi-marshmallow request (2 drops) -> "I successfully had 2 drops — that was at least 2 marshmallows."
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Enjoy!", actions=[m1, m2])
+    assert orch.handle_request("put 2 marshmallows in the cup") is True
+    assert orch.last_request_marshmallow_drops == 2
+    assert orch.marshmallow_drops_total == 2
+    spoken1 = str(gk.speak.call_args.args[0]).lower()
+    assert "i successfully had 2 drops" in spoken1
+    assert "that was at least 2 marshmallows." in spoken1
+    exec_labels_2 = [wp.label for call in arm.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert exec_labels_2.count("RETURN_HOME") == 1
+    assert exec_labels_2[-1] == "RETURN_HOME"
+
+    # 2) Follow-up single marshmallow -> mentions per-request + total in cup
+    gk.speak.reset_mock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Here you go!", actions=[m1])
+    assert orch.handle_request("one more marshmallow") is True
+    assert orch.last_request_marshmallow_drops == 1
+    assert orch.marshmallow_drops_total == 3
+    spoken2 = str(gk.speak.call_args.args[0]).lower()
+    assert "at least 1 marshmallow" in spoken2
+    assert "at least 3 total in the cup" in spoken2
+
+    # 3) Partial failure: slot 1 drops, slot 2 fails post-lift hold -> returns False but still reports the 1 drop
+    gk.speak.reset_mock()
+    arm.execute_waypoints.side_effect = [
+        held_grip,  # slot 1 to_pre
+        held_grip,  # slot 1 pick_lift
+        held_grip,  # slot 1 transit_home
+        held_grip,  # slot 2 to_pre
+        empty_grip,  # slot 2 pick_lift
+        held_grip,  # slot 2 retry to_pre
+        empty_grip,  # slot 2 retry pick_lift
+    ]
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[m1, m2])
+    assert orch.handle_request("two more marshmallows") is False
+    assert orch.last_request_marshmallow_drops == 1
+    assert orch.marshmallow_drops_total == 4
+    assert any(
+        "at least 1 marshmallow" in str(c.args[0]).lower() and "at least 4 total in the cup" in str(c.args[0]).lower()
+        for c in gk.speak.call_args_list
+    )
+
+    # 4) Non-marshmallow item does not change marshmallow drop counts
+    gk.speak.reset_mock()
+    arm.execute_waypoints.side_effect = None
+    arm.execute_waypoints.return_value = GripResult(contact_detected=True, final_pct=18.0, peak_load=300, peak_current_ma=80.0)
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All set!", actions=[toy])
+    assert orch.handle_request("put the block in the cup") is True
+    assert orch.last_request_marshmallow_drops == 0
+    assert orch.marshmallow_drops_total == 4
+    assert "marshmallow" not in str(gk.speak.call_args.args[0]).lower()
+
+
+def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
+    """Requests or plans exceeding 5 marshmallows state the max-5 limit and deliver 5."""
+    from src.brain.gemini_hydrogen import PickDropAction, VerificationResponse
+    from src.hardware.arm import GripResult
+    from src.main import _cap_marshmallow_request
+    from src.skills.calibration import MatCalibration
+
+    # 1) Text request normalization helper
+    txt_8, cap_8 = _cap_marshmallow_request("put 8 marshmallows in the cup")
+    assert cap_8 is True and "5 marshmallows" in txt_8
+    txt_word, cap_word = _cap_marshmallow_request("can I have ten marshmallows")
+    assert cap_word is True and "5 marshmallows" in txt_word
+    txt_dozen, cap_dozen = _cap_marshmallow_request("a dozen marshmallows please")
+    assert cap_dozen is True and "5 marshmallows" in txt_dozen
+    txt_five, cap_five = _cap_marshmallow_request("five marshmallows please")
+    assert cap_five is False and txt_five == "five marshmallows please"
+    txt_lego, cap_lego = _cap_marshmallow_request("put 8 legos in the cup")
+    assert cap_lego is False and txt_lego == "put 8 legos in the cup"
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    home = {
+        j: 0.0
+        for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "item_pick_z_m": {"marshmallow": 0.018},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 0.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+        },
+        "wrist_servo": {"enabled": False, "max_regrab_attempts": 0},
+    }
+    five_actions = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[20 + i * 15, 240],
+            pick_box=[10 + i * 15, 230, 30 + i * 15, 250],
+            grasp_p1=[20 + i * 15, 230],
+            grasp_p2=[20 + i * 15, 250],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+        )
+        for i in range(5)
+    ]
+    seven_actions = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[20 + i * 12, 240],
+            pick_box=[12 + i * 12, 230, 28 + i * 12, 250],
+            grasp_p1=[20 + i * 12, 230],
+            grasp_p2=[20 + i * 12, 250],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+        )
+        for i in range(7)
+    ]
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpeg"
+    arm = MagicMock(home_pose_deg=home)
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    arm.execute_waypoints.return_value = held_grip
+    arm.verify_gripper_hold.return_value = held_grip
+    brain = MagicMock()
+    brain.verify_drop.return_value = VerificationResponse(success=True, reason="All dropped.", spoken_reply="Cheers!")
+    gk = MagicMock()
+    gk.generate_item_joke.return_value = "Soft and fluffy!"
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": True, "max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+    )
+
+    # 2) Explicit >5 request ("8 marshmallows") speaks limit notice, rewrites query to 5, drops 5
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Enjoy!", actions=five_actions)
+    assert orch.handle_request("put 8 marshmallows in the cup", pre_speak="Right away!") is True
+    assert "5 marshmallows" in brain.plan_task.call_args.args[1]
+    assert "8 marshmallows" not in brain.plan_task.call_args.args[1]
+    spoken_msgs = [str(c.args[0]) for c in gk.speak.call_args_list]
+    assert any("sorry, the maximum is 5 marshmallows. i'm fetching five for you now." in m.lower() for m in spoken_msgs)
+    assert not any(m == "Right away!" for m in spoken_msgs)
+    assert orch.last_request_marshmallow_drops == 5
+    assert orch.marshmallow_drops_total == 5
+    assert "at least 5 marshmallows." in spoken_msgs[-1].lower()
+
+    # 3) Unnumbered request ("all the marshmallows") where Gemini returns 7 actions -> trimmed to 5 + speaks notice
+    gk.speak.reset_mock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=seven_actions)
+    assert orch.handle_request("put all the marshmallows in the cup") is True
+    spoken_msgs2 = [str(c.args[0]) for c in gk.speak.call_args_list]
+    assert sum(1 for m in spoken_msgs2 if "maximum is 5 marshmallows" in m.lower() and "fetching" in m.lower()) == 1
+    assert orch.last_request_marshmallow_drops == 5
+    assert orch.marshmallow_drops_total == 10
+
+    # 4) Voice gatekeeper transcript preserves raw >5 count even if Gemma compacts request_text to "marshmallow"
+    from src.main import handle_voice_transcript
+    from src.voice.prompts import GatekeeperDecision
+
+    gk.speak.reset_mock()
+    gk.is_muted = False
+    gk.evaluate_transcript.return_value = GatekeeperDecision(
+        dispatch=True, reply="Right away!", request_text="marshmallow"
+    )
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Enjoy!", actions=five_actions)
+    assert handle_voice_transcript(orch, gk, "Mr S More put nine marshmallows in the cup") is True
+    assert "5 marshmallows" in brain.plan_task.call_args.args[1]
+    spoken_msgs3 = [str(c.args[0]) for c in gk.speak.call_args_list]
+    assert any("sorry, the maximum is 5 marshmallows. i'm fetching five for you now." in m.lower() for m in spoken_msgs3)
+    assert not any(m == "Right away!" for m in spoken_msgs3)
+
+    # 5) Even if Gemini's spoken_reply claims "I dropped five marshmallows", only actual completed drops (2/5) are reported
+    five_bowl_actions = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[50 + i * 5, 200],
+            pick_box=[42 + i * 5, 192, 58 + i * 5, 208],
+            grasp_p1=[50 + i * 5, 192],
+            grasp_p2=[50 + i * 5, 208],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+            bowl_box=[20, 160, 100, 240],
+            bowl_rim_height_mm=80,
+            item_center_z_mm=55,
+        )
+        for i in range(5)
+    ]
+    ws_bowl_2of5 = {
+        **ws,
+        "bowl_picking": {"fence_enabled": False, "side_measure_enabled": False},
+        "wrist_servo": {"enabled": False, "max_regrab_attempts": 0},
+    }
+    empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=60, peak_current_ma=15.0)
+    arm_p = MagicMock(home_pose_deg=home)
+    # 5 bowl picks: #1 succeeds, #2 empty, #3 succeeds, #4 empty, #5 empty -> 2 drops total
+    arm_p.execute_waypoints.side_effect = [
+        None, held_grip, None,   # #1 to_pre, pick_lift, transit_home
+        None, empty_grip,        # #2 to_pre, pick_lift (empty)
+        None, held_grip, None,   # #3 to_pre, pick_lift, transit_home
+        None, empty_grip,        # #4 to_pre, pick_lift (empty)
+        None, empty_grip,        # #5 to_pre, pick_lift (empty)
+    ]
+    arm_p.verify_gripper_hold.side_effect = [held_grip, held_grip]
+    brain_p = MagicMock()
+    brain_p.plan_task.return_value = PlanResponse(
+        feasible=True,
+        spoken_reply="All done, I dropped five marshmallows into your cup!",
+        actions=five_bowl_actions,
+    )
+    brain_p.verify_drop.return_value = VerificationResponse(
+        success=True,
+        reason="All clean.",
+        spoken_reply="All done, I dropped five marshmallows into your cup!",
+    )
+    gk_p = MagicMock()
+    gk_p.generate_item_joke.return_value = "Fluffy!"
+    orch_p = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws_bowl_2of5, "brain": {"verify_drops": True, "max_retries": 0}},
+        calibration=cal,
+        brain=brain_p,
+        cameras=cams,
+        arm=arm_p,
+        gatekeeper=gk_p,
+    )
+    assert orch_p.handle_request("put 5 marshmallows from the bowl in the cup") is True
+    assert orch_p.last_request_marshmallow_drops == 2
+    assert arm_p.move_home.call_count == 1  # Only returns home once after final #5 empty pick (never between #1..#4)
+    final_msg = str(gk_p.speak.call_args.args[0]).lower()
+    assert "i successfully had 2 drops" in final_msg
+    assert "dropped five" not in final_msg
+    assert "five marshmallows" not in final_msg

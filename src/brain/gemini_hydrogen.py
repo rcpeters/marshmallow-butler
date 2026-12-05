@@ -209,7 +209,7 @@ Given an overhead camera image of the workspace and a user's request:
    - 'marshmallow' for marshmallows or soft, squishy, foam, plush, or delicate items
    - 'sugar_cube' for sugar cubes or small crisp cubes/candies
    - 'rigid_object' for solid/rigid items (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys)
-4. Otherwise set feasible=true and output one action per requested item using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
+4. Otherwise set feasible=true and output one action per requested item (at most 5 marshmallows in a single plan) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
    - pick_point: exact center of mass / grasp center of the item.
    - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
@@ -222,12 +222,13 @@ Given an overhead camera image of the workspace and a user's request:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
    - When picking from a bowl, pick a single treat near the middle of the densest cluster inside the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
-If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
+If feasible=true, write spoken_reply in completed/past tense as a brief wrap-up without stating item quantities/counts (e.g. 'All done!' — never future tense like 'I'll pick it up' and never claim a count like 'I dropped five'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.
 Compare the current overhead workspace image with the requested task.
 If the item is no longer sitting outside on the mat/tray (and did not spill beside the cup), set success=true.
-If the item clearly missed and is visible next to the cup or still at the pickup spot, set success=false."""
+If the item clearly missed and is visible next to the cup or still at the pickup spot, set success=false.
+In spoken_reply, never claim a specific item count or quantity (the robot tracks actual completed drops)."""
 
 _MEASURE_BOWL_SYSTEM_PROMPT = """You are a 3D metric vision estimator for a tabletop robot arm (SO-101).
 You are given TWO images of the same workspace:

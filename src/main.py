@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass, replace
 import logging
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -18,15 +19,20 @@ from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
 from src.skills.calibration import MatCalibration
-from src.skills.cup_fence import CupFenceViolation, check_joint_segment_cup_fence, resolve_cup_fence_spec
+from src.skills.cup_fence import (
+    CupFenceViolation,
+    check_joint_segment_cup_fence,
+    enforce_cup_fence,
+    resolve_bowl_fence_spec,
+    resolve_cup_fence_spec,
+)
 from src.skills.ik_controller import (
     SO101Kinematics,
     Waypoint,
-    build_bowl_probe_lift_waypoints,
-    build_bowl_probe_reenter_waypoints,
     build_cup_safe_waypoints,
     parse_joint_limits,
     resolve_cup_safe_plan,
+    solve_bowl_pocket_check_waypoints,
     solve_bowl_view_waypoints,
 )
 from src.skills.pick_planner import (
@@ -47,6 +53,97 @@ from src.voice.audio_pipeline import WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
 
 logger = logging.getLogger(__name__)
+
+
+_MAX_MARSHMALLOWS_PER_RUN = 5
+_MAX_MARSHMALLOWS_REPLY = "Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."
+_NUM_WORDS_GT_FIVE: dict[str, int] = {
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+    "hundred": 100,
+    "dozen": 12,
+}
+
+
+def _cap_marshmallow_request(
+    request_text: str,
+    max_count: int = _MAX_MARSHMALLOWS_PER_RUN,
+) -> tuple[str, bool]:
+    """If request asks for > max_count marshmallows, rewrite count to max_count and return (text, True)."""
+    text = request_text or ""
+    if "marshmallow" not in text.lower():
+        return text, False
+
+    pattern = re.compile(
+        r"(?i)\b(?:"
+        r"(?:a\s+|two\s+|three\s+|four\s+|five\s+|\d+\s+)?dozen|"
+        r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\s]+(?:one|two|three|four|five|six|seven|eight|nine))?|"
+        r"six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+        r"(?:a\s+)?hundred|"
+        r"\d+"
+        r")\b(?!\s*(?:mm|cm|m|deg|%|g|grams?)\b)"
+    )
+    capped = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal capped
+        token = match.group(0).strip().lower()
+        if token.isdigit():
+            val = int(token)
+        elif "dozen" in token:
+            val = 12
+        elif "hundred" in token:
+            val = 100
+        else:
+            parts = [p for p in re.split(r"[-\s]+", token) if p]
+            val = sum(_NUM_WORDS_GT_FIVE.get(p, 0) for p in parts)
+        if val > max_count:
+            capped = True
+            return str(max_count)
+        return match.group(0)
+
+    rewritten = pattern.sub(_replace, text)
+    return rewritten, capped
+
+
+def _cap_plan_marshmallow_actions(
+    plan: PlanResponse,
+    max_count: int = _MAX_MARSHMALLOWS_PER_RUN,
+) -> tuple[PlanResponse, bool]:
+    """Limit marshmallow actions in a single PlanResponse to at most `max_count`."""
+    kept: list[PickDropAction] = []
+    seen = 0
+    trimmed = False
+    for act in plan.actions:
+        if act.item_type == "marshmallow":
+            seen += 1
+            if seen > max_count:
+                trimmed = True
+                continue
+        kept.append(act)
+    if not trimmed:
+        return plan, False
+    return plan.model_copy(update={"actions": kept}), True
 
 
 @dataclass(frozen=True)
@@ -94,6 +191,42 @@ class DrinkAssistantOrchestrator:
         self.mode: str = "toy"
         self.kinematics = SO101Kinematics(cfg["kinematics"])
         self._measured_bowl: MeasuredBowl | None = None
+        self.marshmallow_drops_total: int = 0
+        self.last_request_marshmallow_drops: int = 0
+
+    def _record_drop(self, action: PickDropAction) -> None:
+        """Increment explicit drop counters after completing a verified pick-and-release."""
+        if action.item_type != "marshmallow":
+            return
+        self.last_request_marshmallow_drops += 1
+        self.marshmallow_drops_total += 1
+        logger.info(
+            "Recorded marshmallow cup drop #%d for request (session total >= %d).",
+            self.last_request_marshmallow_drops,
+            self.marshmallow_drops_total,
+        )
+
+    def _format_marshmallow_count_note(self) -> str:
+        """Format spoken drop-count summary for completed marshmallow drops."""
+        n = self.last_request_marshmallow_drops
+        if n <= 0:
+            return ""
+        drop_word = "drop" if n == 1 else "drops"
+        noun = "marshmallow" if n == 1 else "marshmallows"
+        if self.marshmallow_drops_total > n:
+            return (
+                f"I successfully had {n} {drop_word} — that was at least {n} {noun} "
+                f"(at least {self.marshmallow_drops_total} total in the cup)."
+            )
+        return f"I successfully had {n} {drop_word} — that was at least {n} {noun}."
+
+    def _with_marshmallow_count(self, reply: str) -> str:
+        note = self._format_marshmallow_count_note()
+        if not note:
+            return reply
+        # Never repeat Gemini's pre-execution/verify reply when marshmallows were dropped,
+        # since it can falsely claim e.g. "I dropped five marshmallows" when fewer succeeded.
+        return f"All done! {note}"
 
     def _assert_frame_uncovered(
         self,
@@ -295,6 +428,150 @@ class DrinkAssistantOrchestrator:
         if pre_idx is None or transit_idx is None or transit_idx <= pre_idx:
             return waypoints, [], []
         return waypoints[: pre_idx + 1], waypoints[pre_idx + 1 : transit_idx], waypoints[transit_idx:]
+
+    def _reroute_to_pre_from_pose(
+        self,
+        to_pre: list[Waypoint],
+        t: ResolvedActionTargets,
+        start_pose_deg: dict[str, float],
+    ) -> list[Waypoint] | None:
+        """Verify/detour `to_pre` from an intermediate cup/bowl pose without folding home."""
+        core_pre = [w for w in to_pre if not w.label.startswith(("CUP_DETOUR", "HOME_DETOUR"))]
+        if not core_pre:
+            return to_pre
+        ws = self.cfg["workspace"]
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t.cup_xyz[2],
+            "cup_drop_z_m": t.cup_drop_z_m,
+            "transit_z_m": t.transit_z_m,
+        }
+        spec = resolve_cup_fence_spec(
+            t.cup_fence_xy,
+            t.cup_xyz[2],
+            effective_ws,
+            cup_radius_m=t.cup_radius_m,
+        )
+        bowl_spec = resolve_bowl_fence_spec(
+            t.bowl_fence_xy,
+            t.bowl_rim_z_m,
+            effective_ws,
+            bowl_radius_m=t.bowl_radius_m,
+        )
+        if spec is None and bowl_spec is None:
+            return core_pre
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        try:
+            fres = enforce_cup_fence(
+                self.kinematics,
+                core_pre,
+                start_pose_deg,
+                spec,
+                joint_limits,
+                bowl_spec=bowl_spec,
+            )
+            return fres.waypoints
+        except CupFenceViolation as exc:
+            logger.debug("Direct transition to next pick blocked (%s); falling back via home.", exc)
+            return None
+
+    def _move_bowl_pick_to_pocket_check(
+        self,
+        t_cur: ResolvedActionTargets,
+        pick_lift: list[Waypoint],
+        grip_res: Any,
+    ) -> dict[str, float] | None:
+        """Move closed jaws to an open-mat POCKET_CHECK pose (not over bowl or cup) before wrist pocket check."""
+        if not t_cur.is_bowl_pick or not pick_lift:
+            return None
+        ws = self.cfg["workspace"]
+        bcfg = ws.get("bowl_picking") or {}
+        bowl_xy = t_cur.bowl_fence_xy or (t_cur.pick_xyz[0], t_cur.pick_xyz[1])
+        bowl_r = float(t_cur.bowl_radius_m or bcfg.get("default_bowl_radius_m", 0.065))
+        cup_xy = t_cur.cup_fence_xy or (t_cur.cup_xyz[0], t_cur.cup_xyz[1])
+        cup_r = float(t_cur.cup_radius_m)
+        z_check = max(
+            float(t_cur.transit_z_m),
+            (float(t_cur.bowl_rim_z_m) + float(bcfg.get("rim_transit_clearance_m", 0.035)))
+            if t_cur.bowl_rim_z_m is not None
+            else 0.0,
+            float(t_cur.cup_xyz[2]) + 0.035,
+        )
+        raw_pct = getattr(grip_res, "final_pct", None)
+        grip_pct = (
+            float(raw_pct)
+            if isinstance(raw_pct, (int, float))
+            else float(pick_lift[-1].joints_deg.get("gripper", t_cur.close_pct))
+        )
+        from_pose = dict(pick_lift[-1].joints_deg)
+        from_pose["gripper"] = grip_pct
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        check_wps = solve_bowl_pocket_check_waypoints(
+            self.kinematics,
+            bowl_xy=bowl_xy,
+            bowl_radius_m=bowl_r,
+            cup_xy=cup_xy,
+            cup_radius_m=cup_r,
+            z_check_m=z_check,
+            gripper_pct=grip_pct,
+            from_joints_deg=from_pose,
+            workspace_cfg=ws,
+            bowl_rim_z_m=t_cur.bowl_rim_z_m,
+            cup_rim_z_m=t_cur.cup_xyz[2],
+            joint_limits_deg=joint_limits,
+            preferred_pitch_deg=t_cur.pick_pitch_deg,
+        )
+        if not check_wps:
+            logger.debug("No off-bowl POCKET_CHECK pose reachable; checking pocket at LIFT_CLEAR.")
+            return None
+        self.arm.execute_waypoints(check_wps, contact_cfg=None)
+        return dict(check_wps[-1].joints_deg)
+
+    def _reroute_transit_from_pose(
+        self,
+        transit_wps: list[Waypoint],
+        t: ResolvedActionTargets,
+        start_pose_deg: dict[str, float],
+    ) -> list[Waypoint]:
+        """Re-verify/detour cup transit when starting from a POCKET_CHECK pose instead of LIFT_CLEAR."""
+        core_transit = [w for w in transit_wps if not w.label.startswith("CUP_DETOUR")]
+        if not core_transit:
+            return transit_wps
+        ws = self.cfg["workspace"]
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t.cup_xyz[2],
+            "cup_drop_z_m": t.cup_drop_z_m,
+            "transit_z_m": t.transit_z_m,
+        }
+        spec = resolve_cup_fence_spec(
+            t.cup_fence_xy,
+            t.cup_xyz[2],
+            effective_ws,
+            cup_radius_m=t.cup_radius_m,
+        )
+        bowl_spec = resolve_bowl_fence_spec(
+            t.bowl_fence_xy,
+            t.bowl_rim_z_m,
+            effective_ws,
+            bowl_radius_m=t.bowl_radius_m,
+        )
+        if spec is None and bowl_spec is None:
+            return core_transit
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        try:
+            fres = enforce_cup_fence(
+                self.kinematics,
+                core_transit,
+                start_pose_deg,
+                spec,
+                joint_limits,
+                bowl_spec=bowl_spec,
+            )
+            return fres.waypoints
+        except CupFenceViolation as exc:
+            logger.debug("Cup transit reroute from POCKET_CHECK failed (%s); keeping planned transit.", exc)
+            return transit_wps
 
     def _wrist_nudge_pick_xy(
         self,
@@ -621,287 +898,6 @@ class DrinkAssistantOrchestrator:
             )
         return held, chk.fill_ratio
 
-    def _execute_bowl_pick_with_probe(
-        self,
-        t_cur: ResolvedActionTargets,
-        pick_lift: list[Waypoint],
-        action_contact: dict[str, Any] | None,
-        *,
-        use_wrist_pocket: bool,
-        use_tactile: bool,
-        debug_dir: Path,
-        open_frame: Any = None,
-    ) -> tuple[Any, bool, bool, bool]:
-        """Execute bowl descent + grasp, lifting to LIFT_CLEAR for wrist/torque hold checks before stepping deeper.
-
-        Keeps the jaws closed through LIFT_CLEAR so soft marshmallows are never dropped on weak
-        gripper torque alone. Only re-opens (above the rim at PRE_GRASP) and steps `-6 mm` deeper
-        when LIFT_CLEAR confirms empty jaws, stopping immediately if the arm torque guard detects
-        the bowl bottom ("Oh dear, I've hit rock bottom.").
-
-        Returns `(grip_res, hit_rock_bottom, probe_checked, probe_held)`.
-        """
-        grasp_idx = next((i for i, w in enumerate(pick_lift) if w.label.startswith("GRASP_")), None)
-        if grasp_idx is None:
-            res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
-            return res, False, False, False
-
-        ws = self.cfg["workspace"]
-        bcfg = ws.get("bowl_picking") or {}
-        retract_m = float(bcfg.get("probe_retract_m", 0.012))
-        descend_m = float(bcfg.get("probe_descend_m", 0.018))
-        step_down_m = max(0.004, float(bcfg.get("probe_step_down_m", descend_m - retract_m)))
-        max_steps = max(0, int(bcfg.get("probe_max_steps", 10)))
-        min_pick_z = float(bcfg.get("min_bowl_pick_z_m", 0.008))
-        arm_load_delta = int(bcfg.get("probe_arm_load_delta", 185))
-        arm_load_delta_min_lag = int(bcfg.get("probe_arm_load_delta_min_lag_ticks", 22))
-        arm_load_max = int(bcfg.get("probe_arm_load_max", 600))
-        arm_stall_ticks = int(bcfg.get("probe_arm_stall_ticks", 30))
-        arm_stall_consec = int(bcfg.get("probe_arm_stall_consecutive", 2))
-        update_cached_center = bool(bcfg.get("probe_update_cached_top", True))
-        tip_below_center_m = float(bcfg.get("tip_below_center_m", 0.006))
-        rim_hover_clear = float(bcfg.get("rim_hover_clearance_m", 0.025))
-
-        descend_wps = pick_lift[:grasp_idx]
-        grasp_wp = pick_lift[grasp_idx]
-        lift_wps = pick_lift[grasp_idx + 1 :]
-        joint_limits = parse_joint_limits(self.cfg.get("arm"))
-        pick_xy = (t_cur.pick_xyz[0], t_cur.pick_xyz[1])
-        z_hover = max(
-            t_cur.pick_xyz[2] + float(ws["pre_grasp_offset_m"]),
-            (t_cur.bowl_rim_z_m or 0.0) + rim_hover_clear,
-        )
-
-        contact_dict = action_contact or {}
-        tactile_kwargs = {
-            "min_close_pct": float(contact_dict.get("min_close_pct", 0.0)),
-            "load_threshold": int(contact_dict.get("load_threshold", 240)),
-            "load_delta": int(contact_dict.get("load_delta", 45)),
-            "torque_limit": int(contact_dict.get("torque_limit", 550)),
-        }
-        squeeze_extra = float(contact_dict.get("squeeze_extra_pct", 4.0))
-        recheck_after_lift = bool(contact_dict.get("recheck_after_lift", True))
-
-        def _abort_rock_bottom(z_ref_m: float) -> tuple[Any, bool, bool, bool]:
-            logger.warning(
-                "Bowl probe hit rock bottom at z~%.0fmm; lifting out of bowl and aborting pick.",
-                z_ref_m * 1000.0,
-            )
-            abort_lift = build_bowl_probe_lift_waypoints(
-                self.kinematics,
-                pick_xy,
-                z_ref_m,
-                z_hover,
-                t_cur.open_pct,
-                t_cur.wrist_roll_deg,
-                t_cur.pick_pitch_deg,
-                lift_wps,
-                ws,
-                joint_limits_deg=joint_limits,
-            )
-            self.arm.execute_waypoints(abort_lift, contact_cfg=None)
-            self.arm.move_home()
-            self._speak("Oh dear, I've hit rock bottom.")
-            return None, True, True, False
-
-        probe_down_base: dict[str, int] | None = None
-
-        def _run_guarded_descent(wps: list[Waypoint], z_ref_m: float) -> bool:
-            """Execute guarded vertical descent, absorbing UP->DOWN deadband on step 1."""
-            nonlocal probe_down_base
-            pre_base = self.arm.read_arm_loads()
-            down_base: dict[str, int] | None = None
-            last_guard: Any = None
-            for step_i, wp in enumerate(wps):
-                logger.info("Executing guarded bowl waypoint: %s", wp.label)
-                step_base = (
-                    (pre_base if down_base is None else down_base)
-                    if probe_down_base is None
-                    else (pre_base if step_i == 0 else probe_down_base)
-                )
-                step_delta = max(arm_load_delta + 90, 260) if step_i == 0 else arm_load_delta
-                guard = self.arm.move_to_joints_guarded(
-                    wp.joints_deg,
-                    duration_s=wp.duration_s,
-                    baseline_loads=step_base,
-                    load_delta=step_delta,
-                    load_delta_min_lag_ticks=arm_load_delta_min_lag,
-                    load_max=arm_load_max,
-                    stall_ticks=arm_stall_ticks,
-                    stall_consecutive=arm_stall_consec,
-                    log_telemetry=True,
-                )
-                last_guard = guard
-                if getattr(guard, "triggered", False) is True:
-                    return False
-                if step_i == 0 and down_base is None:
-                    fl = getattr(guard, "final_loads", None)
-                    down_base = dict(fl) if isinstance(fl, dict) else self.arm.read_arm_loads()
-            if probe_down_base is None and wps:
-                fl_last = getattr(last_guard, "final_loads", None)
-                probe_down_base = (
-                    dict(fl_last)
-                    if isinstance(fl_last, dict)
-                    else self.arm.read_arm_loads()
-                )
-            return True
-
-        def _close_and_lift_check(z_ref_m: float, *, probed: bool) -> tuple[Any, bool, dict[str, float]]:
-            """Close jaws (without opening), lift straight to LIFT_CLEAR, and run wrist+torque hold check."""
-            if use_tactile:
-                logger.info("Executing waypoint: %s", grasp_wp.label)
-                res = self.arm.close_gripper_until_contact(
-                    **tactile_kwargs,
-                    squeeze_extra_pct=squeeze_extra,
-                )
-                grip_pct = float(res.final_pct)
-            else:
-                res = None
-                grip_pct = float(grasp_wp.joints_deg.get("gripper", t_cur.close_pct))
-                self.arm.move_to_joints(
-                    {**grasp_wp.joints_deg, "gripper": grip_pct},
-                    duration_s=grasp_wp.duration_s,
-                )
-
-            if probed:
-                cur_lift_wps = build_bowl_probe_lift_waypoints(
-                    self.kinematics,
-                    pick_xy,
-                    z_ref_m,
-                    z_hover,
-                    grip_pct,
-                    t_cur.wrist_roll_deg,
-                    t_cur.pick_pitch_deg,
-                    lift_wps,
-                    ws,
-                    joint_limits_deg=joint_limits,
-                )
-            else:
-                cur_lift_wps = [
-                    Waypoint(w.label, {**w.joints_deg, "gripper": grip_pct}, duration_s=w.duration_s)
-                    for w in lift_wps
-                ]
-            self.arm.execute_waypoints(cur_lift_wps, contact_cfg=None)
-            if use_tactile and res is not None and res.contact_detected and recheck_after_lift:
-                res = self.arm.verify_gripper_hold(
-                    held_pct=float(res.final_pct),
-                    **tactile_kwargs,
-                )
-            is_held, _ = self._check_pick_held(
-                res,
-                open_frame,
-                use_wrist_pocket=use_wrist_pocket,
-                use_tactile=use_tactile,
-                debug_dir=debug_dir,
-            )
-            lift_end_pose = dict(cur_lift_wps[-1].joints_deg) if cur_lift_wps else dict(grasp_wp.joints_deg)
-            return res, is_held, lift_end_pose
-
-        # 1. Initial guarded descent, grasp, lift to LIFT_CLEAR, and wrist+torque check
-        z_cur = float(t_cur.pick_xyz[2])
-        if not _run_guarded_descent(descend_wps, z_cur):
-            return _abort_rock_bottom(z_cur)
-
-        grip_res, held, cur_lift_pose = _close_and_lift_check(z_cur, probed=False)
-        if held:
-            return grip_res, False, True, True
-
-        # 2. Lift-and-check bowl step-down loop (-6mm per cycle; opens jaws ONLY above bowl rim)
-        for step_idx in range(1, max_steps + 1):
-            z_next = z_cur - step_down_m
-            if z_next < min_pick_z - 1e-6:
-                if z_cur - min_pick_z >= 0.003:
-                    z_next = min_pick_z
-                else:
-                    logger.info(
-                        "Bowl probe reached min_bowl_pick_z=%.0fmm without holding item; stopping probe.",
-                        min_pick_z * 1000.0,
-                    )
-                    break
-
-            reenter = build_bowl_probe_reenter_waypoints(
-                self.kinematics,
-                pick_xy,
-                z_hover,
-                z_next,
-                t_cur.open_pct,
-                t_cur.wrist_roll_deg,
-                t_cur.pick_pitch_deg,
-                cur_lift_pose,
-                ws,
-                joint_limits_deg=joint_limits,
-                bowl_fence_xy=t_cur.bowl_fence_xy,
-                bowl_rim_z_m=t_cur.bowl_rim_z_m,
-                bowl_radius_m=t_cur.bowl_radius_m,
-                cup_fence_xy=t_cur.cup_fence_xy,
-                cup_rim_z_m=t_cur.cup_xyz[2],
-                cup_radius_m=t_cur.cup_radius_m,
-            )
-            if reenter is None:
-                logger.info(
-                    "Bowl probe step %d/%d re-entry (z=%.0fmm) blocked by IK/fence; stopping probe.",
-                    step_idx,
-                    max_steps,
-                    z_next * 1000.0,
-                )
-                break
-
-            q_pre, reenter_descend = reenter
-            logger.info(
-                "Bowl probe step %d/%d: LIFT_CLEAR check empty at z=%.0fmm -> open above rim & probe z=%.0fmm.",
-                step_idx,
-                max_steps,
-                z_cur * 1000.0,
-                z_next * 1000.0,
-            )
-            self.arm.move_to_joints(q_pre, duration_s=0.7)
-            if not _run_guarded_descent(reenter_descend, z_next):
-                return _abort_rock_bottom(z_next)
-
-            z_cur = z_next
-            grip_res, held, cur_lift_pose = _close_and_lift_check(z_cur, probed=True)
-            if held:
-                logger.info(
-                    "Bowl probe step %d/%d confirmed hold at z=%.0fmm (%s).",
-                    step_idx,
-                    max_steps,
-                    z_cur * 1000.0,
-                    self._format_grip_debug(grip_res),
-                )
-                if update_cached_center and self._measured_bowl is not None:
-                    rim_cap = t_cur.bowl_rim_z_m if t_cur.bowl_rim_z_m is not None else (self._measured_bowl.rim_height_mm / 1000.0)
-                    new_center_mm = max(10, int(round(min(rim_cap, z_cur + tip_below_center_m) * 1000.0)))
-                    self._measured_bowl = replace(self._measured_bowl, item_center_z_mm=new_center_mm)
-                    logger.info("Updated cached bowl treat center height to ~%dmm.", new_center_mm)
-                return grip_res, False, True, True
-
-        return grip_res, False, True, False
-
-    def _run_pick_and_lift(
-        self,
-        t_cur: ResolvedActionTargets,
-        pick_lift: list[Waypoint],
-        action_contact: dict[str, Any] | None,
-        *,
-        use_wrist_pocket: bool,
-        use_tactile: bool,
-        debug_dir: Path,
-        open_frame: Any = None,
-    ) -> tuple[Any, bool, bool, bool]:
-        """Run pick-and-lift stage, enabling lift-and-check bowl step-down probing when configured."""
-        bcfg = (self.cfg.get("workspace") or {}).get("bowl_picking") or {}
-        if t_cur.is_bowl_pick and (use_wrist_pocket or use_tactile) and bool(bcfg.get("probe_enabled", True)):
-            return self._execute_bowl_pick_with_probe(
-                t_cur,
-                pick_lift,
-                action_contact,
-                use_wrist_pocket=use_wrist_pocket,
-                use_tactile=use_tactile,
-                debug_dir=debug_dir,
-                open_frame=open_frame,
-            )
-        return self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact), False, False, False
-
     def _execute_action_with_wrist(
         self,
         action: PickDropAction,
@@ -909,8 +905,12 @@ class DrinkAssistantOrchestrator:
         waypoints: list[Waypoint],
         contact_cfg: dict[str, Any],
         request_text: str = "",
-    ) -> bool:
-        """Execute one pick-and-drop sequence with optional wrist centering and post-lift hold/pocket checks."""
+        *,
+        has_next_pick: bool = False,
+        prior_drops: int = 0,
+        start_pose_deg: dict[str, float] | None = None,
+    ) -> tuple[bool, dict[str, float] | None]:
+        """Execute one pick-and-drop sequence, skipping return-home between picks when more picks follow."""
         ws = self.cfg["workspace"]
         scfg = ws.get("wrist_servo") or {}
         wrist_enabled = bool(scfg.get("enabled", False))
@@ -921,19 +921,27 @@ class DrinkAssistantOrchestrator:
         to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
         if not pick_lift or not transit_home:
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
-            return True
+            return True, None
+
+        exec_to_pre = to_pre
+        if start_pose_deg is not None:
+            rerouted = self._reroute_to_pre_from_pose(to_pre, t, start_pose_deg)
+            if rerouted is not None:
+                exec_to_pre = rerouted
+            else:
+                self.arm.move_home()
 
         p20 = scfg.get("pitched_20")
         has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
         run_nudge = wrist_enabled and (not t.is_bowl_pick) and ((t.pick_pitch_deg <= -89.9) or has_pitched_servo)
-        self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
+        self.arm.execute_waypoints(exec_to_pre, contact_cfg=action_contact)
         if run_nudge:
             t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
         else:
             if wrist_enabled:
                 if t.is_bowl_pick:
                     logger.info(
-                        "Bowl pick (pitch=%.1fdeg, rim=%.3fm): skipping wrist XY centering nudge; checking pocket at LIFT_CLEAR.",
+                        "Bowl pick (pitch=%.1fdeg, rim=%.3fm): skipping wrist XY centering nudge; checking pocket clear of bowl/cup.",
                         t.pick_pitch_deg,
                         t.bowl_rim_z_m or 0.0,
                     )
@@ -948,145 +956,151 @@ class DrinkAssistantOrchestrator:
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
         max_regrabs = int(scfg.get("max_regrab_attempts", 1))
         _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-        grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
-            t_cur,
-            pick_lift,
-            action_contact,
-            use_wrist_pocket=use_wrist_pocket,
-            use_tactile=use_tactile,
-            debug_dir=debug_dir,
-            open_frame=open_frame,
-        )
-        if hit_rock_bottom:
-            return False
+        grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+        check_pose: dict[str, float] | None = None
+        if use_wrist_pocket and t_cur.is_bowl_pick:
+            check_pose = self._move_bowl_pick_to_pocket_check(t_cur, pick_lift, grip_res)
+        lift_end_pose = check_pose or (dict(pick_lift[-1].joints_deg) if pick_lift else None)
 
         reacquired = False
         held = True
-        if probe_checked and probe_held:
-            held = True
-        elif (use_wrist_pocket or use_tactile) and max_regrabs > 0:
-            held = False
-            for attempt in range(max_regrabs):
-                if attempt == 0 and probe_checked:
-                    pass  # Already checked LIFT_CLEAR at end of bowl probe; proceed directly to retry
-                else:
-                    held, fill_ratio = self._check_pick_held(
-                        grip_res,
-                        open_frame,
-                        use_wrist_pocket=use_wrist_pocket,
-                        use_tactile=use_tactile,
-                        debug_dir=debug_dir,
+        if (use_wrist_pocket or use_tactile) and (t_cur.is_bowl_pick or max_regrabs > 0):
+            held, fill_ratio = self._check_pick_held(
+                grip_res,
+                open_frame,
+                use_wrist_pocket=use_wrist_pocket,
+                use_tactile=use_tactile,
+                debug_dir=debug_dir,
+            )
+            if not held:
+                grip_dbg = self._format_grip_debug(grip_res)
+                if t_cur.is_bowl_pick and has_next_pick:
+                    logger.warning(
+                        "Bowl pick empty at LIFT_CLEAR (%s); moving directly to next queued pick.",
+                        grip_dbg,
                     )
-                    if held:
-                        break
-                    grip_dbg = self._format_grip_debug(grip_res)
-                    if fill_ratio is not None:
-                        logger.warning(
-                            "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); re-acquiring target.",
-                            fill_ratio,
-                            grip_dbg,
-                            attempt + 1,
-                            max_regrabs,
-                        )
-                    else:
-                        logger.warning(
-                            "Post-lift torque check: jaws appear empty (%s, retry %d/%d); re-acquiring target.",
-                            grip_dbg,
-                            attempt + 1,
-                            max_regrabs,
-                        )
-                reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
-                if reacq is not None:
-                    new_plan, resolved_new = reacq
-                    if resolved_new is None:
-                        self._speak(
-                            new_plan.spoken_reply
-                            or f"I lost sight of the {action.item_type} after retrying — could you place it back in view?"
-                        )
-                        return False
-                    reacquired = True
-                    action, t_cur, rebuilt = resolved_new
-                    action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
-                    use_tactile = bool(action_contact and action_contact.get("enabled", False))
-                    p20 = scfg.get("pitched_20")
-                    has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-                    run_nudge = wrist_enabled and (not t_cur.is_bowl_pick) and ((t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo)
-                    to_pre, _, _ = self._split_action_waypoints(rebuilt)
-                    self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
-                    if run_nudge:
-                        t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
-                    _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-                    grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
-                        t_cur,
-                        pick_lift,
-                        action_contact,
-                        use_wrist_pocket=use_wrist_pocket,
-                        use_tactile=use_tactile,
-                        debug_dir=debug_dir,
-                        open_frame=open_frame,
-                    )
-                    if hit_rock_bottom:
-                        return False
-                    if probe_checked:
-                        held = probe_held
-                        if held:
+                    return False, lift_end_pose
+
+                if max_regrabs > 0:
+                    for attempt in range(max_regrabs):
+                        if attempt > 0:
+                            held, fill_ratio = self._check_pick_held(
+                                grip_res,
+                                open_frame,
+                                use_wrist_pocket=use_wrist_pocket,
+                                use_tactile=use_tactile,
+                                debug_dir=debug_dir,
+                            )
+                            if held:
+                                break
+                            grip_dbg = self._format_grip_debug(grip_res)
+                        if fill_ratio is not None:
+                            logger.warning(
+                                "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); %s.",
+                                fill_ratio,
+                                grip_dbg,
+                                attempt + 1,
+                                max_regrabs,
+                                "moving to next pick" if t_cur.is_bowl_pick else "re-acquiring target",
+                            )
+                        else:
+                            logger.warning(
+                                "Post-lift torque check: jaws appear empty (%s, retry %d/%d); %s.",
+                                grip_dbg,
+                                attempt + 1,
+                                max_regrabs,
+                                "moving to next pick" if t_cur.is_bowl_pick else "re-acquiring target",
+                            )
+                        reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
+                        if reacq is not None:
+                            new_plan, resolved_new = reacq
+                            if resolved_new is None:
+                                if not (t_cur.is_bowl_pick and prior_drops > 0):
+                                    self._speak(
+                                        new_plan.spoken_reply
+                                        or f"I lost sight of the {action.item_type} after retrying — could you place it back in view?"
+                                    )
+                                return False, None
+                            reacquired = True
+                            action, t_cur, rebuilt = resolved_new
+                            action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
+                            use_tactile = bool(action_contact and action_contact.get("enabled", False))
+                            p20 = scfg.get("pitched_20")
+                            has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
+                            run_nudge = wrist_enabled and (not t_cur.is_bowl_pick) and ((t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo)
+                            to_pre, _, _ = self._split_action_waypoints(rebuilt)
+                            self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
+                            if run_nudge:
+                                t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
+                            _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+                            grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+                            check_pose = (
+                                self._move_bowl_pick_to_pocket_check(t_cur, pick_lift, grip_res)
+                                if (use_wrist_pocket and t_cur.is_bowl_pick)
+                                else None
+                            )
+                            continue
+
+                        if t_cur.is_bowl_pick:
                             break
-                    continue
 
-                pre_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
-                if pre_wp is None:
-                    break
-                self.arm.move_to_joints(pre_wp.joints_deg, duration_s=0.7)
-                if run_nudge:
-                    t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
-                _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
-                grip_res, hit_rock_bottom, probe_checked, probe_held = self._run_pick_and_lift(
-                    t_cur,
-                    pick_lift,
-                    action_contact,
-                    use_wrist_pocket=use_wrist_pocket,
-                    use_tactile=use_tactile,
-                    debug_dir=debug_dir,
-                    open_frame=open_frame,
-                )
-                if hit_rock_bottom:
-                    return False
-                held = probe_held if probe_checked else True
+                        pre_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
+                        if pre_wp is None:
+                            break
+                        self.arm.move_to_joints(pre_wp.joints_deg, duration_s=0.7)
+                        if run_nudge:
+                            t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t_cur, rebuilt)
+                        _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+                        grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
+                        held = True
 
-            if reacquired and not held:
-                held, fill_ratio = self._check_pick_held(
-                    grip_res,
-                    open_frame,
-                    use_wrist_pocket=use_wrist_pocket,
-                    use_tactile=use_tactile,
-                    debug_dir=debug_dir,
-                )
+                    if reacquired and not held:
+                        held, fill_ratio = self._check_pick_held(
+                            grip_res,
+                            open_frame,
+                            use_wrist_pocket=use_wrist_pocket,
+                            use_tactile=use_tactile,
+                            debug_dir=debug_dir,
+                        )
+
                 if not held:
                     grip_dbg = self._format_grip_debug(grip_res)
                     if fill_ratio is not None:
                         logger.warning(
-                            "Retry grip check still empty (fill=%.2f, %s); aborting cup drop and returning home.",
+                            "Grip check empty at LIFT_CLEAR (fill=%.2f, %s); aborting cup drop and returning home.",
                             fill_ratio,
                             grip_dbg,
                         )
                     else:
                         logger.warning(
-                            "Retry post-lift torque check still empty (%s); aborting cup drop and returning home.",
+                            "Post-lift torque check empty (%s); aborting cup drop and returning home.",
                             grip_dbg,
                         )
                     self.arm.move_home()
-                    self._speak(
-                        f"Sorry, I couldn't get a clean grip on that {action.item_type} on the retry."
-                    )
-                    return False
+                    if not (t_cur.is_bowl_pick and prior_drops > 0):
+                        self._speak(
+                            f"Sorry, I couldn't get a clean grip on that {action.item_type}."
+                        )
+                    return False, None
+
+        exec_transit = (
+            [w for w in transit_home if w.label != "RETURN_HOME" and not w.label.startswith("HOME_DETOUR")]
+            if has_next_pick
+            else transit_home
+        )
+        if not exec_transit:
+            exec_transit = transit_home
+        if check_pose is not None:
+            exec_transit = self._reroute_transit_from_pose(exec_transit, t_cur, check_pose)
 
         final_pct = getattr(grip_res, "final_pct", None)
         if isinstance(final_pct, (int, float)):
-            for wp in transit_home:
+            for wp in exec_transit:
                 if wp.label.startswith(("TRANSIT_OVER_CUP", "DESCEND_TO_CUP", "CUP_DETOUR")):
                     wp.joints_deg["gripper"] = float(final_pct)
-        self.arm.execute_waypoints(transit_home, contact_cfg=action_contact)
-        return True
+        self.arm.execute_waypoints(exec_transit, contact_cfg=action_contact)
+        end_pose = dict(exec_transit[-1].joints_deg) if has_next_pick and exec_transit else None
+        return True, end_pose
 
     def _request_alternate_pick(
         self,
@@ -1145,8 +1159,17 @@ class DrinkAssistantOrchestrator:
         plan: PlanResponse,
         frame: Any = None,
         request_text: str = "",
+        *,
+        _reset_request_count: bool = True,
+        _announce_cap: bool = True,
     ) -> bool:
+        if _reset_request_count:
+            self.last_request_marshmallow_drops = 0
         ws = self.cfg["workspace"]
+        max_m = max(1, int(ws.get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
+        plan, plan_capped = _cap_plan_marshmallow_actions(plan, max_count=max_m)
+        if plan_capped and _announce_cap:
+            self._speak(_MAX_MARSHMALLOWS_REPLY)
         annotated = frame.copy() if frame is not None else None
         contact_cfg = ws.get("gripper_profiles", {}).get("contact_detection") or {}
         joint_limits = parse_joint_limits(self.cfg.get("arm"))
@@ -1382,18 +1405,38 @@ class DrinkAssistantOrchestrator:
             )
             joke_thread.start()
 
-        success = True
+        dropped_count = 0
+        had_blocking_failure = False
+        total_planned = len(planned_trajectories)
+        cur_pose: dict[str, float] | None = None
         try:
-            for action, t, waypoints in planned_trajectories:
-                if not self._execute_action_with_wrist(
-                    action, t, waypoints, contact_cfg=contact_cfg, request_text=request_text
-                ):
-                    success = False
+            for idx_p, (action, t, waypoints) in enumerate(planned_trajectories):
+                has_next = (idx_p + 1) < total_planned
+                ok, end_pose = self._execute_action_with_wrist(
+                    action,
+                    t,
+                    waypoints,
+                    contact_cfg=contact_cfg,
+                    request_text=request_text,
+                    has_next_pick=has_next,
+                    prior_drops=dropped_count,
+                    start_pose_deg=cur_pose,
+                )
+                cur_pose = end_pose
+                if not ok:
+                    if t.is_bowl_pick and has_next:
+                        continue
+                    if not (t.is_bowl_pick and dropped_count > 0):
+                        had_blocking_failure = True
                     break
+                dropped_count += 1
+                self._record_drop(action)
         finally:
+            if cur_pose is not None:
+                self.arm.move_home()
             if joke_thread is not None:
                 joke_thread.join(timeout=20.0)
-        return success
+        return (not had_blocking_failure) and (dropped_count > 0 or total_planned == 0)
 
     def _encode_brain_jpeg(self, frame: Any, kind: Literal["plan", "verify"]) -> bytes:
         brain_cfg = self.cfg.get("brain", {})
@@ -1421,13 +1464,23 @@ class DrinkAssistantOrchestrator:
             return False
 
     def _handle_request_flow(self, request_text: str, pre_speak: str = "") -> bool:
+        self.last_request_marshmallow_drops = 0
+        max_m = max(1, int((self.cfg.get("workspace") or {}).get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
+        plan_req, req_capped = _cap_marshmallow_request(request_text, max_count=max_m)
+        announced_cap = False
+        effective_pre_speak = pre_speak
+        if req_capped:
+            effective_pre_speak = _MAX_MARSHMALLOWS_REPLY
+            announced_cap = True
+            logger.info("Request capped at %d marshmallows: '%s' -> '%s'", max_m, request_text, plan_req)
+
         pre_thread: threading.Thread | None = None
-        if pre_speak and self.gatekeeper is not None:
+        if effective_pre_speak and self.gatekeeper is not None:
             gk = self.gatekeeper
 
             def _speak_ack() -> None:
-                print(f"[ROBOT] {pre_speak}")
-                gk.speak(pre_speak)
+                print(f"[ROBOT] {effective_pre_speak}")
+                gk.speak(effective_pre_speak)
 
             # Speak confirmation concurrently while capturing the overhead frame and planning
             with self.gatekeeper.suppress_listening():
@@ -1437,28 +1490,28 @@ class DrinkAssistantOrchestrator:
                     frame = self.cameras.capture_overhead()
                     self._assert_frame_uncovered(frame, "overhead")
                     overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                    plan = self._call_plan_task(overhead_jpeg, request_text)
+                    plan = self._call_plan_task(overhead_jpeg, plan_req)
                 except _LensCoverBlockedError:
                     pre_thread.join(timeout=15.0)
                     raise
                 except Exception as exc:
                     pre_thread.join(timeout=15.0)
-                    logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
+                    logger.warning("Failed to capture or plan request '%s': %s", plan_req, exc)
                     self._speak("Beg pardon, I had trouble checking the tabletop camera just now.")
                     return False
                 pre_thread.join(timeout=15.0)
         else:
-            if pre_speak:
-                self._speak(pre_speak)
+            if effective_pre_speak:
+                self._speak(effective_pre_speak)
             try:
                 frame = self.cameras.capture_overhead()
                 self._assert_frame_uncovered(frame, "overhead")
                 overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                plan = self._call_plan_task(overhead_jpeg, request_text)
+                plan = self._call_plan_task(overhead_jpeg, plan_req)
             except _LensCoverBlockedError:
                 raise
             except Exception as exc:
-                logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
+                logger.warning("Failed to capture or plan request '%s': %s", plan_req, exc)
                 self._speak("Beg pardon, I had trouble checking the tabletop camera just now.")
                 return False
 
@@ -1469,47 +1522,69 @@ class DrinkAssistantOrchestrator:
             )
             return False
 
+        plan, plan_capped = _cap_plan_marshmallow_actions(plan, max_count=max_m)
+        if plan_capped and not announced_cap:
+            self._speak(_MAX_MARSHMALLOWS_REPLY)
+            announced_cap = True
+
         max_retries = int(self.cfg["brain"].get("max_retries", 1))
         for attempt in range(max_retries + 1):
             if self.gatekeeper is not None:
                 with self.gatekeeper.suppress_listening():
-                    executed = self._execute_plan(plan, frame=frame, request_text=request_text)
+                    executed = self._execute_plan(
+                        plan,
+                        frame=frame,
+                        request_text=plan_req,
+                        _reset_request_count=False,
+                        _announce_cap=not announced_cap,
+                    )
             else:
-                executed = self._execute_plan(plan, frame=frame, request_text=request_text)
+                executed = self._execute_plan(
+                    plan,
+                    frame=frame,
+                    request_text=plan_req,
+                    _reset_request_count=False,
+                    _announce_cap=not announced_cap,
+                )
 
             if not executed:
+                if self.last_request_marshmallow_drops > 0:
+                    self._speak(self._format_marshmallow_count_note())
                 return False
 
             if not self.verify_drops:
                 reply = (plan.spoken_reply or "").strip()
                 if not reply or reply.lower().startswith(("i'll ", "i will ", "let me ", "i'm going to ")):
                     reply = "There you are, all done!"
-                self._speak(reply)
+                self._speak(self._with_marshmallow_count(reply))
                 return True
 
             try:
                 verify_frame = self.cameras.capture_overhead()
                 self._assert_frame_uncovered(verify_frame, "overhead")
-                verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), request_text)
+                verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), plan_req)
             except _LensCoverBlockedError:
                 raise
             except Exception as exc:
                 logger.warning("Verification check failed: %s", exc)
-                self._speak(plan.spoken_reply or "There you are, enjoy!")
+                self._speak(self._with_marshmallow_count(plan.spoken_reply or "There you are, enjoy!"))
                 return True
 
             if verify.success:
-                self._speak(verify.spoken_reply or plan.spoken_reply)
+                self._speak(self._with_marshmallow_count(verify.spoken_reply or plan.spoken_reply))
                 return True
 
             logger.warning("Verification failed (attempt %d): %s", attempt + 1, verify.reason)
             if attempt < max_retries:
                 try:
                     replan = self.brain.plan_task(
-                        self._encode_brain_jpeg(verify_frame, "plan"), request_text, mode=self.mode
+                        self._encode_brain_jpeg(verify_frame, "plan"), plan_req, mode=self.mode
                     )
                     if replan.feasible and replan.actions:
-                        plan = replan
+                        plan, replan_capped = _cap_plan_marshmallow_actions(replan, max_count=max_m)
+                        if replan_capped and not announced_cap:
+                            self._speak(_MAX_MARSHMALLOWS_REPLY)
+                            announced_cap = True
                         continue
                 except Exception as exc:
                     logger.warning("Replan attempt failed: %s", exc)
@@ -1560,7 +1635,11 @@ def handle_voice_transcript(
         logger.debug("Ignored non-dispatch chatter: %s", text)
         return False
 
-    orchestrator.handle_request(decision.request_text or text, pre_speak=decision.reply)
+    req = decision.request_text or text
+    if _cap_marshmallow_request(text)[1] and not _cap_marshmallow_request(req)[1]:
+        req = text
+
+    orchestrator.handle_request(req, pre_speak=decision.reply)
     return True
 
 

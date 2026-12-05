@@ -1367,6 +1367,133 @@ def solve_bowl_probe_pose(
     return q_target
 
 
+def solve_bowl_pocket_check_waypoints(
+    ik: SO101Kinematics,
+    bowl_xy: tuple[float, float],
+    bowl_radius_m: float,
+    cup_xy: tuple[float, float],
+    cup_radius_m: float,
+    z_check_m: float,
+    gripper_pct: float,
+    from_joints_deg: dict[str, float],
+    workspace_cfg: dict[str, Any],
+    *,
+    bowl_rim_z_m: float | None = None,
+    cup_rim_z_m: float | None = None,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    preferred_pitch_deg: float = -90.0,
+) -> list[Waypoint] | None:
+    """Solve a fence-safe POCKET_CHECK pose over the open mat (between bowl & cup, or opposite side of bowl).
+
+    Keeping closed jaws over the dark-green mat (never over the bowl or cup) gives the wrist
+    pocket camera a clean background for `check_pocket_occupied`.
+    """
+    bx, by = float(bowl_xy[0]), float(bowl_xy[1])
+    cx, cy = float(cup_xy[0]), float(cup_xy[1])
+    br = max(0.020, float(bowl_radius_m))
+    cr = max(0.020, float(cup_radius_m))
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    bcfg = workspace_cfg.get("bowl_picking") or {}
+    pitched_cfg = workspace_cfg.get("pitched_reach") or {}
+    clear_margin = max(0.015, float(bcfg.get("pocket_check_clear_margin_m", 0.030)))
+    fallback_margin = min(clear_margin, 0.020)
+
+    dx, dy = cx - bx, cy - by
+    dist_bc = math.hypot(dx, dy)
+    if dist_bc > 1e-6:
+        ux, uy = dx / dist_bc, dy / dist_bc
+    else:
+        r_b = math.hypot(bx, by) or 1.0
+        ux, uy = -bx / r_b, -by / r_b
+    px_u, py_u = -uy, ux
+
+    # 1. Priority: open mat gap between the bowl and the cup
+    between_cands: list[tuple[float, float]] = []
+    if dist_bc >= br + cr + 2.0 * clear_margin:
+        d_mid = 0.5 * (dist_bc + br - cr)
+        for s_along in (0.0, 0.015, -0.015):
+            for s_perp in (0.0, 0.025, -0.025, 0.045, -0.045):
+                x_c = bx + ux * (d_mid + s_along) + px_u * s_perp
+                y_c = by + uy * (d_mid + s_along) + py_u * s_perp
+                if (
+                    math.hypot(x_c - bx, y_c - by) >= br + clear_margin - 1e-6
+                    and math.hypot(x_c - cx, y_c - cy) >= cr + clear_margin - 1e-6
+                ):
+                    between_cands.append((x_c, y_c))
+
+    # 2. Fallback: opposite side of the bowl (away from cup), fanning outward only if needed
+    far_cands: list[tuple[float, float]] = []
+    opp_theta = math.atan2(-uy, -ux)
+    for req_margin in (clear_margin, fallback_margin):
+        for r_extra in (0.0, 0.015):
+            r_off = br + req_margin + r_extra
+            for ang_deg in (0.0, 25.0, -25.0, 50.0, -50.0, 75.0, -75.0, 95.0, -95.0):
+                ang = opp_theta + math.radians(ang_deg)
+                x_c = bx + r_off * math.cos(ang)
+                y_c = by + r_off * math.sin(ang)
+                if (
+                    math.hypot(x_c - bx, y_c - by) >= br + req_margin - 1e-6
+                    and math.hypot(x_c - cx, y_c - cy) >= cr + req_margin - 1e-6
+                ):
+                    far_cands.append((x_c, y_c))
+
+    from src.skills.cup_fence import (
+        CupFenceViolation,
+        enforce_cup_fence,
+        resolve_bowl_fence_spec,
+        resolve_cup_fence_spec,
+    )
+
+    cup_spec = (
+        resolve_cup_fence_spec(cup_xy, float(cup_rim_z_m), workspace_cfg, cup_radius_m=cr)
+        if cup_rim_z_m is not None
+        else None
+    )
+    bowl_spec = (
+        resolve_bowl_fence_spec(bowl_xy, float(bowl_rim_z_m), workspace_cfg, bowl_radius_m=br)
+        if bowl_rim_z_m is not None
+        else None
+    )
+
+    pitch_cands: list[float] = []
+    for p in (-90.0, preferred_pitch_deg, -85.0, -80.0, -70.0, -60.0):
+        rp = round(float(p), 1)
+        if rp not in pitch_cands:
+            pitch_cands.append(rp)
+    z_cands = (float(z_check_m), float(z_check_m) + 0.015)
+
+    for cand_group in (between_cands, far_cands):
+        for x_c, y_c in cand_group:
+            r_xy = math.hypot(x_c, y_c)
+            if r_xy < ik.r_min - 1e-6 or r_xy > ik.r_max + 1e-6:
+                continue
+            for pitch in pitch_cands:
+                min_wz = float(pitched_cfg.get("min_wrist_z_m", 0.055)) if pitch > -89.9 else None
+                for z_try in z_cands:
+                    q_chk = _try_solve_ik_within_limits(
+                        ik,
+                        (x_c, y_c, z_try),
+                        float(gripper_pct),
+                        0.0,
+                        pitch,
+                        limits,
+                        min_wrist_z_m=min_wz,
+                    )
+                    if q_chk is None:
+                        continue
+                    wps = [Waypoint("POCKET_CHECK", q_chk, duration_s=0.7)]
+                    if cup_spec is not None or bowl_spec is not None:
+                        try:
+                            fres = enforce_cup_fence(
+                                ik, wps, from_joints_deg, cup_spec, limits, bowl_spec=bowl_spec
+                            )
+                            return fres.waypoints
+                        except CupFenceViolation:
+                            continue
+                    return wps
+    return None
+
+
 def build_bowl_probe_lift_waypoints(
     ik: SO101Kinematics,
     pick_xy: tuple[float, float],
