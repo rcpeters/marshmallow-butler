@@ -1230,7 +1230,7 @@ def test_orchestrator_replans_alternate_pick_when_first_is_fenced(tmp_path, monk
 
 
 def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
-    """Tall bowl picks apply item_top_z parallax, vertical rim clearance, hollow-mouth fencing, and steep rescue without flat -20 fallback."""
+    """Tall bowl picks apply item_center_z parallax, vertical rim clearance, hollow-mouth fencing, and steep rescue without flat -20 fallback."""
     from src.brain.gemini_hydrogen import PickDropAction
     from src.skills.cup_fence import CupFenceViolation, resolve_bowl_fence_spec
     from src.skills.pick_planner import compute_action_targets
@@ -1297,7 +1297,7 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
             "cam_rim_clearance_m": 0.006,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
-            "bite_depth_m": 0.012,
+            "tip_below_center_m": 0.006,
             "min_bowl_pick_z_m": 0.008,
             "min_pitch_deg": -55.0,
             "gripper_closed_radius_m": 0.014,
@@ -1313,7 +1313,7 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
     )
     cfg = {"kinematics": kin_cfg, "workspace": ws}
 
-    # 1. Centered marshmallow inside an 85mm tall bowl (top at 60mm -> z_pick=48mm, transit >= 120mm)
+    # 1. Centered marshmallow inside an 85mm tall bowl (center at 60mm -> z_pick=54mm, transit >= 120mm)
     bowl_action = PickDropAction(
         item_type="marshmallow",
         pick_point=[70, 180],
@@ -1325,13 +1325,13 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
         cup_height_mm=78,
         bowl_box=[5, 115, 135, 245],
         bowl_rim_height_mm=85,
-        item_top_z_mm=60,
+        item_center_z_mm=60,
     )
     t_bowl = compute_action_targets(cfg, cal, bowl_action)
     assert t_bowl.is_bowl_pick is True
     assert t_bowl.bowl_rim_z_m == pytest.approx(0.085, abs=1e-4)
-    assert t_bowl.item_top_z_m == pytest.approx(0.060, abs=1e-4)
-    assert t_bowl.pick_xyz[2] == pytest.approx(0.048, abs=1e-4)
+    assert t_bowl.item_center_z_m == pytest.approx(0.060, abs=1e-4)
+    assert t_bowl.pick_xyz[2] == pytest.approx(0.054, abs=1e-4)
     assert t_bowl.transit_z_m >= 0.085 + 0.035 - 1e-6
     assert t_bowl.bowl_fence_xy is not None
     assert t_bowl.bowl_radius_m is not None

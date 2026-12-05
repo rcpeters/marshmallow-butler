@@ -84,13 +84,13 @@ class PickDropAction(BaseModel):
             "(ONLY when the target item sits inside a bowl; null/omit for loose mat items)."
         ),
     )
-    item_top_z_mm: int | None = Field(
+    item_center_z_mm: int | None = Field(
         default=None,
         ge=5,
         le=150,
         description=(
-            "Estimated physical height of the TOP surface of the target item above the tabletop mat in millimeters "
-            "(provide when picking from a bowl or stack, e.g. 70 near the top of an 85mm tall bowl or 25 near the bottom; "
+            "Estimated physical height of the 3D CENTER of the target item above the tabletop mat in millimeters "
+            "(provide when picking from a bowl or stack, e.g. 60 near the top layer of an 85mm tall bowl or 20 near the bottom; "
             "null/omit for loose single-layer mat items)."
         ),
     )
@@ -180,11 +180,11 @@ class BowlMeasureResponse(BaseModel):
         le=260,
         description="Estimated outer diameter of the bowl's top rim in millimeters.",
     )
-    item_top_z_mm: int | None = Field(
+    item_center_z_mm: int | None = Field(
         default=None,
         ge=5,
         le=150,
-        description="Estimated height of the top surface of the treats/marshmallows inside the bowl above the mat in millimeters.",
+        description="Estimated physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the mat in millimeters.",
     )
     fill_level: Literal["full", "half", "low", "empty"] = Field(
         default="half",
@@ -217,11 +217,11 @@ Given an overhead camera image of the workspace and a user's request:
    - cup_point: center of the open top rim of the target cup.
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-   - bowl_box, bowl_rim_height_mm, item_top_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_top_z_mm to the height of the top of that item above the mat; leave all three null for loose items on the flat mat.
+   - bowl_box, bowl_rim_height_mm, item_center_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_center_z_mm to the height of the 3D center of that item above the mat; leave all three null for loose items on the flat mat.
 5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
-   - When picking from a bowl, prefer an item near the top/middle of the densest cluster inside the bowl, well clear of the bowl's inner walls. Never select any item crossed out with a red X.
+   - When picking from a bowl, pick a single treat near the middle of the densest cluster inside the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a post-drop wrap-up (e.g. 'All done, dropped right into the cup!' — never future tense like 'I'll pick it up'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.
@@ -236,7 +236,7 @@ You are given TWO images of the same workspace:
 Use both views together to estimate:
 1. bowl_rim_height_mm: physical height of the supply bowl's open top rim above the tabletop mat in millimeters.
 2. bowl_diameter_mm: outer diameter of the bowl's top rim in millimeters.
-3. item_top_z_mm: height of the TOP surface of the treats/marshmallows inside the bowl above the tabletop mat in millimeters (must be <= bowl_rim_height_mm unless treats mound above the rim).
+3. item_center_z_mm: physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the tabletop mat in millimeters (typically <= bowl_rim_height_mm unless treats mound above the rim).
 4. fill_level: 'full' (near rim), 'half' (mid-bowl), 'low' (near bottom), or 'empty'."""
 
 

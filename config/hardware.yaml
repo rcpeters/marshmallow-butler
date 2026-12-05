@@ -127,7 +127,7 @@ workspace:
     cam_rim_clearance_m: 0.006  # Tight dorsal camera rim clearance (6mm)
     rim_hover_clearance_m: 0.025
     rim_transit_clearance_m: 0.035
-    bite_depth_m: 0.012         # Target z_pick = item_top_z - 12mm inside the bowl
+    tip_below_center_m: 0.006   # Target z_pick = item_center_z - 6mm so jaw grip pocket centers on item
     min_bowl_pick_z_m: 0.008    # Floor guard above mat/bowl base
     min_pitch_deg: -55.0        # Steep pitch rescue limit (refuse flat -20 deg to avoid hitting bowl walls)
     open_jaw_width_m: 0.030     # 3.0cm bowl opening (~21%) so jaws clear neighboring treats & bowl walls

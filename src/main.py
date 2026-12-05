@@ -57,7 +57,7 @@ class MeasuredBowl:
     rim_height_mm: int
     diameter_mm: int | None
     radius_m: float
-    item_top_z_mm: int | None = None
+    item_center_z_mm: int | None = None
 
 
 class DrinkAssistantOrchestrator:
@@ -97,11 +97,11 @@ class DrinkAssistantOrchestrator:
         if b is None:
             return ""
         diam_str = f", outer rim diameter ~{b.diameter_mm} mm" if b.diameter_mm else ""
-        top_str = f", last observed treat top height ~{b.item_top_z_mm} mm" if b.item_top_z_mm is not None else ""
+        center_str = f", last observed treat center height ~{b.item_center_z_mm} mm" if b.item_center_z_mm is not None else ""
         return (
             f"Known supply bowl measurement (if the bowl is still in the same spot): "
-            f"rim height = {b.rim_height_mm} mm{diam_str}{top_str}. "
-            "Use this measured bowl_rim_height_mm if picking from this bowl, and estimate current item_top_z_mm relative to it."
+            f"rim height = {b.rim_height_mm} mm{diam_str}{center_str}. "
+            "Use this measured bowl_rim_height_mm if picking from this bowl, and estimate current item_center_z_mm relative to it."
         )
 
     def _call_plan_task(self, overhead_jpeg: bytes, query: str) -> PlanResponse:
@@ -114,15 +114,15 @@ class DrinkAssistantOrchestrator:
         self,
         action: PickDropAction,
         *,
-        override_item_top: bool = False,
+        override_item_center: bool = False,
     ) -> PickDropAction:
-        """Apply cached measured bowl rim height (and freshly measured item_top_z) to a bowl action."""
+        """Apply cached measured bowl rim height (and freshly measured item_center_z) to a bowl action."""
         b = self._measured_bowl
         if b is None or (action.bowl_box is None and action.bowl_rim_height_mm is None):
             return action
         updates: dict[str, Any] = {"bowl_rim_height_mm": b.rim_height_mm}
-        if override_item_top and b.item_top_z_mm is not None:
-            updates["item_top_z_mm"] = b.item_top_z_mm
+        if override_item_center and b.item_center_z_mm is not None:
+            updates["item_center_z_mm"] = b.item_center_z_mm
         return action.model_copy(update=updates)
 
     def _maybe_measure_bowl(
@@ -223,15 +223,15 @@ class DrinkAssistantOrchestrator:
             rim_height_mm=meas.bowl_rim_height_mm,
             diameter_mm=meas.bowl_diameter_mm,
             radius_m=meas_r,
-            item_top_z_mm=meas.item_top_z_mm,
+            item_center_z_mm=meas.item_center_z_mm,
         )
         logger.info(
-            "Measured bowl at (%.3f, %.3f): rim=%dmm, diam=%smm, top=%smm, fill=%s (%s)",
+            "Measured bowl at (%.3f, %.3f): rim=%dmm, diam=%smm, center_z=%smm, fill=%s (%s)",
             bowl_xy[0],
             bowl_xy[1],
             meas.bowl_rim_height_mm,
             meas.bowl_diameter_mm if meas.bowl_diameter_mm is not None else "n/a",
-            meas.item_top_z_mm if meas.item_top_z_mm is not None else "n/a",
+            meas.item_center_z_mm if meas.item_center_z_mm is not None else "n/a",
             meas.fill_level,
             meas.reason,
         )
@@ -609,8 +609,8 @@ class DrinkAssistantOrchestrator:
         arm_load_max = int(bcfg.get("probe_arm_load_max", 600))
         arm_stall_ticks = int(bcfg.get("probe_arm_stall_ticks", 30))
         arm_stall_consec = int(bcfg.get("probe_arm_stall_consecutive", 2))
-        update_cached_top = bool(bcfg.get("probe_update_cached_top", True))
-        bite_depth_m = float(bcfg.get("bite_depth_m", 0.012))
+        update_cached_center = bool(bcfg.get("probe_update_cached_top", True))
+        tip_below_center_m = float(bcfg.get("tip_below_center_m", 0.006))
         rim_hover_clear = float(bcfg.get("rim_hover_clearance_m", 0.025))
 
         descend_wps = pick_lift[:grasp_idx]
@@ -819,11 +819,11 @@ class DrinkAssistantOrchestrator:
                     z_cur * 1000.0,
                     self._format_grip_debug(grip_res),
                 )
-                if update_cached_top and self._measured_bowl is not None:
+                if update_cached_center and self._measured_bowl is not None:
                     rim_cap = t_cur.bowl_rim_z_m if t_cur.bowl_rim_z_m is not None else (self._measured_bowl.rim_height_mm / 1000.0)
-                    new_top_mm = max(10, int(round(min(rim_cap, z_cur + bite_depth_m) * 1000.0)))
-                    self._measured_bowl = replace(self._measured_bowl, item_top_z_mm=new_top_mm)
-                    logger.info("Updated cached bowl pile top height to ~%dmm.", new_top_mm)
+                    new_center_mm = max(10, int(round(min(rim_cap, z_cur + tip_below_center_m) * 1000.0)))
+                    self._measured_bowl = replace(self._measured_bowl, item_center_z_mm=new_center_mm)
+                    logger.info("Updated cached bowl treat center height to ~%dmm.", new_center_mm)
                 return grip_res, False, True, True
 
         return grip_res, False, True, False
@@ -1109,7 +1109,7 @@ class DrinkAssistantOrchestrator:
 
         for idx, initial_action in enumerate(plan.actions, start=1):
             cand_action: PickDropAction | None = self._apply_measured_bowl(
-                initial_action, override_item_top=fresh_bowl_measured
+                initial_action, override_item_center=fresh_bowl_measured
             )
             slot_resolved = False
             for alt_try in range(max_alt_picks + 1):
@@ -1126,7 +1126,7 @@ class DrinkAssistantOrchestrator:
                 t = compute_action_targets(self.cfg, self.calibration, cand_action, mode=self.mode)
                 bowl_log = (
                     f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"top={(t.item_top_z_m or 0.0) * 1000.0:.0f}mm "
+                    f"center_z={(t.item_center_z_m or 0.0) * 1000.0:.0f}mm "
                     f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
                     if t.is_bowl_pick
                     else ""

@@ -834,7 +834,7 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
             "fence_enabled": True,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "bite_depth_m": 0.012,
+            "tip_below_center_m": 0.006,
             "min_bowl_pick_z_m": 0.008,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
@@ -888,7 +888,7 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
                 cup_height_mm=78,
                 bowl_box=[5, 115, 135, 245],
                 bowl_rim_height_mm=85,
-                item_top_z_mm=60,
+                item_center_z_mm=60,
             )
         ],
     )
@@ -944,7 +944,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
             "remeasure_distance_m": 0.045,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "bite_depth_m": 0.012,
+            "tip_below_center_m": 0.006,
             "min_bowl_pick_z_m": 0.008,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
@@ -981,7 +981,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
                 cup_height_mm=78,
                 bowl_box=[5, 145, 135, 275],
                 bowl_rim_height_mm=80,
-                item_top_z_mm=55,
+                item_center_z_mm=55,
             )
         ],
     )
@@ -1000,7 +1000,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
                 cup_height_mm=78,
                 bowl_box=[75, 145, 205, 275],
                 bowl_rim_height_mm=80,
-                item_top_z_mm=55,
+                item_center_z_mm=55,
             )
         ],
     )
@@ -1009,7 +1009,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
     brain.measure_bowl.return_value = BowlMeasureResponse(
         bowl_rim_height_mm=92,
         bowl_diameter_mm=130,
-        item_top_z_mm=70,
+        item_center_z_mm=70,
         fill_level="full",
         reason="side view shows 92mm tall bowl",
     )
@@ -1104,7 +1104,7 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
             "side_measure_enabled": False,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "bite_depth_m": 0.012,
+            "tip_below_center_m": 0.006,
             "min_bowl_pick_z_m": 0.008,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
@@ -1139,7 +1139,7 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
                 cup_height_mm=78,
                 bowl_box=[5, 145, 135, 275],
                 bowl_rim_height_mm=85,
-                item_top_z_mm=60,
+                item_center_z_mm=60,
             )
         ],
     )
@@ -1182,15 +1182,15 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
         mode="toy",
     )
     orch1._measured_bowl = MeasuredBowl(
-        center_xy=(0.210, -0.070), rim_height_mm=85, diameter_mm=130, radius_m=0.065, item_top_z_mm=60
+        center_xy=(0.210, -0.070), rim_height_mm=85, diameter_mm=130, radius_m=0.065, item_center_z_mm=60
     )
     assert orch1._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is True
     assert arm1.close_gripper_until_contact.call_count == 2
     assert cams1.capture_wrist.call_count == 2
     assert arm1.move_to_joints.call_count == 1  # One PRE_GRASP re-open above rim before step 1 descent
     # Cached pile top updated from 60mm down to ~54mm (42mm catch + 12mm bite depth)
-    assert orch1._measured_bowl.item_top_z_mm is not None
-    assert orch1._measured_bowl.item_top_z_mm < 60
+    assert orch1._measured_bowl.item_center_z_mm is not None
+    assert orch1._measured_bowl.item_center_z_mm < 60
     executed_labels1 = [wp.label for call in arm1.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "RELEASE_IN_CUP" in executed_labels1
 

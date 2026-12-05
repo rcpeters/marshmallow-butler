@@ -58,7 +58,7 @@ class ResolvedActionTargets:
     bowl_radius_m: float | None = None
     bowl_fence_xy: tuple[float, float] | None = None
     bowl_fence_radius_m: float | None = None
-    item_top_z_m: float | None = None
+    item_center_z_m: float | None = None
 
 
 def compute_radial_sag_comp_m(x_m: float, y_m: float, kin_cfg: dict[str, Any]) -> float:
@@ -176,7 +176,7 @@ def compute_action_targets(
     bowl_radius_m: float | None = None
     bowl_fence_xy: tuple[float, float] | None = None
     bowl_fence_radius_m: float | None = None
-    item_top_z_m: float | None = None
+    item_center_z_m: float | None = None
 
     if is_bowl_pick:
         default_bowl_rim = float(bcfg.get("default_bowl_rim_z_m", 0.080))
@@ -185,14 +185,14 @@ def compute_action_targets(
             if action.bowl_rim_height_mm is not None
             else default_bowl_rim
         )
-        if action.item_top_z_mm is not None:
-            item_top_z_m = max(0.008, min(0.150, float(action.item_top_z_mm) / 1000.0))
+        if action.item_center_z_mm is not None:
+            item_center_z_m = max(0.008, min(0.150, float(action.item_center_z_mm) / 1000.0))
         else:
-            item_top_z_m = max(0.015, bowl_rim_raw * 0.65)
-        z_visual = item_top_z_m
-        bite_depth_m = float(bcfg.get("bite_depth_m", 0.012))
+            item_center_z_m = max(0.012, bowl_rim_raw * 0.55)
+        z_visual = item_center_z_m
+        tip_below_center_m = float(bcfg.get("tip_below_center_m", 0.006))
         min_bowl_floor = float(bcfg.get("min_bowl_pick_z_m", 0.008))
-        z_pick = max(min_bowl_floor, item_top_z_m - bite_depth_m)
+        z_pick = max(min_bowl_floor, item_center_z_m - tip_below_center_m)
     elif toy_cfg.get("use_estimated_height", True):
         z_visual, z_pick = resolve_toy_pick_heights(
             action.estimated_height_mm,
@@ -421,7 +421,7 @@ def compute_action_targets(
         bowl_radius_m=bowl_radius_m,
         bowl_fence_xy=bowl_fence_xy,
         bowl_fence_radius_m=bowl_fence_radius_m,
-        item_top_z_m=item_top_z_m,
+        item_center_z_m=item_center_z_m,
     )
 
 
