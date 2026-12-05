@@ -454,17 +454,18 @@ def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> Non
     assert exec_labels_2.count("RETURN_HOME") == 1
     assert exec_labels_2[-1] == "RETURN_HOME"
 
-    # 2) Follow-up single marshmallow -> mentions per-request + total in cup
+    # 2) Follow-up single marshmallow -> reports only this request's drop count (no cumulative "total in the cup")
     gk.speak.reset_mock()
     brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Here you go!", actions=[m1])
     assert orch.handle_request("one more marshmallow") is True
     assert orch.last_request_marshmallow_drops == 1
     assert orch.marshmallow_drops_total == 3
     spoken2 = str(gk.speak.call_args.args[0]).lower()
+    assert "i successfully had 1 drop" in spoken2
     assert "at least 1 marshmallow" in spoken2
-    assert "at least 3 total in the cup" in spoken2
+    assert "total in the cup" not in spoken2
 
-    # 3) Partial failure: slot 1 drops, slot 2 fails post-lift hold -> returns False but still reports the 1 drop
+    # 3) Partial failure: slot 1 drops, slot 2 fails post-lift hold -> matches bowl behavior (returns True & reports the 1 drop)
     gk.speak.reset_mock()
     arm.execute_waypoints.side_effect = [
         held_grip,  # slot 1 to_pre
@@ -476,13 +477,16 @@ def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> Non
         empty_grip,  # slot 2 retry pick_lift
     ]
     brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[m1, m2])
-    assert orch.handle_request("two more marshmallows") is False
+    assert orch.handle_request("two more marshmallows") is True
     assert orch.last_request_marshmallow_drops == 1
     assert orch.marshmallow_drops_total == 4
     assert any(
-        "at least 1 marshmallow" in str(c.args[0]).lower() and "at least 4 total in the cup" in str(c.args[0]).lower()
+        "i successfully had 1 drop" in str(c.args[0]).lower()
+        and "at least 1 marshmallow" in str(c.args[0]).lower()
+        and "total in the cup" not in str(c.args[0]).lower()
         for c in gk.speak.call_args_list
     )
+    assert not any("couldn't get a clean grip" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
 
     # 4) Non-marshmallow item does not change marshmallow drop counts
     gk.speak.reset_mock()
@@ -600,7 +604,20 @@ def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
     assert orch.marshmallow_drops_total == 5
     assert "at least 5 marshmallows." in spoken_msgs[-1].lower()
 
-    # 3) Unnumbered request ("all the marshmallows") where Gemini returns 7 actions -> trimmed to 5 + speaks notice
+    eight_actions = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[20 + i * 10, 240],
+            pick_box=[12 + i * 10, 230, 28 + i * 10, 250],
+            grasp_p1=[20 + i * 10, 230],
+            grasp_p2=[20 + i * 10, 250],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+        )
+        for i in range(8)
+    ]
+
+    # 3) Unnumbered explicit "all" request where Gemini returns 7 actions -> trimmed to 5 + speaks notice
     gk.speak.reset_mock()
     brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=seven_actions)
     assert orch.handle_request("put all the marshmallows in the cup") is True
@@ -608,6 +625,24 @@ def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
     assert sum(1 for m in spoken_msgs2 if "maximum is 5 marshmallows" in m.lower() and "fetching" in m.lower()) == 1
     assert orch.last_request_marshmallow_drops == 5
     assert orch.marshmallow_drops_total == 10
+
+    # 3b) Exact-5 request with 5+3 backups returned (8 total) -> drops 5 and NEVER says "maximum is 5"
+    gk.speak.reset_mock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=eight_actions)
+    assert orch.handle_request("put 5 of the white marshmallows in the cup", pre_speak="Certainly!") is True
+    spoken_exact5 = [str(c.args[0]) for c in gk.speak.call_args_list]
+    assert not any("maximum is 5" in m.lower() for m in spoken_exact5)
+    assert orch.last_request_marshmallow_drops == 5
+    assert orch.marshmallow_drops_total == 15
+
+    # 3c) Unnumbered plural (e.g. ASR "Bye, marshmallows.") with 5+3 backups -> drops 5 and NEVER says "maximum is 5"
+    gk.speak.reset_mock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=eight_actions)
+    assert orch.handle_request("Bye, marshmallows.", pre_speak="Certainly!") is True
+    spoken_unnum = [str(c.args[0]) for c in gk.speak.call_args_list]
+    assert not any("maximum is 5" in m.lower() for m in spoken_unnum)
+    assert orch.last_request_marshmallow_drops == 5
+    assert orch.marshmallow_drops_total == 20
 
     # 4) Voice gatekeeper transcript preserves raw >5 count even if Gemma compacts request_text to "marshmallow"
     from src.main import handle_voice_transcript
@@ -685,3 +720,185 @@ def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
     assert "i successfully had 2 drops" in final_msg
     assert "dropped five" not in final_msg
     assert "five marshmallows" not in final_msg
+
+
+def test_marshmallow_backup_candidates_lazy_ik_and_three_fail_recapture(monkeypatch) -> None:
+    """Requests ask for +3 backup marshmallows, solve them lazily, stop at target, and recapture on 3 consecutive fails."""
+    from src.brain.gemini_hydrogen import PickDropAction
+    from src.hardware.arm import GripResult
+    from src.skills.calibration import MatCalibration
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    home = {
+        j: 0.0
+        for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "item_pick_z_m": {"marshmallow": 0.018},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "marshmallow_backup_candidates": 3,
+        "max_consecutive_fails": 3,
+        "bowl_picking": {"fence_enabled": False, "side_measure_enabled": False},
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 0.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+        },
+        "wrist_servo": {"enabled": False, "max_regrab_attempts": 1},
+    }
+    cands = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[40 + i * 8, 220],
+            pick_box=[32 + i * 8, 212, 48 + i * 8, 228],
+            grasp_p1=[40 + i * 8, 212],
+            grasp_p2=[40 + i * 8, 228],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+            bowl_box=[20, 180, 120, 260],
+            bowl_rim_height_mm=80,
+            item_center_z_mm=55,
+        )
+        for i in range(6)
+    ]
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=60, peak_current_ma=15.0)
+
+    # 1) Ask for 1 marshmallow -> Gemini query requests +3 backups (up to 4 total).
+    #    #1 succeeds -> only 1 IK solved (backups #2..#4 remain lazy!), stops at 1 drop, never speaks max-5 warning.
+    cams1 = MagicMock()
+    cams1.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams1.encode_jpeg.return_value = b"jpeg"
+    arm1 = MagicMock(home_pose_deg=home)
+    arm1.execute_waypoints.side_effect = [None, held_grip, None]
+    brain1 = MagicMock()
+    brain1.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=cands[:4])
+    gk1 = MagicMock()
+    gk1.generate_item_joke.return_value = "Sweet!"
+    orch1 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain1,
+        cameras=cams1,
+        arm=arm1,
+        gatekeeper=gk1,
+    )
+    resolve_calls1 = {"n": 0}
+    orig_resolve1 = orch1._resolve_action_plan
+
+    def _spy_resolve1(*a, **kw):
+        resolve_calls1["n"] += 1
+        return orig_resolve1(*a, **kw)
+
+    monkeypatch.setattr(orch1, "_resolve_action_plan", _spy_resolve1)
+    assert orch1.handle_request("put 1 marshmallow in the cup") is True
+    assert "up to 4 total" in brain1.plan_task.call_args.args[1]
+    assert resolve_calls1["n"] == 1  # Backups #2..#4 were never IK-solved!
+    assert orch1.last_request_marshmallow_drops == 1
+    assert arm1.move_home.call_count == 0
+    executed_1 = [wp.label for call in arm1.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert executed_1.count("RETURN_HOME") == 1
+    assert not any("maximum is 5" in str(c.args[0]).lower() for c in gk1.speak.call_args_list)
+
+    # 2) Miss #1 -> switches directly to lazy backup #2 (without homing or extra Gemini capture) and finishes after 1 drop!
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams2.encode_jpeg.return_value = b"jpeg"
+    arm2 = MagicMock(home_pose_deg=home)
+    arm2.execute_waypoints.side_effect = [
+        None, empty_grip,       # primary #1 misses
+        None, held_grip, None,  # lazy backup #2 succeeds -> drops -> RETURN_HOME
+    ]
+    brain2 = MagicMock()
+    brain2.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="All done!", actions=cands[:4])
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain2,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=None,
+    )
+    assert orch2.handle_request("put a marshmallow in the cup") is True
+    assert cams2.capture_overhead.call_count == 1  # No extra capture on 1 miss!
+    assert arm2.move_home.call_count == 0
+    assert orch2.last_request_marshmallow_drops == 1
+
+    # 3) 3 consecutive misses on 2-marshmallow request (+3 backups -> 5 planned) -> homes arm & captures fresh overhead frame!
+    cams3 = MagicMock()
+    cams3.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams3.encode_jpeg.return_value = b"jpeg"
+    arm3 = MagicMock(home_pose_deg=home)
+    arm3.execute_waypoints.side_effect = [
+        None, empty_grip,       # miss 1
+        None, empty_grip,       # miss 2
+        None, empty_grip,       # miss 3 -> triggers move_home + fresh capture!
+        None, held_grip, None,  # refreshed #1 succeeds -> cup drop (no RETURN_HOME yet)
+        None, held_grip, None,  # refreshed #2 succeeds -> cup drop -> RETURN_HOME
+    ]
+    brain3 = MagicMock()
+    brain3.plan_task.side_effect = [
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=cands[:5]),
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=cands[:5]),
+    ]
+    orch3 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain3,
+        cameras=cams3,
+        arm=arm3,
+        gatekeeper=None,
+    )
+    assert orch3.handle_request("put 2 marshmallows in the cup") is True
+    assert cams3.capture_overhead.call_count == 2
+    assert brain3.plan_task.call_count == 2
+    assert arm3.move_home.call_count == 1  # Homed once right after 3rd consecutive fail before recapture
+    assert orch3.last_request_marshmallow_drops == 2
+
+    # 4) Mat multi-pick with 0 backups ("put 3 marshmallows"): miss on #2 continues straight to #3 (no stale "put 3" retry),
+    #    and final retry (if #3 also needs overhead re-acquire) asks Gemini for "1 marshmallow", not "3 marshmallows".
+    cams4 = MagicMock()
+    cams4.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams4.encode_jpeg.return_value = b"jpeg"
+    arm4 = MagicMock(home_pose_deg=home)
+    arm4.execute_waypoints.side_effect = [
+        None, held_grip, None,   # mat #1 succeeds -> drops (stays out, no RETURN_HOME)
+        None, empty_grip,        # mat #2 misses -> skips in-place retry & continues directly to #3!
+        None, empty_grip,        # mat #3 misses -> last candidate retries once asking Gemini for 1 marshmallow
+        None, held_grip, None,   # re-acquired replacement succeeds -> drops -> RETURN_HOME
+    ]
+    brain4 = MagicMock()
+    brain4.plan_task.side_effect = [
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=cands[:3]),
+        PlanResponse(feasible=True, spoken_reply="Got one!", actions=[cands[3]]),
+    ]
+    gk4 = MagicMock()
+    gk4.generate_item_joke.return_value = "Sweet!"
+    orch4 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain4,
+        cameras=cams4,
+        arm=arm4,
+        gatekeeper=gk4,
+    )
+    assert orch4.handle_request("put 3 marshmallows in the cup") is True
+    assert orch4.last_request_marshmallow_drops == 2
+    assert brain4.plan_task.call_count == 2
+    assert brain4.plan_task.call_args_list[1].args[1] == "put 1 marshmallow in the cup"
+    final4 = str(gk4.speak.call_args.args[0]).lower()
+    assert "i successfully had 2 drops" in final4
+    assert "at least 2 marshmallows" in final4

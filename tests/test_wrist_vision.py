@@ -834,8 +834,8 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
             "fence_enabled": True,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "tip_below_center_m": 0.006,
-            "min_bowl_pick_z_m": 0.008,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
             "min_pitch_deg": -55.0,
@@ -944,8 +944,8 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
             "remeasure_distance_m": 0.045,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "tip_below_center_m": 0.006,
-            "min_bowl_pick_z_m": 0.008,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
             "min_pitch_deg": -55.0,
@@ -1049,6 +1049,7 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
     second_call_kwargs = brain.plan_task.call_args_list[1].kwargs
     assert "92 mm" in second_call_kwargs.get("bowl_context", "")
     assert "130 mm" in second_call_kwargs.get("bowl_context", "")
+    assert "70 mm" not in second_call_kwargs.get("bowl_context", "")
 
     # 3) Third request after bowl moved > 4.5cm: triggers fresh side-view measurement
     assert orch.handle_request("marshmallow from moved bowl") is True
@@ -1103,8 +1104,8 @@ def test_bowl_pick_unguarded_descent_and_empty_lift_moves_to_next_pick(tmp_path)
             "side_measure_enabled": False,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
-            "tip_below_center_m": 0.006,
-            "min_bowl_pick_z_m": 0.008,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
             "min_pitch_deg": -55.0,
@@ -1194,6 +1195,20 @@ def test_bowl_pick_unguarded_descent_and_empty_lift_moves_to_next_pick(tmp_path)
     assert executed_labels1.count("RETURN_HOME") == 1
     assert executed_labels1[-1] == "RETURN_HOME"
     assert not any("couldn't get a clean grip" in str(c.args[0]).lower() for c in gk1.speak.call_args_list)
+    # Adaptive -5mm bowl miss step-down: a2 grasps 5mm deeper after a1's air-pinch miss
+    from src.skills.ik_controller import SO101Kinematics
+
+    ik_check = SO101Kinematics(kin)
+    grasp_wps = [
+        wp
+        for call in arm1.execute_waypoints.call_args_list
+        for wp in call.args[0]
+        if wp.label == "GRASP_MARSHMALLOW"
+    ]
+    assert len(grasp_wps) == 2
+    z_a1 = ik_check.solve_fk(grasp_wps[0].joints_deg)[2]
+    z_a2 = ik_check.solve_fk(grasp_wps[1].joints_deg)[2]
+    assert (z_a1 - z_a2) == pytest.approx(0.005, abs=0.0015)
 
     # Scenario 2: Single bowl pick empty at LIFT_CLEAR with max_regrab_attempts=1 -> re-acquires next pick from overhead (never guards/probes same spot)
     cams2 = MagicMock()

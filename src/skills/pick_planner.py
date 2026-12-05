@@ -190,8 +190,8 @@ def compute_action_targets(
         else:
             item_center_z_m = max(0.012, bowl_rim_raw * 0.55)
         z_visual = item_center_z_m
-        tip_below_center_m = float(bcfg.get("tip_below_center_m", 0.006))
-        min_bowl_floor = float(bcfg.get("min_bowl_pick_z_m", 0.008))
+        tip_below_center_m = float(bcfg.get("tip_below_center_m", 0.012))
+        min_bowl_floor = float(bcfg.get("min_bowl_pick_z_m", 0.006))
         z_pick = max(min_bowl_floor, item_center_z_m - tip_below_center_m)
     elif toy_cfg.get("use_estimated_height", True):
         z_visual, z_pick = resolve_toy_pick_heights(

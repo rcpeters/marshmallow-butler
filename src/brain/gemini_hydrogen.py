@@ -209,7 +209,7 @@ Given an overhead camera image of the workspace and a user's request:
    - 'marshmallow' for marshmallows or soft, squishy, foam, plush, or delicate items
    - 'sugar_cube' for sugar cubes or small crisp cubes/candies
    - 'rigid_object' for solid/rigid items (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys)
-4. Otherwise set feasible=true and output one action per requested item (at most 5 marshmallows in a single plan) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
+4. Otherwise set feasible=true and output one action per requested item (or up to requested + 3 best-first distinct backup candidates if extra marshmallow backups are requested; max 5 delivered per run) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
    - pick_point: exact center of mass / grasp center of the item.
    - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
@@ -217,11 +217,11 @@ Given an overhead camera image of the workspace and a user's request:
    - cup_point: center of the open top rim of the target cup.
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-   - bowl_box, bowl_rim_height_mm, item_center_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_center_z_mm to the height of the 3D center of that item above the mat; leave all three null for loose items on the flat mat.
+   - bowl_box, bowl_rim_height_mm, item_center_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_center_z_mm to the height of the 3D center of that item above the mat (a typical bowl base is only ~3-5 mm thick, so a single bottom layer of ~15 mm mini marshmallows has center height ~11-14 mm, and 2 layers ~20-25 mm); leave all three null for loose items on the flat mat.
 5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
-   - When picking from a bowl, pick a single treat near the middle of the densest cluster inside the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
+   - When picking from a bowl, pick a single treat near the middle of the inside of the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a brief wrap-up without stating item quantities/counts (e.g. 'All done!' — never future tense like 'I'll pick it up' and never claim a count like 'I dropped five'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
 _VERIFY_SYSTEM_PROMPT = """You are verifying whether a tabletop robot arm successfully dropped the requested item into the cup.
@@ -237,7 +237,7 @@ You are given TWO images of the same workspace:
 Use both views together to estimate:
 1. bowl_rim_height_mm: physical height of the supply bowl's open top rim above the tabletop mat in millimeters.
 2. bowl_diameter_mm: outer diameter of the bowl's top rim in millimeters.
-3. item_center_z_mm: physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the tabletop mat in millimeters (typically <= bowl_rim_height_mm unless treats mound above the rim).
+3. item_center_z_mm: physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the tabletop mat in millimeters (typically <= bowl_rim_height_mm unless treats mound above the rim). Ground this carefully in layer count: a typical bowl base is only ~3-5 mm thick, so 1 sparse/single layer of ~15 mm mini marshmallows on the bottom has item_center_z_mm ~ 11-14 mm, and 2 stacked layers ~ 20-25 mm; only estimate 30+ mm if treats are piled 3+ layers high near/above the rim. Do not overestimate shallow 1-2 layer bowls when looking steeply down from the wrist camera.
 4. fill_level: 'full' (near rim), 'half' (mid-bowl), 'low' (near bottom), or 'empty'."""
 
 

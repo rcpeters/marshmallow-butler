@@ -91,6 +91,9 @@ workspace:
   cup_drop_z_m: 0.092         # Fallback drop height (1.4cm above 7.8cm rim center)
   cup_drop_clearance_m: 0.014 # Drop 1.4cm above rim so jaws release closer to the mug opening
   cup_transit_clearance_m: 0.035 # Transit 3.5cm above rim
+  max_marshmallows_per_request: 5
+  marshmallow_backup_candidates: 3 # Ask Gemini for +3 extra backup candidates (lazy-planned on misses)
+  max_consecutive_fails: 3    # Home arm & capture a fresh overhead frame after 3 consecutive misses
 
   # 3D cup collision fence (checks upper arm, forearm, jaws, & wrist camera along spline transitions)
   cup_fencing:
@@ -128,8 +131,10 @@ workspace:
     rim_hover_clearance_m: 0.025
     rim_transit_clearance_m: 0.035
     pocket_check_clear_margin_m: 0.030  # Keep POCKET_CHECK >= 3cm outside bowl & cup rims over the mat
-    tip_below_center_m: 0.006   # Target z_pick = item_center_z - 6mm so jaw grip pocket centers on item
-    min_bowl_pick_z_m: 0.008    # Floor guard above mat/bowl base
+    tip_below_center_m: 0.012   # Target z_pick = item_center_z - 12mm so recessed TPU pocket (12mm above tips) centers on item
+    min_bowl_pick_z_m: 0.006    # Floor guard 6mm above mat (~2mm above typical bowl base)
+    miss_step_down_m: 0.005     # Adaptive -5mm depth trim per consecutive bowl air-pinch miss
+    max_miss_trim_m: 0.020      # Cap cumulative adaptive bowl depth trim at 20mm (floored by min_bowl_pick_z_m)
     min_pitch_deg: -55.0        # Steep pitch rescue limit (refuse flat -20 deg to avoid hitting bowl walls)
     open_jaw_width_m: 0.030     # 3.0cm bowl opening (~21%) so jaws clear neighboring treats & bowl walls
     gripper_closed_radius_m: 0.014

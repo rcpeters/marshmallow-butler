@@ -1297,8 +1297,8 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
             "cam_rim_clearance_m": 0.006,
             "rim_hover_clearance_m": 0.025,
             "rim_transit_clearance_m": 0.035,
-            "tip_below_center_m": 0.006,
-            "min_bowl_pick_z_m": 0.008,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
             "min_pitch_deg": -55.0,
             "gripper_closed_radius_m": 0.014,
             "gripper_open_radius_m": 0.018,
@@ -1313,7 +1313,7 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
     )
     cfg = {"kinematics": kin_cfg, "workspace": ws}
 
-    # 1. Centered marshmallow inside an 85mm tall bowl (center at 60mm -> z_pick=54mm, transit >= 120mm)
+    # 1. Centered marshmallow inside an 85mm tall bowl (center at 60mm -> z_pick=48mm, transit >= 120mm)
     bowl_action = PickDropAction(
         item_type="marshmallow",
         pick_point=[70, 180],
@@ -1331,7 +1331,7 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
     assert t_bowl.is_bowl_pick is True
     assert t_bowl.bowl_rim_z_m == pytest.approx(0.085, abs=1e-4)
     assert t_bowl.item_center_z_m == pytest.approx(0.060, abs=1e-4)
-    assert t_bowl.pick_xyz[2] == pytest.approx(0.054, abs=1e-4)
+    assert t_bowl.pick_xyz[2] == pytest.approx(0.048, abs=1e-4)
     assert t_bowl.transit_z_m >= 0.085 + 0.035 - 1e-6
     assert t_bowl.bowl_fence_xy is not None
     assert t_bowl.bowl_radius_m is not None

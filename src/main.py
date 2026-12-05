@@ -56,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 
 _MAX_MARSHMALLOWS_PER_RUN = 5
+_MARSHMALLOW_BACKUP_COUNT = 3
+_MAX_CONSECUTIVE_PICK_FAILS = 3
 _MAX_MARSHMALLOWS_REPLY = "Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."
 _NUM_WORDS_GT_FIVE: dict[str, int] = {
     "six": 6,
@@ -82,6 +84,17 @@ _NUM_WORDS_GT_FIVE: dict[str, int] = {
     "ninety": 90,
     "hundred": 100,
     "dozen": 12,
+}
+_NUM_WORDS_LE_FIVE: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "a": 1,
+    "an": 1,
+    "another": 1,
+    "single": 1,
 }
 
 
@@ -126,24 +139,86 @@ def _cap_marshmallow_request(
     return rewritten, capped
 
 
+def _request_asks_for_many_marshmallows(request_text: str) -> bool:
+    """Return True only when request explicitly asks for all/lots/many marshmallows."""
+    low = (request_text or "").lower()
+    if "marshmallow" not in low:
+        return False
+    return bool(re.search(r"(?i)\b(?:all|every|lots|bunch|tons?|handful|whole|rest|as\s+many)\b", low))
+
+
+def _prepare_marshmallow_request(
+    request_text: str,
+    max_count: int = _MAX_MARSHMALLOWS_PER_RUN,
+    backup_extra: int = _MARSHMALLOW_BACKUP_COUNT,
+) -> tuple[str, str, int | None, bool]:
+    """Parse marshmallow request, returning `(clean_req, plan_query, target_drops, was_capped)`."""
+    clean_req, capped = _cap_marshmallow_request(request_text, max_count=max_count)
+    low = clean_req.lower()
+    if "marshmallow" not in low:
+        return clean_req, clean_req, None, False
+
+    target_drops: int | None = None
+    count_pat = re.compile(
+        r"(?i)\b(?P<tok>\d+|one|two|three|four|five|another|single|a|an)\b"
+        r"(?!\s*(?:mm|cm|m|deg|%|g|grams?)\b)(?:[\s,]+\w+){0,4}\s+marshmallows?\b"
+    )
+    m_cnt = count_pat.search(clean_req)
+    if m_cnt:
+        tok = m_cnt.group("tok").lower()
+        val = int(tok) if tok.isdigit() else _NUM_WORDS_LE_FIVE.get(tok, 1)
+        target_drops = min(max_count, max(1, val))
+    elif not re.search(r"(?i)\b(?:all|every|lots|bunch|several|marshmallows)\b", low):
+        # Singular "marshmallow" (e.g. "marshmallow from bowl", "more marshmallow") defaults to 1
+        target_drops = 1
+
+    if backup_extra <= 0:
+        return clean_req, clean_req, target_drops, capped
+
+    if target_drops is not None:
+        ask_total = target_drops + backup_extra
+        plan_query = (
+            f"{clean_req} (Also include up to {backup_extra} extra distinct backup marshmallow actions "
+            f"if visible — up to {ask_total} total ordered best-first — so the robot can skip straight "
+            f"to a backup if a pick misses; it will stop after delivering {target_drops}.)"
+        )
+    else:
+        plan_query = (
+            f"{clean_req} (Order candidates best-first; maximum {max_count} delivered plus up to "
+            f"{backup_extra} extra distinct backup candidates if visible.)"
+        )
+    return clean_req, plan_query, target_drops, capped
+
+
 def _cap_plan_marshmallow_actions(
     plan: PlanResponse,
     max_count: int = _MAX_MARSHMALLOWS_PER_RUN,
+    *,
+    backup_extra: int = 0,
+    target_count: int | None = None,
+    explicit_many: bool = False,
 ) -> tuple[PlanResponse, bool]:
-    """Limit marshmallow actions in a single PlanResponse to at most `max_count`."""
+    """Limit marshmallow actions to `target + backup_extra`, flagging cap only when > `max_count` was requested."""
+    raw_m = sum(1 for a in plan.actions if a.item_type == "marshmallow")
+    eff_target = min(max_count, target_count) if target_count is not None else min(max_count, raw_m)
+    keep_limit = eff_target + max(0, backup_extra)
+    if target_count is not None:
+        exceeded_max = target_count > max_count
+    elif explicit_many:
+        exceeded_max = raw_m > max_count
+    else:
+        exceeded_max = raw_m > keep_limit
+
     kept: list[PickDropAction] = []
     seen = 0
-    trimmed = False
     for act in plan.actions:
         if act.item_type == "marshmallow":
             seen += 1
-            if seen > max_count:
-                trimmed = True
+            if seen > keep_limit:
                 continue
         kept.append(act)
-    if not trimmed:
-        return plan, False
-    return plan.model_copy(update={"actions": kept}), True
+    trimmed_plan = plan if len(kept) == len(plan.actions) else plan.model_copy(update={"actions": kept})
+    return trimmed_plan, exceeded_max
 
 
 @dataclass(frozen=True)
@@ -213,11 +288,6 @@ class DrinkAssistantOrchestrator:
             return ""
         drop_word = "drop" if n == 1 else "drops"
         noun = "marshmallow" if n == 1 else "marshmallows"
-        if self.marshmallow_drops_total > n:
-            return (
-                f"I successfully had {n} {drop_word} — that was at least {n} {noun} "
-                f"(at least {self.marshmallow_drops_total} total in the cup)."
-            )
         return f"I successfully had {n} {drop_word} — that was at least {n} {noun}."
 
     def _with_marshmallow_count(self, reply: str) -> str:
@@ -273,11 +343,12 @@ class DrinkAssistantOrchestrator:
         if b is None:
             return ""
         diam_str = f", outer rim diameter ~{b.diameter_mm} mm" if b.diameter_mm else ""
-        center_str = f", last observed treat center height ~{b.item_center_z_mm} mm" if b.item_center_z_mm is not None else ""
         return (
             f"Known supply bowl measurement (if the bowl is still in the same spot): "
-            f"rim height = {b.rim_height_mm} mm{diam_str}{center_str}. "
-            "Use this measured bowl_rim_height_mm if picking from this bowl, and estimate current item_center_z_mm relative to it."
+            f"rim height = {b.rim_height_mm} mm{diam_str}. "
+            "Use this measured bowl_rim_height_mm if picking from this bowl, and estimate current "
+            "item_center_z_mm freshly from this overhead view (1 bottom layer of ~15 mm mini "
+            "marshmallows is ~11-14 mm center height; 2 layers ~20-25 mm)."
         )
 
     def _call_plan_task(self, overhead_jpeg: bytes, query: str) -> PlanResponse:
@@ -733,7 +804,11 @@ class DrinkAssistantOrchestrator:
             frame = self.cameras.capture_overhead()
             self._assert_frame_uncovered(frame, "overhead")
             overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-            retry_query = request_text.strip() or f"pick the {prev_action.item_type} and put it in the cup"
+            retry_query = (
+                f"put 1 {prev_action.item_type} in the cup"
+                if prev_action.item_type == "marshmallow"
+                else f"put the {prev_action.item_type} in the cup"
+            )
             new_plan = self._call_plan_task(overhead_jpeg, retry_query)
         except _LensCoverBlockedError:
             raise
@@ -906,7 +981,8 @@ class DrinkAssistantOrchestrator:
         contact_cfg: dict[str, Any],
         request_text: str = "",
         *,
-        has_next_pick: bool = False,
+        return_home_on_drop: bool = True,
+        skip_empty_retry: bool = False,
         prior_drops: int = 0,
         start_pose_deg: dict[str, float] | None = None,
     ) -> tuple[bool, dict[str, float] | None]:
@@ -974,9 +1050,9 @@ class DrinkAssistantOrchestrator:
             )
             if not held:
                 grip_dbg = self._format_grip_debug(grip_res)
-                if t_cur.is_bowl_pick and has_next_pick:
+                if skip_empty_retry:
                     logger.warning(
-                        "Bowl pick empty at LIFT_CLEAR (%s); moving directly to next queued pick.",
+                        "Pick empty (%s); moving on without retrying this spot.",
                         grip_dbg,
                     )
                     return False, lift_end_pose
@@ -1015,7 +1091,7 @@ class DrinkAssistantOrchestrator:
                         if reacq is not None:
                             new_plan, resolved_new = reacq
                             if resolved_new is None:
-                                if not (t_cur.is_bowl_pick and prior_drops > 0):
+                                if prior_drops == 0:
                                     self._speak(
                                         new_plan.spoken_reply
                                         or f"I lost sight of the {action.item_type} after retrying — could you place it back in view?"
@@ -1077,16 +1153,16 @@ class DrinkAssistantOrchestrator:
                             grip_dbg,
                         )
                     self.arm.move_home()
-                    if not (t_cur.is_bowl_pick and prior_drops > 0):
+                    if prior_drops == 0:
                         self._speak(
                             f"Sorry, I couldn't get a clean grip on that {action.item_type}."
                         )
                     return False, None
 
         exec_transit = (
-            [w for w in transit_home if w.label != "RETURN_HOME" and not w.label.startswith("HOME_DETOUR")]
-            if has_next_pick
-            else transit_home
+            transit_home
+            if return_home_on_drop
+            else [w for w in transit_home if w.label != "RETURN_HOME" and not w.label.startswith("HOME_DETOUR")]
         )
         if not exec_transit:
             exec_transit = transit_home
@@ -1099,7 +1175,7 @@ class DrinkAssistantOrchestrator:
                 if wp.label.startswith(("TRANSIT_OVER_CUP", "DESCEND_TO_CUP", "CUP_DETOUR")):
                     wp.joints_deg["gripper"] = float(final_pct)
         self.arm.execute_waypoints(exec_transit, contact_cfg=action_contact)
-        end_pose = dict(exec_transit[-1].joints_deg) if has_next_pick and exec_transit else None
+        end_pose = None if return_home_on_drop else (dict(exec_transit[-1].joints_deg) if exec_transit else None)
         return True, end_pose
 
     def _request_alternate_pick(
@@ -1154,12 +1230,149 @@ class DrinkAssistantOrchestrator:
                 return cand
         return alt_plan.actions[0]
 
+    def _resolve_action_plan(
+        self,
+        action: PickDropAction,
+        t: ResolvedActionTargets,
+        ws: dict[str, Any],
+        joint_limits: Any,
+    ) -> tuple[ResolvedActionTargets, list[Waypoint]]:
+        """Solve cup-safe / fence-safe waypoints for one resolved target."""
+        effective_ws = {
+            **ws,
+            "cup_rim_z_m": t.cup_xyz[2],
+            "cup_drop_z_m": t.cup_drop_z_m,
+            "transit_z_m": t.transit_z_m,
+        }
+        plan_res = resolve_cup_safe_plan(
+            ik=self.kinematics,
+            pick_xyz=t.pick_xyz,
+            cup_xyz=t.cup_xyz,
+            item_type=action.item_type,
+            workspace_cfg=effective_ws,
+            home_pose_deg=self.arm.home_pose_deg,
+            close_pct_override=t.close_pct,
+            open_pct_override=t.open_pct,
+            wrist_roll_deg=t.wrist_roll_deg,
+            joint_limits_deg=joint_limits,
+            cup_radius_m=t.cup_radius_m,
+            cup_fence_xy=t.cup_fence_xy,
+            bowl_rim_z_m=t.bowl_rim_z_m,
+            bowl_radius_m=t.bowl_radius_m,
+            bowl_fence_xy=t.bowl_fence_xy,
+        )
+        t_planned = replace(
+            t,
+            wrist_roll_deg=plan_res.wrist_roll_deg,
+            pick_pitch_deg=plan_res.pick_pitch_deg,
+            cup_pitch_deg=plan_res.cup_pitch_deg,
+        )
+        return t_planned, plan_res.waypoints
+
+    def _resolve_backup_candidate(
+        self,
+        action: PickDropAction,
+        ws: dict[str, Any],
+        joint_limits: Any,
+    ) -> tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]] | None:
+        """Lazily resolve a backup candidate's IK and fences without extra Gemini alternate replans."""
+        t = compute_action_targets(self.cfg, self.calibration, action, mode=self.mode)
+        if t.too_wide:
+            logger.debug("Lazy backup candidate skipped (too wide): %s", action.pick_point)
+            return None
+        try:
+            t_planned, waypoints = self._resolve_action_plan(action, t, ws, joint_limits)
+            return action, t_planned, waypoints
+        except (CupFenceViolation, ValueError) as exc:
+            logger.debug("Lazy backup candidate %s skipped (%s).", action.pick_point, exc)
+            return None
+
+    def _apply_bowl_depth_trim(
+        self,
+        action: PickDropAction,
+        trim_mm: int,
+        *,
+        fallback_center_m: float | None = None,
+    ) -> PickDropAction:
+        """Lower a bowl action's target center height after air-pinch misses (floored cleanly at >= 8mm)."""
+        if trim_mm <= 0 or (action.bowl_box is None and action.bowl_rim_height_mm is None):
+            return action
+        if action.item_center_z_mm is not None:
+            base_mm = int(action.item_center_z_mm)
+        elif fallback_center_m is not None:
+            base_mm = int(round(fallback_center_m * 1000.0))
+        elif action.bowl_rim_height_mm is not None:
+            base_mm = max(12, int(round(float(action.bowl_rim_height_mm) * 0.55)))
+        else:
+            return action
+        new_center_mm = max(8, base_mm - trim_mm)
+        if new_center_mm >= base_mm:
+            return action
+        logger.info(
+            "Applying -%dmm bowl miss depth trim: item_center_z_mm %dmm -> %dmm.",
+            trim_mm,
+            base_mm,
+            new_center_mm,
+        )
+        return action.model_copy(update={"item_center_z_mm": new_center_mm})
+
+    def _recapture_plan_from_overhead(
+        self,
+        item_type: str,
+        *,
+        remaining_count: int,
+        backup_extra: int,
+        ws: dict[str, Any],
+        joint_limits: Any,
+    ) -> tuple[list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]], list[PickDropAction]] | None:
+        """Capture a fresh overhead frame after consecutive misses and return `(primaries, lazy_backups)`."""
+        if self.brain is None:
+            return None
+        try:
+            frame = self.cameras.capture_overhead()
+            self._assert_frame_uncovered(frame, "overhead")
+            if item_type == "marshmallow":
+                ask_total = remaining_count + backup_extra
+                query = (
+                    f"put {remaining_count} marshmallows in the cup "
+                    f"(Also include up to {backup_extra} extra distinct backup marshmallow actions if visible "
+                    f"— up to {ask_total} total ordered best-first — so the robot can skip straight to a "
+                    f"backup if a pick misses; it will stop after delivering {remaining_count}.)"
+                )
+            else:
+                query = f"put the {item_type} in the cup"
+            jpeg = self._encode_brain_jpeg(frame, "plan")
+            new_plan = self._call_plan_task(jpeg, query)
+        except _LensCoverBlockedError:
+            raise
+        except Exception as exc:
+            logger.warning("Fresh overhead recapture planning failed (%s)", exc)
+            return None
+        if not isinstance(new_plan, PlanResponse) or not new_plan.feasible or not new_plan.actions:
+            return None
+
+        self._maybe_measure_bowl(new_plan.actions, frame)
+        primaries: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
+        backups: list[PickDropAction] = []
+        for raw_act in new_plan.actions:
+            act = self._apply_measured_bowl(raw_act, override_item_center=False)
+            if len(primaries) < remaining_count:
+                res = self._resolve_backup_candidate(act, ws, joint_limits)
+                if res is not None:
+                    primaries.append(res)
+            elif len(backups) < backup_extra and act.item_type == "marshmallow":
+                backups.append(act)
+        if not primaries:
+            return None
+        return primaries, backups
+
     def _execute_plan(
         self,
         plan: PlanResponse,
         frame: Any = None,
         request_text: str = "",
         *,
+        target_marshmallow_drops: int | None = None,
         _reset_request_count: bool = True,
         _announce_cap: bool = True,
     ) -> bool:
@@ -1167,19 +1380,46 @@ class DrinkAssistantOrchestrator:
             self.last_request_marshmallow_drops = 0
         ws = self.cfg["workspace"]
         max_m = max(1, int(ws.get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
-        plan, plan_capped = _cap_plan_marshmallow_actions(plan, max_count=max_m)
+        backup_extra = max(0, int(ws.get("marshmallow_backup_candidates", _MARSHMALLOW_BACKUP_COUNT)))
+        max_consec_fails = max(1, int(ws.get("max_consecutive_fails", _MAX_CONSECUTIVE_PICK_FAILS)))
+        max_fresh_recaptures = max(0, int(ws.get("max_reacquire_captures", 2)))
+
+        plan, plan_capped = _cap_plan_marshmallow_actions(
+            plan,
+            max_count=max_m,
+            backup_extra=backup_extra,
+            target_count=target_marshmallow_drops,
+            explicit_many=_request_asks_for_many_marshmallows(request_text),
+        )
         if plan_capped and _announce_cap:
             self._speak(_MAX_MARSHMALLOWS_REPLY)
+
+        raw_m_count = sum(1 for a in plan.actions if a.item_type == "marshmallow")
+        eff_target_m = (
+            min(max_m, target_marshmallow_drops)
+            if target_marshmallow_drops is not None
+            else min(max_m, raw_m_count)
+        )
+
         annotated = frame.copy() if frame is not None else None
         contact_cfg = ws.get("gripper_profiles", {}).get("contact_detection") or {}
         joint_limits = parse_joint_limits(self.cfg.get("arm"))
         max_alt_picks = max(0, int((ws.get("cup_fencing") or {}).get("max_alternate_picks", 2)))
         rejected: list[tuple[PickDropAction, ResolvedActionTargets, str, str]] = []
         planned_trajectories: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
+        backup_actions: list[PickDropAction] = []
+        planned_m_slots = 0
         last_speak_error = ""
         fresh_bowl_measured = self._maybe_measure_bowl(plan.actions, frame)
 
         for idx, initial_action in enumerate(plan.actions, start=1):
+            if initial_action.item_type == "marshmallow" and planned_m_slots >= eff_target_m:
+                if len(backup_actions) < backup_extra:
+                    backup_actions.append(
+                        self._apply_measured_bowl(initial_action, override_item_center=fresh_bowl_measured)
+                    )
+                continue
+
             cand_action: PickDropAction | None = self._apply_measured_bowl(
                 initial_action, override_item_center=fresh_bowl_measured
             )
@@ -1236,7 +1476,7 @@ class DrinkAssistantOrchestrator:
                 reject_reason = ""
                 speak_msg = ""
                 can_replan = True
-                plan_res = None
+                plan_res_pair: tuple[ResolvedActionTargets, list[Waypoint]] | None = None
                 if t.too_wide:
                     reject_tag = "WIDE"
                     reject_reason = f"wider than {t.open_jaw_limit_m * 1000.0:.0f}mm open gripper"
@@ -1246,29 +1486,7 @@ class DrinkAssistantOrchestrator:
                     )
                 else:
                     try:
-                        effective_ws = {
-                            **ws,
-                            "cup_rim_z_m": t.cup_xyz[2],
-                            "cup_drop_z_m": t.cup_drop_z_m,
-                            "transit_z_m": t.transit_z_m,
-                        }
-                        plan_res = resolve_cup_safe_plan(
-                            ik=self.kinematics,
-                            pick_xyz=t.pick_xyz,
-                            cup_xyz=t.cup_xyz,
-                            item_type=cand_action.item_type,
-                            workspace_cfg=effective_ws,
-                            home_pose_deg=self.arm.home_pose_deg,
-                            close_pct_override=t.close_pct,
-                            open_pct_override=t.open_pct,
-                            wrist_roll_deg=t.wrist_roll_deg,
-                            joint_limits_deg=joint_limits,
-                            cup_radius_m=t.cup_radius_m,
-                            cup_fence_xy=t.cup_fence_xy,
-                            bowl_rim_z_m=t.bowl_rim_z_m,
-                            bowl_radius_m=t.bowl_radius_m,
-                            bowl_fence_xy=t.bowl_fence_xy,
-                        )
+                        plan_res_pair = self._resolve_action_plan(cand_action, t, ws, joint_limits)
                     except CupFenceViolation as exc:
                         logger.warning("Target blocked by safety fence: %s", exc)
                         reject_tag = "FENCE"
@@ -1307,7 +1525,7 @@ class DrinkAssistantOrchestrator:
                                 "Could you nudge it a touch closer?"
                             )
 
-                if plan_res is None:
+                if plan_res_pair is None:
                     rejected.append((cand_action, t, reject_tag, reject_reason))
                     last_speak_error = speak_msg
                     if can_replan and alt_try < max_alt_picks and frame is not None and self.brain is not None:
@@ -1318,7 +1536,7 @@ class DrinkAssistantOrchestrator:
                         continue
                     break
 
-                fence_status = "DETOUR" if plan_res.detour_applied else None
+                t_planned, wps_planned = plan_res_pair
                 if annotated is not None:
                     annotate_action_overlay(
                         annotated,
@@ -1329,32 +1547,21 @@ class DrinkAssistantOrchestrator:
                         self.calibration.image_height,
                         calibration=self.calibration,
                         targets=t,
-                        fence_status=fence_status,
                     )
-                if plan_res.min_cup_clearance_m is not None:
-                    logger.info(
-                        "Cup fence min clearance: +%.1fmm (detour=%s)",
-                        plan_res.min_cup_clearance_m * 1000.0,
-                        plan_res.detour_applied,
-                    )
-                t_planned = replace(
-                    t,
-                    wrist_roll_deg=plan_res.wrist_roll_deg,
-                    pick_pitch_deg=plan_res.pick_pitch_deg,
-                    cup_pitch_deg=plan_res.cup_pitch_deg,
-                )
-                if plan_res.pick_pitch_deg > -89.9 or plan_res.cup_pitch_deg > -89.9:
+                if t_planned.pick_pitch_deg > -89.9 or t_planned.cup_pitch_deg > -89.9:
                     logger.info(
                         "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
-                        plan_res.pick_pitch_deg,
-                        plan_res.cup_pitch_deg,
-                        plan_res.wrist_roll_deg,
+                        t_planned.pick_pitch_deg,
+                        t_planned.cup_pitch_deg,
+                        t_planned.wrist_roll_deg,
                     )
-                planned_trajectories.append((cand_action, t_planned, plan_res.waypoints))
+                planned_trajectories.append((cand_action, t_planned, wps_planned))
+                if cand_action.item_type == "marshmallow":
+                    planned_m_slots += 1
                 slot_resolved = True
                 break
 
-            if not slot_resolved and not planned_trajectories:
+            if not slot_resolved and not planned_trajectories and eff_target_m <= 1:
                 break
 
         if annotated is not None:
@@ -1405,38 +1612,149 @@ class DrinkAssistantOrchestrator:
             )
             joke_thread.start()
 
-        dropped_count = 0
+        m_dropped = 0
+        non_m_dropped = 0
+        consec_fails = 0
+        bcfg = ws.get("bowl_picking") or {}
+        bowl_step_mm = max(0, int(round(float(bcfg.get("miss_step_down_m", 0.005)) * 1000.0)))
+        bowl_max_trim_mm = max(0, int(round(float(bcfg.get("max_miss_trim_m", 0.020)) * 1000.0)))
+        bowl_trim_mm = 0
+        fresh_recaptures = 0
         had_blocking_failure = False
-        total_planned = len(planned_trajectories)
+        total_initial_primary = len(planned_trajectories)
+        primary_queue = list(planned_trajectories)
+        backup_queue = list(backup_actions)
         cur_pose: dict[str, float] | None = None
+
         try:
-            for idx_p, (action, t, waypoints) in enumerate(planned_trajectories):
-                has_next = (idx_p + 1) < total_planned
+            while primary_queue or (m_dropped < eff_target_m and backup_queue):
+                if primary_queue:
+                    action, t, waypoints = primary_queue.pop(0)
+                    if t.is_bowl_pick and bowl_trim_mm > 0:
+                        trimmed_act = self._apply_bowl_depth_trim(
+                            action, bowl_trim_mm, fallback_center_m=t.item_center_z_m
+                        )
+                        if trimmed_act is not action:
+                            retuned = self._resolve_backup_candidate(trimmed_act, ws, joint_limits)
+                            if retuned is not None:
+                                action, t, waypoints = retuned
+                else:
+                    cand_bak = self._apply_bowl_depth_trim(backup_queue.pop(0), bowl_trim_mm)
+                    resolved_bak = self._resolve_backup_candidate(cand_bak, ws, joint_limits)
+                    if resolved_bak is None:
+                        consec_fails += 1
+                        if consec_fails >= max_consec_fails:
+                            if cur_pose is not None:
+                                self.arm.move_home()
+                                cur_pose = None
+                            if fresh_recaptures < max_fresh_recaptures and self.brain is not None:
+                                fresh_recaptures += 1
+                                consec_fails = 0
+                                rem_m = max(1, eff_target_m - m_dropped)
+                                refreshed = self._recapture_plan_from_overhead(
+                                    cand_bak.item_type,
+                                    remaining_count=rem_m,
+                                    backup_extra=backup_extra,
+                                    ws=ws,
+                                    joint_limits=joint_limits,
+                                )
+                                if refreshed is not None:
+                                    primary_queue, backup_queue = refreshed
+                                    continue
+                            if (m_dropped + non_m_dropped) == 0:
+                                had_blocking_failure = True
+                            break
+                        continue
+                    action, t, waypoints = resolved_bak
+
+                has_more_cands = bool(primary_queue) or (
+                    action.item_type == "marshmallow" and m_dropped < eff_target_m and bool(backup_queue)
+                )
+                if action.item_type == "marshmallow":
+                    has_more_for_m = bool(primary_queue) or ((m_dropped + 1) < eff_target_m and bool(backup_queue))
+                    need_more_after_success = has_more_for_m and (
+                        (m_dropped + 1) < eff_target_m or any(a.item_type != "marshmallow" for a, _, _ in primary_queue)
+                    )
+                else:
+                    need_more_after_success = bool(primary_queue) or (
+                        m_dropped < eff_target_m and bool(backup_queue)
+                    )
+                prior_total_drops = m_dropped + non_m_dropped
+
                 ok, end_pose = self._execute_action_with_wrist(
                     action,
                     t,
                     waypoints,
                     contact_cfg=contact_cfg,
                     request_text=request_text,
-                    has_next_pick=has_next,
-                    prior_drops=dropped_count,
+                    return_home_on_drop=not need_more_after_success,
+                    skip_empty_retry=(
+                        has_more_cands
+                        or (consec_fails + 1 >= max_consec_fails)
+                    ),
+                    prior_drops=prior_total_drops,
                     start_pose_deg=cur_pose,
                 )
                 cur_pose = end_pose
-                if not ok:
-                    if t.is_bowl_pick and has_next:
-                        continue
-                    if not (t.is_bowl_pick and dropped_count > 0):
+                if ok:
+                    consec_fails = 0
+                    if t.is_bowl_pick:
+                        bowl_trim_mm = 0
+                    if action.item_type == "marshmallow":
+                        m_dropped += 1
+                    else:
+                        non_m_dropped += 1
+                    self._record_drop(action)
+                    if action.item_type == "marshmallow" and m_dropped >= eff_target_m:
+                        primary_queue = [it for it in primary_queue if it[0].item_type != "marshmallow"]
+                        backup_queue.clear()
+                    continue
+
+                consec_fails += 1
+                if t.is_bowl_pick and bowl_step_mm > 0:
+                    bowl_trim_mm = min(bowl_max_trim_mm, bowl_trim_mm + bowl_step_mm)
+                if consec_fails >= max_consec_fails:
+                    if cur_pose is not None:
+                        self.arm.move_home()
+                        cur_pose = None
+                    if fresh_recaptures < max_fresh_recaptures and self.brain is not None:
+                        fresh_recaptures += 1
+                        consec_fails = 0
+                        rem_m = max(1, eff_target_m - m_dropped) if action.item_type == "marshmallow" else 1
+                        logger.warning(
+                            "%d consecutive pick misses; captured fresh overhead frame (%d/%d) for %d remaining item(s).",
+                            max_consec_fails,
+                            fresh_recaptures,
+                            max_fresh_recaptures,
+                            rem_m,
+                        )
+                        refreshed = self._recapture_plan_from_overhead(
+                            action.item_type,
+                            remaining_count=rem_m,
+                            backup_extra=backup_extra,
+                            ws=ws,
+                            joint_limits=joint_limits,
+                        )
+                        if refreshed is not None:
+                            primary_queue, backup_queue = refreshed
+                            continue
+                    if prior_total_drops == 0:
                         had_blocking_failure = True
+                        self._speak(f"Sorry, I couldn't get a clean grip on that {action.item_type}.")
                     break
-                dropped_count += 1
-                self._record_drop(action)
+
+                if has_more_cands:
+                    continue
+
+                if prior_total_drops == 0:
+                    had_blocking_failure = True
+                break
         finally:
             if cur_pose is not None:
                 self.arm.move_home()
             if joke_thread is not None:
                 joke_thread.join(timeout=20.0)
-        return (not had_blocking_failure) and (dropped_count > 0 or total_planned == 0)
+        return (not had_blocking_failure) and ((m_dropped + non_m_dropped) > 0 or total_initial_primary == 0)
 
     def _encode_brain_jpeg(self, frame: Any, kind: Literal["plan", "verify"]) -> bytes:
         brain_cfg = self.cfg.get("brain", {})
@@ -1465,14 +1783,18 @@ class DrinkAssistantOrchestrator:
 
     def _handle_request_flow(self, request_text: str, pre_speak: str = "") -> bool:
         self.last_request_marshmallow_drops = 0
-        max_m = max(1, int((self.cfg.get("workspace") or {}).get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
-        plan_req, req_capped = _cap_marshmallow_request(request_text, max_count=max_m)
+        ws = self.cfg.get("workspace") or {}
+        max_m = max(1, int(ws.get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
+        backup_extra = max(0, int(ws.get("marshmallow_backup_candidates", _MARSHMALLOW_BACKUP_COUNT)))
+        clean_req, plan_req, target_m_drops, req_capped = _prepare_marshmallow_request(
+            request_text, max_count=max_m, backup_extra=backup_extra
+        )
         announced_cap = False
         effective_pre_speak = pre_speak
         if req_capped:
             effective_pre_speak = _MAX_MARSHMALLOWS_REPLY
             announced_cap = True
-            logger.info("Request capped at %d marshmallows: '%s' -> '%s'", max_m, request_text, plan_req)
+            logger.info("Request capped at %d marshmallows: '%s' -> '%s'", max_m, request_text, clean_req)
 
         pre_thread: threading.Thread | None = None
         if effective_pre_speak and self.gatekeeper is not None:
@@ -1522,7 +1844,13 @@ class DrinkAssistantOrchestrator:
             )
             return False
 
-        plan, plan_capped = _cap_plan_marshmallow_actions(plan, max_count=max_m)
+        plan, plan_capped = _cap_plan_marshmallow_actions(
+            plan,
+            max_count=max_m,
+            backup_extra=backup_extra,
+            target_count=target_m_drops,
+            explicit_many=_request_asks_for_many_marshmallows(clean_req),
+        )
         if plan_capped and not announced_cap:
             self._speak(_MAX_MARSHMALLOWS_REPLY)
             announced_cap = True
@@ -1534,7 +1862,8 @@ class DrinkAssistantOrchestrator:
                     executed = self._execute_plan(
                         plan,
                         frame=frame,
-                        request_text=plan_req,
+                        request_text=clean_req,
+                        target_marshmallow_drops=target_m_drops,
                         _reset_request_count=False,
                         _announce_cap=not announced_cap,
                     )
@@ -1542,7 +1871,8 @@ class DrinkAssistantOrchestrator:
                 executed = self._execute_plan(
                     plan,
                     frame=frame,
-                    request_text=plan_req,
+                    request_text=clean_req,
+                    target_marshmallow_drops=target_m_drops,
                     _reset_request_count=False,
                     _announce_cap=not announced_cap,
                 )
@@ -1562,7 +1892,7 @@ class DrinkAssistantOrchestrator:
             try:
                 verify_frame = self.cameras.capture_overhead()
                 self._assert_frame_uncovered(verify_frame, "overhead")
-                verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), plan_req)
+                verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), clean_req)
             except _LensCoverBlockedError:
                 raise
             except Exception as exc:
@@ -1581,7 +1911,13 @@ class DrinkAssistantOrchestrator:
                         self._encode_brain_jpeg(verify_frame, "plan"), plan_req, mode=self.mode
                     )
                     if replan.feasible and replan.actions:
-                        plan, replan_capped = _cap_plan_marshmallow_actions(replan, max_count=max_m)
+                        plan, replan_capped = _cap_plan_marshmallow_actions(
+                            replan,
+                            max_count=max_m,
+                            backup_extra=backup_extra,
+                            target_count=target_m_drops,
+                            explicit_many=_request_asks_for_many_marshmallows(clean_req),
+                        )
                         if replan_capped and not announced_cap:
                             self._speak(_MAX_MARSHMALLOWS_REPLY)
                             announced_cap = True
@@ -1636,7 +1972,9 @@ def handle_voice_transcript(
         return False
 
     req = decision.request_text or text
-    if _cap_marshmallow_request(text)[1] and not _cap_marshmallow_request(req)[1]:
+    _, _, raw_tgt, raw_cap = _prepare_marshmallow_request(text)
+    _, _, req_tgt, req_cap = _prepare_marshmallow_request(req)
+    if (raw_cap and not req_cap) or (raw_tgt is not None and req_tgt != raw_tgt):
         req = text
 
     orchestrator.handle_request(req, pre_speak=decision.reply)
