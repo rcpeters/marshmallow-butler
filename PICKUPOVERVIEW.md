@@ -3,7 +3,7 @@
 A brief end-to-end summary of what happens from a spoken/CLI request to dropping a marshmallow into the cup.
 
 ## 1. Overhead Capture & AI Planning
-1. With the arm folded at `home_pose_deg` behind Marker 1, the **1280×720 overhead camera** captures a still frame.
+1. With the arm folded at `home_pose_deg` behind Marker 1, the **1280×720 overhead camera** captures a still frame and immediately checks `detect_lens_cover` on it to fail fast before calling Gemini (and checks wrist frames the same way whenever captured).
 2. `gemini-4-hydrogen` (`src/brain/gemini_hydrogen.py`) locates the target marshmallow (`pick_point`, `pick_box`, grasp axis, `estimated_height_mm`) and cup (`cup_point`, `cup_box`, `cup_height_mm`), preferring treats clear of the cup walls and handle.
 
 ## 2. 3D Target Mapping & Reach Strategy

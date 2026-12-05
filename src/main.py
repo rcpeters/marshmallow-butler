@@ -60,6 +60,10 @@ class MeasuredBowl:
     item_center_z_mm: int | None = None
 
 
+class _LensCoverBlockedError(RuntimeError):
+    """Raised to abort the active pick immediately when an already-captured frame shows a lens cover."""
+
+
 class DrinkAssistantOrchestrator:
     """Executes zero-shot tabletop pick-and-drop requests (treats and small objects)."""
 
@@ -90,6 +94,45 @@ class DrinkAssistantOrchestrator:
         self.mode: str = "toy"
         self.kinematics = SO101Kinematics(cfg["kinematics"])
         self._measured_bowl: MeasuredBowl | None = None
+
+    def _assert_frame_uncovered(
+        self,
+        frame: Any,
+        camera_name: str,
+        *,
+        move_home_first: bool = False,
+    ) -> None:
+        """Fail fast if an already-captured frame indicates the camera lens cover is on."""
+        cams_cfg = self.cfg.get("cameras")
+        if not isinstance(cams_cfg, dict):
+            return
+        cover_cfg = cams_cfg.get("lens_cover_check") or {}
+        if not bool(cover_cfg.get("enabled", True)):
+            return
+        if frame is None or not hasattr(frame, "shape"):
+            return
+        res = detect_lens_cover(frame, camera_name, cover_cfg)
+        if not res.covered:
+            return
+        logger.warning(
+            "Per-pick lens-cover check detected blocked %s camera: %s "
+            "(mean=%.1f, std=%.1f, range=%.1f, lap=%.1f); aborting.",
+            camera_name,
+            res.reason,
+            res.mean_luma,
+            res.std_luma,
+            res.dynamic_range,
+            res.laplacian_var,
+        )
+        if move_home_first:
+            try:
+                self.arm.move_home()
+            except Exception as exc:
+                logger.warning("Failed to return home after lens-cover abort (%s)", exc)
+        raise _LensCoverBlockedError(
+            f"Pardon me, it looks like the {camera_name} camera lens cover is still on. "
+            "Please remove it and ask me again."
+        )
 
     def _bowl_context_prompt(self) -> str:
         """Return cached bowl measurement hint for subsequent single-image Gemini calls."""
@@ -194,6 +237,7 @@ class DrinkAssistantOrchestrator:
             self.arm.move_home()
             return False
         self.arm.move_home()
+        self._assert_frame_uncovered(side_frame, "wrist")
 
         debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
         try:
@@ -285,6 +329,7 @@ class DrinkAssistantOrchestrator:
             except Exception as exc:
                 logger.debug("Wrist camera capture skipped at PRE_GRASP (%s)", exc)
                 break
+            self._assert_frame_uncovered(open_frame, "wrist", move_home_first=True)
 
             det, vis = detect_target_in_wrist_frame(
                 open_frame,
@@ -409,9 +454,12 @@ class DrinkAssistantOrchestrator:
         self.arm.move_home()
         try:
             frame = self.cameras.capture_overhead()
+            self._assert_frame_uncovered(frame, "overhead")
             overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
             retry_query = request_text.strip() or f"pick the {prev_action.item_type} and put it in the cup"
             new_plan = self._call_plan_task(overhead_jpeg, retry_query)
+        except _LensCoverBlockedError:
+            raise
         except Exception as exc:
             logger.warning("Overhead retry re-acquire failed (%s)", exc)
             return None
@@ -536,6 +584,7 @@ class DrinkAssistantOrchestrator:
                     logger.warning("Grip check EMPTY (wrist_skipped->tactile, %s).", grip_dbg)
                 return tactile_held, None
             return True, None
+        self._assert_frame_uncovered(closed_frame, "wrist", move_home_first=True)
 
         chk, vis_chk = check_pocket_occupied(
             closed_frame,
@@ -1365,6 +1414,13 @@ class DrinkAssistantOrchestrator:
                 self.arm.relax_at_home()
 
     def _handle_request_inner(self, request_text: str, pre_speak: str = "") -> bool:
+        try:
+            return self._handle_request_flow(request_text, pre_speak=pre_speak)
+        except _LensCoverBlockedError as exc:
+            self._speak(str(exc))
+            return False
+
+    def _handle_request_flow(self, request_text: str, pre_speak: str = "") -> bool:
         pre_thread: threading.Thread | None = None
         if pre_speak and self.gatekeeper is not None:
             gk = self.gatekeeper
@@ -1379,8 +1435,12 @@ class DrinkAssistantOrchestrator:
                 pre_thread.start()
                 try:
                     frame = self.cameras.capture_overhead()
+                    self._assert_frame_uncovered(frame, "overhead")
                     overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
                     plan = self._call_plan_task(overhead_jpeg, request_text)
+                except _LensCoverBlockedError:
+                    pre_thread.join(timeout=15.0)
+                    raise
                 except Exception as exc:
                     pre_thread.join(timeout=15.0)
                     logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
@@ -1392,8 +1452,11 @@ class DrinkAssistantOrchestrator:
                 self._speak(pre_speak)
             try:
                 frame = self.cameras.capture_overhead()
+                self._assert_frame_uncovered(frame, "overhead")
                 overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
                 plan = self._call_plan_task(overhead_jpeg, request_text)
+            except _LensCoverBlockedError:
+                raise
             except Exception as exc:
                 logger.warning("Failed to capture or plan request '%s': %s", request_text, exc)
                 self._speak("Beg pardon, I had trouble checking the tabletop camera just now.")
@@ -1426,7 +1489,10 @@ class DrinkAssistantOrchestrator:
 
             try:
                 verify_frame = self.cameras.capture_overhead()
+                self._assert_frame_uncovered(verify_frame, "overhead")
                 verify = self.brain.verify_drop(self._encode_brain_jpeg(verify_frame, "verify"), request_text)
+            except _LensCoverBlockedError:
+                raise
             except Exception as exc:
                 logger.warning("Verification check failed: %s", exc)
                 self._speak(plan.spoken_reply or "There you are, enjoy!")
@@ -1629,13 +1695,15 @@ def main() -> None:
     parser.add_argument(
         "--skip-camera-check",
         action="store_true",
-        help="Skip startup camera lens-cover check.",
+        help="Skip startup and per-pick camera lens-cover checks.",
     )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
     cfg = load_hardware_config(args.config)
+    if args.skip_camera_check:
+        cfg.setdefault("cameras", {}).setdefault("lens_cover_check", {})["enabled"] = False
     if args.no_wrist_servo:
         cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["enabled"] = False
     if args.grip_check_logic is not None:

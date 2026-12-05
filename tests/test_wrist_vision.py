@@ -1240,3 +1240,167 @@ def test_bowl_probe_steps_down_until_contact_and_aborts_on_rock_bottom(tmp_path)
     executed_labels2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "TRANSIT_OVER_CUP" not in executed_labels2
     assert "RELEASE_IN_CUP" not in executed_labels2
+
+
+def test_per_pick_lens_cover_check_fails_fast_on_captured_frames(tmp_path) -> None:
+    """Already-captured overhead/wrist frames fail fast before calling Gemini or descending."""
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    kin = {
+        "base_height_m": 0.115,
+        "shoulder_offset_x_m": 0.030,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.095,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.32,
+        "min_z_m": 0.008,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.065,
+        "item_pick_z_m": {"sugar_cube": 0.012, "marshmallow": 0.015, "rigid_object": 0.012},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    clear_overhead = np.full((240, 320, 3), (25, 38, 22), dtype=np.uint8)
+    clear_overhead[60:110, 80:130] = (240, 240, 240)
+    clear_overhead[72:98, 92:118] = (15, 15, 15)
+    dark_cover = np.full((240, 320, 3), 4, dtype=np.uint8)
+
+    base_cfg = {
+        "kinematics": kin,
+        "workspace": ws,
+        "brain": {"max_retries": 0},
+        "cameras": {"lens_cover_check": {"enabled": True}},
+    }
+
+    # 1) Covered overhead frame during handle_request -> fails fast before calling Gemini
+    cams1 = MagicMock()
+    cams1.capture_overhead.return_value = dark_cover
+    brain1 = MagicMock()
+    gk1 = MagicMock()
+    arm1 = MagicMock()
+    arm1.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    orch1 = DrinkAssistantOrchestrator(
+        cfg=base_cfg,
+        calibration=cal,
+        brain=brain1,
+        cameras=cams1,
+        arm=arm1,
+        gatekeeper=gk1,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch1.handle_request("marshmallow", pre_speak="Right away!") is False
+    brain1.plan_task.assert_not_called()
+    arm1.execute_waypoints.assert_not_called()
+    assert any("overhead camera lens cover is still on" in str(c.args[0]).lower() for c in gk1.speak.call_args_list)
+
+    # 2) Clear overhead, covered wrist at PRE_GRASP -> homes arm and fails fast before grip/descent
+    sample_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[200, 0],
+                pick_box=[190, 0, 210, 20],
+                grasp_p1=[200, 0],
+                grasp_p2=[200, 15],
+                estimated_height_mm=16,
+                cup_point=[180, 120],
+            )
+        ],
+    )
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = clear_overhead
+    cams2.encode_jpeg.return_value = b"jpg"
+    cams2.capture_wrist.return_value = dark_cover
+    brain2 = MagicMock()
+    brain2.plan_task.return_value = sample_plan
+    gk2 = MagicMock()
+    gk2.generate_item_joke.return_value = "Here we go!"
+    arm2 = MagicMock()
+    arm2.home_pose_deg = dict(arm1.home_pose_deg)
+    orch2 = DrinkAssistantOrchestrator(
+        cfg=base_cfg,
+        calibration=cal,
+        brain=brain2,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=gk2,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch2.handle_request("marshmallow") is False
+    brain2.plan_task.assert_called_once()
+    arm2.move_home.assert_called_once_with()
+    arm2.close_gripper_until_contact.assert_not_called()
+    assert any("wrist camera lens cover is still on" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
+
+    # 3) Covered overhead verify_frame after drop -> fails fast before verify_drop
+    centered_wrist = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams3 = MagicMock()
+    cams3.capture_overhead.side_effect = [clear_overhead, dark_cover]
+    cams3.encode_jpeg.return_value = b"jpg"
+    cams3.capture_wrist.return_value = centered_wrist
+    brain3 = MagicMock()
+    brain3.plan_task.return_value = sample_plan
+    gk3 = MagicMock()
+    gk3.generate_item_joke.return_value = "Here we go!"
+    arm3 = MagicMock()
+    arm3.home_pose_deg = dict(arm1.home_pose_deg)
+    arm3.execute_waypoints.return_value = None
+    orch3 = DrinkAssistantOrchestrator(
+        cfg=base_cfg,
+        calibration=cal,
+        brain=brain3,
+        cameras=cams3,
+        arm=arm3,
+        gatekeeper=gk3,
+        verify_drops=True,
+        mode="toy",
+    )
+    assert orch3.handle_request("marshmallow") is False
+    brain3.verify_drop.assert_not_called()
+    assert any("overhead camera lens cover is still on" in str(c.args[0]).lower() for c in gk3.speak.call_args_list)
+
+    # 4) lens_cover_check.enabled=False disables per-pick abort even on dark frames
+    disabled_cfg = {
+        "kinematics": kin,
+        "workspace": ws,
+        "brain": {"max_retries": 0},
+        "cameras": {"lens_cover_check": {"enabled": False}},
+    }
+    cams4 = MagicMock()
+    cams4.capture_overhead.return_value = dark_cover
+    cams4.encode_jpeg.return_value = b"jpg"
+    brain4 = MagicMock()
+    brain4.plan_task.return_value = PlanResponse(feasible=False, spoken_reply="No item.", actions=[])
+    orch4 = DrinkAssistantOrchestrator(
+        cfg=disabled_cfg,
+        calibration=cal,
+        brain=brain4,
+        cameras=cams4,
+        arm=MagicMock(home_pose_deg=dict(arm1.home_pose_deg)),
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch4.handle_request("marshmallow") is False
+    brain4.plan_task.assert_called_once()
