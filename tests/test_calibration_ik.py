@@ -1063,7 +1063,9 @@ def test_cup_fencing_link_fk_detours_and_refusal(tmp_path, monkeypatch) -> None:
     assert ok is False
     arm_mock.execute_waypoints.assert_not_called()
     gk_mock.speak.assert_called_once()
-    assert "fence" in gk_mock.speak.call_args.args[0].lower()
+    spoken_block = gk_mock.speak.call_args.args[0].lower()
+    assert "oh my, i can't serve any marshmallows" in spoken_block
+    assert "away from any cups or bowls" in spoken_block
 
     # 5. Runtime wrist nudge guard refuses an inward shift that crosses into cup fence
     from dataclasses import replace
@@ -1410,3 +1412,178 @@ def test_bowl_picking_parallax_steep_rescue_and_hollow_mouth_fence() -> None:
             bowl_fence_xy=(0.36, 0.0),
         )
     assert resolve_bowl_fence_spec(None, None, ws) is None
+
+
+def test_mat_pick_avoids_obstacle_bowl_as_solid_fence_and_keeps_mat_reach() -> None:
+    """Mat picks avoid a visible obstacle bowl as a solid cylinder while preserving mat pick depth & -20 deg reach."""
+    from src.brain.gemini_hydrogen import PickDropAction, PlanResponse
+    from src.skills.calibration import MatCalibration
+    from src.skills.cup_fence import CupFenceViolation, resolve_bowl_fence_spec
+    from src.skills.ik_controller import DEFAULT_JOINT_LIMITS_DEG, SO101Kinematics, resolve_cup_safe_plan
+    from src.skills.pick_planner import compute_action_targets
+
+    kin_cfg = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "cup_drop_clearance_m": 0.014,
+        "cup_transit_clearance_m": 0.035,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.045,
+            "min_cup_radius_m": 0.035,
+            "max_cup_radius_m": 0.085,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+            "drop_rim_clearance_m": 0.005,
+            "cam_rim_clearance_m": 0.015,
+            "upper_arm_radius_m": 0.022,
+            "forearm_radius_m": 0.022,
+            "gripper_closed_radius_m": 0.018,
+            "gripper_open_radius_m": 0.034,
+            "wrist_camera_along_m": 0.045,
+            "wrist_camera_up_m": 0.035,
+            "wrist_camera_radius_m": 0.032,
+            "spline_samples_per_segment": 24,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.060,
+            "min_bowl_radius_m": 0.040,
+            "max_bowl_radius_m": 0.120,
+            "wall_thickness_m": 0.004,
+            "bowl_margin_xy_m": 0.002,
+            "bowl_margin_z_m": 0.004,
+            "obstacle_margin_xy_m": 0.010,
+            "obstacle_margin_z_m": 0.012,
+            "rim_clearance_m": 0.003,
+            "cam_rim_clearance_m": 0.006,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
+            "min_pitch_deg": -55.0,
+            "gripper_closed_radius_m": 0.014,
+            "gripper_open_radius_m": 0.018,
+        },
+    }
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.50], [-0.001, 0.0, 0.50], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cfg = {"kinematics": kin_cfg, "workspace": ws}
+
+    # PlanResponse carries obstacle_bowl_box=(x=0.22, y=0.00, rim=95mm) between mat marshmallow (x=0.27, y=0.21, r=0.34m) and cup (x=0.19, y=-0.13)
+    plan_resp = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        obstacle_bowl_box=[220, 440, 340, 560],
+        obstacle_bowl_rim_height_mm=95,
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[230, 290],
+                pick_box=[222, 282, 238, 298],
+                grasp_p1=[230, 282],
+                grasp_p2=[230, 298],
+                estimated_height_mm=15,
+                cup_point=[310, 630],
+                cup_height_mm=78,
+            )
+        ],
+    )
+    t_mat = compute_action_targets(
+        cfg,
+        cal,
+        plan_resp.actions[0],
+        obstacle_bowl_box=plan_resp.obstacle_bowl_box,
+        obstacle_bowl_rim_height_mm=plan_resp.obstacle_bowl_rim_height_mm,
+    )
+    assert t_mat.is_bowl_pick is False
+    assert t_mat.bowl_fence_xy is not None
+    assert t_mat.bowl_rim_z_m is not None
+    assert t_mat.pick_xyz[2] < 0.006  # Flat mat height (~2mm), NOT elevated bowl center depth
+    assert t_mat.transit_z_m >= float(t_mat.bowl_rim_z_m) + 0.035 - 1e-6
+
+    obs_spec = resolve_bowl_fence_spec(
+        t_mat.bowl_fence_xy,
+        t_mat.bowl_rim_z_m,
+        ws,
+        bowl_radius_m=t_mat.bowl_radius_m,
+        as_obstacle=True,
+    )
+    assert obs_spec is not None
+    assert (obs_spec.fence_radius_m - float(t_mat.bowl_radius_m)) == pytest.approx(0.010, abs=1e-6)
+    assert obs_spec.gripper_open_radius_m > 0.025  # Uses mat open jaw radius, not narrow bowl jaw radius
+
+    safe_plan = resolve_cup_safe_plan(
+        ik,
+        t_mat.pick_xyz,
+        t_mat.cup_xyz,
+        "marshmallow",
+        {**ws, "cup_rim_z_m": t_mat.cup_xyz[2], "cup_drop_z_m": t_mat.cup_drop_z_m, "transit_z_m": t_mat.transit_z_m},
+        home,
+        close_pct_override=t_mat.close_pct,
+        open_pct_override=t_mat.open_pct,
+        wrist_roll_deg=t_mat.wrist_roll_deg,
+        joint_limits_deg=DEFAULT_JOINT_LIMITS_DEG,
+        cup_radius_m=t_mat.cup_radius_m,
+        cup_fence_xy=t_mat.cup_fence_xy,
+        bowl_rim_z_m=t_mat.bowl_rim_z_m,
+        bowl_radius_m=t_mat.bowl_radius_m,
+        bowl_fence_xy=t_mat.bowl_fence_xy,
+        is_bowl_pick=t_mat.is_bowl_pick,
+    )
+    assert safe_plan.pick_pitch_deg == pytest.approx(-20.0, abs=1.0)  # Far mat pick still uses -20 deg
+
+    # 2. A mat item tucked against/inside the obstacle bowl footprint is rejected as solid keep-out (item_too_close=True)
+    with pytest.raises(CupFenceViolation) as exc_info:
+        resolve_cup_safe_plan(
+            ik,
+            (float(t_mat.bowl_fence_xy[0]), float(t_mat.bowl_fence_xy[1]), 0.002),
+            t_mat.cup_xyz,
+            "marshmallow",
+            {**ws, "cup_rim_z_m": t_mat.cup_xyz[2], "cup_drop_z_m": t_mat.cup_drop_z_m, "transit_z_m": t_mat.transit_z_m},
+            home,
+            cup_radius_m=t_mat.cup_radius_m,
+            cup_fence_xy=t_mat.cup_fence_xy,
+            bowl_rim_z_m=t_mat.bowl_rim_z_m,
+            bowl_radius_m=t_mat.bowl_radius_m,
+            bowl_fence_xy=t_mat.bowl_fence_xy,
+            is_bowl_pick=False,
+        )
+    assert exc_info.value.item_too_close is True

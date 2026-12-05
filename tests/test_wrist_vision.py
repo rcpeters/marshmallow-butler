@@ -1516,3 +1516,295 @@ def test_bowl_pocket_check_pose_prefers_between_and_falls_back_to_opposite_side(
     vec_bc2 = (cup2[0] - bowl2[0], cup2[1] - bowl2[1])
     dot2 = (x2 - bowl2[0]) * vec_bc2[0] + (y2 - bowl2[1]) * vec_bc2[1]
     assert dot2 < 0.0
+
+
+def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -> None:
+    """New, moved, or visually swapped cups trigger a 1-time CUP_INSPECT photo, combining with BOWL_INSPECT in one trip."""
+    from src.brain.gemini_hydrogen import (
+        BowlMeasureResponse,
+        CupMeasureResponse,
+        PickDropAction,
+        PlanResponse,
+    )
+    from src.hardware.arm import GripResult
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.calibration import MatCalibration
+
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "item_point_z_m": {"marshmallow": 0.012},
+        "use_estimated_cup_height": True,
+        "cup_side_measure_enabled": True,
+        "cup_remeasure_distance_m": 0.045,
+        "cup_visual_change_threshold": 0.35,
+        "cup_inspect_min_height_m": 0.145,
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "cup_drop_clearance_m": 0.014,
+        "cup_transit_clearance_m": 0.035,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "max_jaw_width_m": 0.1416,
+            "min_jaw_width_m": 0.0007,
+            "open_clearance_m": 0.024,
+            "squeeze_margin_m": 0.016,
+            "use_width_estimate": True,
+            "enforce_max_width": True,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0, "squeeze_margin_m": 0.016},
+            "rigid_object": {"close_pct": 18.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 240, "load_delta": 45},
+            },
+        },
+        "toy_mode": {
+            "open_pct": 90.0,
+            "use_estimated_height": True,
+            "use_wrist_roll": True,
+            "wrist_zero_pinch_axis": "y",
+            "wrist_roll_window_deg": [-40.0, 140.0],
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.008,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.050,
+            "min_cup_radius_m": 0.035,
+            "max_cup_radius_m": 0.085,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+            "drop_rim_clearance_m": 0.005,
+            "cam_rim_clearance_m": 0.015,
+            "upper_arm_radius_m": 0.022,
+            "forearm_radius_m": 0.022,
+            "gripper_closed_radius_m": 0.018,
+            "gripper_open_radius_m": 0.034,
+            "wrist_camera_along_m": 0.045,
+            "wrist_camera_up_m": 0.035,
+            "wrist_camera_radius_m": 0.032,
+            "spline_samples_per_segment": 24,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "side_measure_enabled": True,
+            "remeasure_distance_m": 0.045,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "min_bowl_radius_m": 0.040,
+            "max_bowl_radius_m": 0.120,
+            "wall_thickness_m": 0.004,
+            "bowl_margin_xy_m": 0.002,
+            "bowl_margin_z_m": 0.004,
+            "obstacle_margin_xy_m": 0.010,
+            "obstacle_margin_z_m": 0.012,
+            "rim_clearance_m": 0.003,
+            "cam_rim_clearance_m": 0.006,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "tip_below_center_m": 0.012,
+            "min_bowl_pick_z_m": 0.006,
+            "min_pitch_deg": -55.0,
+            "open_jaw_width_m": 0.030,
+            "gripper_closed_radius_m": 0.014,
+            "gripper_open_radius_m": 0.018,
+        },
+        "wrist_servo": {
+            "enabled": False,
+            "verify_pocket": False,
+            "debug_dir": str(tmp_path),
+            "pinch_uv": [320, 160],
+            "pocket_uv": [320, 320],
+            "pocket_half_size_px": [28, 28],
+            "roi_radius_px": [110, 95],
+            "mm_per_px": 0.28,
+            "u_axis_to_grip": [0.0, -1.0],
+            "v_axis_to_grip": [-1.0, 0.0],
+        },
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+
+    def _make_mat_frame(cup_box_yx: list[int], mug_bgr: tuple[int, int, int], *, marshmallow_inside: bool = False) -> np.ndarray:
+        img = np.full((1000, 1000, 3), 40, dtype=np.uint8)
+        y0, x0, y1, x1 = cup_box_yx
+        cv2.rectangle(img, (x0, y0), (x1, y1), mug_bgr, -1)
+        # Inner dark mug opening
+        cv2.circle(img, ((x0 + x1) // 2, (y0 + y1) // 2), 20, (20, 20, 20), -1)
+        if marshmallow_inside:
+            cv2.circle(img, ((x0 + x1) // 2, (y0 + y1) // 2), 10, (250, 250, 250), -1)
+        return img
+
+    cup_box_a = [60, 100, 150, 190]   # cup at x~0.145, y~-0.105
+    cup_box_b = [200, 100, 290, 190]  # moved cup > 4.5cm away (x~0.145, y~-0.245)
+
+    frame_blue = _make_mat_frame(cup_box_a, (190, 90, 20), marshmallow_inside=False)
+    frame_blue_filled = _make_mat_frame(cup_box_a, (190, 90, 20), marshmallow_inside=True)
+    frame_red_swap = _make_mat_frame(cup_box_a, (20, 35, 220), marshmallow_inside=False)
+    frame_moved = _make_mat_frame(cup_box_b, (20, 35, 220), marshmallow_inside=False)
+
+    act_a = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[10, 220],
+        pick_box=[2, 212, 18, 228],
+        grasp_p1=[10, 212],
+        grasp_p2=[10, 228],
+        estimated_height_mm=15,
+        cup_point=[105, 145],
+        cup_box=cup_box_a,
+        cup_height_mm=78,
+    )
+    act_b = act_a.model_copy(update={"cup_point": [245, 145], "cup_box": cup_box_b})
+
+    cams = MagicMock()
+    cams.capture_overhead.side_effect = [frame_blue, frame_blue_filled, frame_red_swap, frame_moved]
+    cams.encode_jpeg.return_value = b"jpg"
+    cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+
+    brain = MagicMock()
+    brain.plan_task.side_effect = [
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[act_a]),
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[act_a]),
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[act_a]),
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[act_b]),
+    ]
+    brain.measure_cup.side_effect = [
+        CupMeasureResponse(cup_height_mm=115, cup_diameter_mm=70, reason="tall blue mug"),
+        CupMeasureResponse(cup_height_mm=85, cup_diameter_mm=110, reason="wider red mug"),
+        CupMeasureResponse(cup_height_mm=85, cup_diameter_mm=110, reason="moved red mug"),
+    ]
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm = MagicMock(home_pose_deg=home)
+    arm.execute_waypoints.return_value = held_grip
+    gk = MagicMock()
+    gk.generate_item_joke.return_value = "Toasty!"
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    # 1) First pick -> measures new cup once, announces & saves cup_measure_debug.jpg
+    assert orch.handle_request("put a marshmallow in the cup") is True
+    assert brain.measure_cup.call_count == 1
+    assert orch._measured_cup is not None and orch._measured_cup.height_mm == 115
+    assert orch._measured_cup.radius_m > 0.040  # Preserves handle-safe parallax radius (~41.9mm) from cup_box, not shrunk by 70mm rim (35mm)
+    assert (tmp_path / "cup_measure_debug.jpg").exists()
+    assert any("measuring the cup" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
+    cup_inspect_wps = [
+        wp for call in arm.execute_waypoints.call_args_list for wp in call.args[0] if wp.label == "CUP_INSPECT"
+    ]
+    assert len(cup_inspect_wps) == 1
+
+    # 2) Same cup with marshmallow inside cup opening -> inner ring ignored -> cache hit (no re-measure), passes cup_context
+    assert orch.handle_request("another marshmallow") is True
+    assert brain.measure_cup.call_count == 1
+    second_kwargs = brain.plan_task.call_args_list[1].kwargs
+    assert "115 mm" in second_kwargs.get("cup_context", "")
+
+    # 3) Swapped red mug in same cup_box -> outer-ring histogram detects swap -> re-measures!
+    assert orch.handle_request("another marshmallow") is True
+    assert brain.measure_cup.call_count == 2
+    assert orch._measured_cup.height_mm == 85
+    assert orch._measured_cup.radius_m == pytest.approx(0.055, abs=0.002)  # Expanded to 110mm diameter/2!
+
+    # 4) Moved cup > 4.5cm -> re-measures!
+    assert orch.handle_request("another marshmallow") is True
+    assert brain.measure_cup.call_count == 3
+
+    # 5) Fresh orchestrator with BOTH new cup AND new bowl -> single trip + combined announcement!
+    cal2 = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    # In cal2: x = 0.35 - 0.001*v, y = 0.25 - 0.001*u -> bowl at (0.14, 0.12): v=210, u=130; cup at (0.14, -0.11): v=210, u=360
+    cup_box_2 = [165, 315, 255, 405]
+    bowl_box_2 = [160, 80, 260, 180]
+    bowl_act2 = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=cup_box_2,
+        cup_height_mm=78,
+        bowl_box=bowl_box_2,
+        bowl_rim_height_mm=80,
+        item_center_z_mm=20,
+    )
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = _make_mat_frame(cup_box_2, (190, 90, 20))
+    cams2.encode_jpeg.return_value = b"jpg"
+    cams2.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+    brain2 = MagicMock()
+    brain2.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[bowl_act2])
+    brain2.measure_cup.return_value = CupMeasureResponse(cup_height_mm=102, cup_diameter_mm=82, reason="mug")
+    brain2.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=54, bowl_diameter_mm=150, item_center_z_mm=18, fill_level="low", reason="bowl"
+    )
+    arm2 = MagicMock(home_pose_deg=home)
+    arm2.execute_waypoints.return_value = held_grip
+    gk2 = MagicMock()
+    gk2.generate_item_joke.return_value = "Sweet!"
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal2,
+        brain=brain2,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=gk2,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch2.handle_request("marshmallow from bowl") is True
+    assert brain2.measure_cup.call_count == 1
+    assert brain2.measure_bowl.call_count == 1
+    assert arm2.move_home.call_count == 1  # Single trip for both inspections!
+    assert any("measuring the cup and bowl" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
+    executed_labels_2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
+    assert "CUP_INSPECT" in executed_labels_2 and "BOWL_INSPECT" in executed_labels_2

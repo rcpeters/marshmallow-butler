@@ -131,6 +131,29 @@ class PlanResponse(BaseModel):
         default_factory=list,
         description="Ordered list of pick-and-drop actions to fulfill the request.",
     )
+    obstacle_bowl_box: list[int] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description=(
+            "Normalized [ymin, xmin, ymax, xmax] bounding box enclosing any supply bowl/container "
+            "visible anywhere on the mat (even when picking loose mat items), or null if no bowl is visible."
+        ),
+    )
+    obstacle_bowl_rim_height_mm: int | None = Field(
+        default=None,
+        ge=20,
+        le=160,
+        description=(
+            "Approximate physical height of the visible supply bowl's open top rim above the mat in millimeters, "
+            "or null if no bowl is visible."
+        ),
+    )
+
+    @field_validator("obstacle_bowl_box")
+    @classmethod
+    def _validate_obstacle_bowl_box(cls, box: list[int] | None) -> list[int] | None:
+        return PickDropAction._validate_normalized_box(box)
 
 
 class VerificationResponse(BaseModel):
@@ -164,6 +187,23 @@ class LocateItemResponse(BaseModel):
         if not (0 <= y <= 1000 and 0 <= x <= 1000):
             raise ValueError(f"Point {pts} must be in normalized [0, 1000] range.")
         return pts
+
+
+class CupMeasureResponse(BaseModel):
+    """Two-view (overhead + angled wrist camera) physical measurement of a target cup."""
+
+    cup_height_mm: int = Field(
+        ge=30,
+        le=160,
+        description="Measured physical height of the target cup's open top rim above the tabletop mat in millimeters.",
+    )
+    cup_diameter_mm: int | None = Field(
+        default=None,
+        ge=50,
+        le=180,
+        description="Estimated outer diameter of the cup's top rim in millimeters (excluding any handle).",
+    )
+    reason: str = Field(default="", description="Brief visual summary of how cup dimensions were judged.")
 
 
 class BowlMeasureResponse(BaseModel):
@@ -218,9 +258,10 @@ Given an overhead camera image of the workspace and a user's request:
    - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
    - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
    - bowl_box, bowl_rim_height_mm, item_center_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_center_z_mm to the height of the 3D center of that item above the mat (a typical bowl base is only ~3-5 mm thick, so a single bottom layer of ~15 mm mini marshmallows has center height ~11-14 mm, and 2 layers ~20-25 mm); leave all three null for loose items on the flat mat.
+   - obstacle_bowl_box, obstacle_bowl_rim_height_mm (top-level on PlanResponse): ALWAYS set these whenever any supply bowl/container is visible anywhere on the workspace mat (even when all actions pick loose items on the flat mat), so the arm fences and detours around the bowl cleanly; leave them null ONLY if no bowl is visible.
 5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
-   - Prefer items clearly away from the cup walls/handle (at least ~10 cm from the cup rim) rather than one tucked beside or directly in front of the mug.
+   - Prefer items clearly away from both the cup walls/handle and any bowl walls (at least ~10 cm from the cup rim and clear of the bowl rim) rather than one tucked beside the cup or bowl.
    - When picking from a bowl, pick a single treat near the middle of the inside of the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a brief wrap-up without stating item quantities/counts (e.g. 'All done!' — never future tense like 'I'll pick it up' and never claim a count like 'I dropped five'). Keep spoken_reply concise and friendly (1 short sentence)."""
 
@@ -239,6 +280,14 @@ Use both views together to estimate:
 2. bowl_diameter_mm: outer diameter of the bowl's top rim in millimeters.
 3. item_center_z_mm: physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the tabletop mat in millimeters (typically <= bowl_rim_height_mm unless treats mound above the rim). Ground this carefully in layer count: a typical bowl base is only ~3-5 mm thick, so 1 sparse/single layer of ~15 mm mini marshmallows on the bottom has item_center_z_mm ~ 11-14 mm, and 2 stacked layers ~ 20-25 mm; only estimate 30+ mm if treats are piled 3+ layers high near/above the rim. Do not overestimate shallow 1-2 layer bowls when looking steeply down from the wrist camera.
 4. fill_level: 'full' (near rim), 'half' (mid-bowl), 'low' (near bottom), or 'empty'."""
+
+_MEASURE_CUP_SYSTEM_PROMPT = """You are a 3D metric vision estimator for a tabletop robot arm (SO-101).
+You are given TWO images of the same workspace:
+- Image 1: Overhead top-down view of the printed workspace mat (each ArUco black square is 45 mm wide; mini marshmallows are ~15 mm wide).
+- Image 2: Angled side view from the robot's wrist camera looking across the target cup or mug from the side.
+Use both views together to estimate:
+1. cup_height_mm: physical height of the target cup's open top rim above the tabletop mat in millimeters (do not measure to a handle below the rim or to marshmallows inside).
+2. cup_diameter_mm: outer diameter of the cup's top rim in millimeters (excluding any side handle)."""
 
 
 def norm_yx_to_pixel(point_yx: list[int], width: int, height: int) -> tuple[float, float]:
@@ -317,7 +366,13 @@ class GeminiHydrogenBrain:
         overhead_jpeg: bytes,
         user_prompt: str,
         system_prompt: str,
-        response_schema: type[PlanResponse] | type[VerificationResponse] | type[LocateItemResponse] | type[BowlMeasureResponse],
+        response_schema: (
+            type[PlanResponse]
+            | type[VerificationResponse]
+            | type[LocateItemResponse]
+            | type[BowlMeasureResponse]
+            | type[CupMeasureResponse]
+        ),
         thinking_level: types.ThinkingLevel,
         media_resolution: types.MediaResolution | None,
         extra_jpegs: list[bytes] | None = None,
@@ -352,12 +407,15 @@ class GeminiHydrogenBrain:
         request_text: str,
         mode: str = "toy",
         bowl_context: str = "",
+        cup_context: str = "",
     ) -> PlanResponse:
         """Analyze one stationary overhead frame + text request and return a structured plan."""
         del mode
         prompt = f"User request: {request_text}"
         if bowl_context.strip():
             prompt = f"{prompt}\n{bowl_context.strip()}"
+        if cup_context.strip():
+            prompt = f"{prompt}\n{cup_context.strip()}"
         return self._generate_structured(
             overhead_jpeg=overhead_jpeg,
             user_prompt=prompt,
@@ -365,6 +423,32 @@ class GeminiHydrogenBrain:
             response_schema=PlanResponse,
             thinking_level=self.thinking_level,
             media_resolution=self.media_resolution,
+        )
+
+    def measure_cup(
+        self,
+        overhead_jpeg: bytes,
+        wrist_side_jpeg: bytes,
+        *,
+        camera_z_mm: int | None = None,
+    ) -> CupMeasureResponse:
+        """Estimate cup rim height and outer rim diameter from overhead + angled wrist views."""
+        cam_note = (
+            f" The angled wrist camera was positioned approximately {camera_z_mm} mm above the mat."
+            if camera_z_mm is not None
+            else ""
+        )
+        prompt = (
+            f"Measure the target cup/mug using Image 1 (overhead) and Image 2 (angled wrist view).{cam_note}"
+        )
+        return self._generate_structured(
+            overhead_jpeg=overhead_jpeg,
+            user_prompt=prompt,
+            system_prompt=_MEASURE_CUP_SYSTEM_PROMPT,
+            response_schema=CupMeasureResponse,
+            thinking_level=self.thinking_level,
+            media_resolution=self.media_resolution,
+            extra_jpegs=[wrist_side_jpeg],
         )
 
     def measure_bowl(

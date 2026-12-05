@@ -14,13 +14,21 @@ from typing import Any, Literal
 
 import cv2
 
-from src.brain.gemini_hydrogen import BowlMeasureResponse, GeminiHydrogenBrain, PickDropAction, PlanResponse
+from src.brain.gemini_hydrogen import (
+    BowlMeasureResponse,
+    CupMeasureResponse,
+    GeminiHydrogenBrain,
+    PickDropAction,
+    PlanResponse,
+    norm_box_to_pixels,
+)
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
 from src.skills.calibration import MatCalibration
 from src.skills.cup_fence import (
     CupFenceViolation,
+    check_joint_segment_bowl_fence,
     check_joint_segment_cup_fence,
     enforce_cup_fence,
     resolve_bowl_fence_spec,
@@ -34,11 +42,15 @@ from src.skills.ik_controller import (
     resolve_cup_safe_plan,
     solve_bowl_pocket_check_waypoints,
     solve_bowl_view_waypoints,
+    solve_cup_view_waypoints,
 )
 from src.skills.pick_planner import (
+    CupVisualSignature,
     ResolvedActionTargets,
     annotate_action_overlay,
     compute_action_targets,
+    cup_visual_changed,
+    extract_cup_visual_signature,
     mark_rejected_pick_overlay,
     resolve_action_contact_cfg,
     save_debug_overlay,
@@ -59,6 +71,11 @@ _MAX_MARSHMALLOWS_PER_RUN = 5
 _MARSHMALLOW_BACKUP_COUNT = 3
 _MAX_CONSECUTIVE_PICK_FAILS = 3
 _MAX_MARSHMALLOWS_REPLY = "Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."
+_RETRY_PLAN_REPLY = "Oh dear, please let me try again."
+_NO_VALID_MARSHMALLOW_PICK_REPLY = (
+    "Oh my, I can't serve any marshmallows right now. Please be a dear and add some "
+    "to the bowl or place a few on the mat away from any cups or bowls."
+)
 _NUM_WORDS_GT_FIVE: dict[str, int] = {
     "six": 6,
     "seven": 7,
@@ -137,6 +154,24 @@ def _cap_marshmallow_request(
 
     rewritten = pattern.sub(_replace, text)
     return rewritten, capped
+
+
+def _is_marshmallow_request(
+    request_text: str = "",
+    actions: list[PickDropAction] | None = None,
+) -> bool:
+    """Return True when the request or any planned action targets marshmallows."""
+    if "marshmallow" in (request_text or "").lower():
+        return True
+    return bool(actions and any(a.item_type == "marshmallow" for a in actions))
+
+
+def _is_cup_missing_reply(reply: str | None) -> bool:
+    """Return True when Gemini's refusal indicates the target cup itself is missing."""
+    low = (reply or "").lower()
+    if "cup" not in low:
+        return False
+    return any(tok in low for tok in ("no cup", "cannot see a cup", "can't see a cup", "missing", "cup is"))
 
 
 def _request_asks_for_many_marshmallows(request_text: str) -> bool:
@@ -232,6 +267,17 @@ class MeasuredBowl:
     item_center_z_mm: int | None = None
 
 
+@dataclass(frozen=True)
+class MeasuredCup:
+    """Cached physical cup dimensions + outer visual signature measured from wrist side-view."""
+
+    center_xy: tuple[float, float]
+    height_mm: int
+    diameter_mm: int | None
+    radius_m: float
+    visual_sig: CupVisualSignature | None = None
+
+
 class _LensCoverBlockedError(RuntimeError):
     """Raised to abort the active pick immediately when an already-captured frame shows a lens cover."""
 
@@ -266,8 +312,11 @@ class DrinkAssistantOrchestrator:
         self.mode: str = "toy"
         self.kinematics = SO101Kinematics(cfg["kinematics"])
         self._measured_bowl: MeasuredBowl | None = None
+        self._measured_cup: MeasuredCup | None = None
+        self._active_obstacle_bowl: tuple[list[int] | None, int | None] = (None, None)
         self.marshmallow_drops_total: int = 0
         self.last_request_marshmallow_drops: int = 0
+        self._last_plan_attempts: int = 0
 
     def _record_drop(self, action: PickDropAction) -> None:
         """Increment explicit drop counters after completing a verified pick-and-release."""
@@ -351,11 +400,33 @@ class DrinkAssistantOrchestrator:
             "marshmallows is ~11-14 mm center height; 2 layers ~20-25 mm)."
         )
 
+    def _cup_context_prompt(self) -> str:
+        """Return cached cup measurement hint for subsequent single-image Gemini calls."""
+        c = self._measured_cup
+        if c is None:
+            return ""
+        diam_str = f", outer rim diameter ~{c.diameter_mm} mm" if c.diameter_mm else ""
+        return (
+            f"Known target cup measurement (if the same cup is still in the same spot): "
+            f"rim height = {c.height_mm} mm{diam_str}. Use this measured cup_height_mm."
+        )
+
     def _call_plan_task(self, overhead_jpeg: bytes, query: str) -> PlanResponse:
         bowl_ctx = self._bowl_context_prompt()
+        cup_ctx = self._cup_context_prompt()
+        kwargs: dict[str, Any] = {"mode": self.mode}
         if bowl_ctx:
-            return self.brain.plan_task(overhead_jpeg, query, mode=self.mode, bowl_context=bowl_ctx)
-        return self.brain.plan_task(overhead_jpeg, query, mode=self.mode)
+            kwargs["bowl_context"] = bowl_ctx
+        if cup_ctx:
+            kwargs["cup_context"] = cup_ctx
+        return self.brain.plan_task(overhead_jpeg, query, **kwargs)
+
+    def _apply_measured_cup(self, action: PickDropAction) -> PickDropAction:
+        """Apply cached measured cup rim height to a PickDropAction."""
+        c = self._measured_cup
+        if c is None:
+            return action
+        return action.model_copy(update={"cup_height_mm": c.height_mm})
 
     def _apply_measured_bowl(
         self,
@@ -372,118 +443,344 @@ class DrinkAssistantOrchestrator:
             updates["item_center_z_mm"] = b.item_center_z_mm
         return action.model_copy(update=updates)
 
+    def _extract_plan_obstacle_bowl(
+        self, plan: PlanResponse
+    ) -> tuple[list[int] | None, int | None]:
+        """Return `(bowl_box, rim_height_mm)` for any supply bowl visible on the mat."""
+        obs_box = getattr(plan, "obstacle_bowl_box", None)
+        obs_rim = getattr(plan, "obstacle_bowl_rim_height_mm", None)
+        if obs_box is None:
+            for act in plan.actions:
+                if act.bowl_box is not None:
+                    obs_box = act.bowl_box
+                    if obs_rim is None:
+                        obs_rim = act.bowl_rim_height_mm
+                    break
+        if obs_box is not None and self._measured_bowl is not None:
+            ws = self.cfg.get("workspace") or {}
+            bcfg = ws.get("bowl_picking") or {}
+            move_thresh = float(bcfg.get("remeasure_distance_m", 0.045))
+            est_rim_m = (
+                max(0.020, min(0.160, float(obs_rim) / 1000.0))
+                if obs_rim is not None
+                else float(bcfg.get("default_bowl_rim_z_m", 0.080))
+            )
+            try:
+                bu0, bv0, bu1, bv1 = norm_box_to_pixels(
+                    obs_box, self.calibration.image_width, self.calibration.image_height
+                )
+                bx, by, _ = self.calibration.pixel_to_base_xyz(
+                    0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1), z_target_m=0.5 * est_rim_m
+                )
+                if math.hypot(
+                    bx - self._measured_bowl.center_xy[0], by - self._measured_bowl.center_xy[1]
+                ) <= move_thresh:
+                    obs_rim = self._measured_bowl.rim_height_mm
+            except Exception:
+                pass
+        return obs_box, obs_rim
+
     def _maybe_measure_bowl(
         self,
         actions: list[PickDropAction],
         frame: Any,
     ) -> bool:
-        """Slide the wrist camera to a side view to measure a new or moved supply bowl.
+        """Slide the wrist camera to a side view to measure a new or moved supply bowl."""
+        return self._maybe_measure_cup_and_bowl(
+            PlanResponse(feasible=True, spoken_reply="", actions=list(actions)),
+            frame,
+            allow_cup=False,
+        )
 
-        Returns True if a fresh measurement was performed on this call.
+    def _maybe_measure_cup_and_bowl(
+        self,
+        plan: PlanResponse,
+        frame: Any,
+        *,
+        allow_cup: bool = True,
+    ) -> bool:
+        """Slide wrist camera to angled side views for new/moved/swapped cup and/or bowl in one trip.
+
+        Returns True if a fresh bowl measurement was performed on this call.
         """
-        if frame is None or self.brain is None:
+        actions = list(plan.actions)
+        if frame is None or self.brain is None or not actions:
             return False
         ws = self.cfg.get("workspace") or {}
         bcfg = ws.get("bowl_picking") or {}
-        if not bool(bcfg.get("side_measure_enabled", True)):
+        joint_limits = parse_joint_limits(self.cfg.get("arm"))
+
+        cup_enabled = allow_cup and bool(ws.get("cup_side_measure_enabled", False))
+        bowl_enabled = bool(bcfg.get("side_measure_enabled", True))
+        if not cup_enabled and not bowl_enabled:
             return False
+
+        obs_box, obs_rim = self._extract_plan_obstacle_bowl(plan)
+        first_act = actions[0]
         first_bowl = next(
             (a for a in actions if a.bowl_box is not None or a.bowl_rim_height_mm is not None),
             None,
         )
-        if first_bowl is None:
-            return False
 
-        t_init = compute_action_targets(self.cfg, self.calibration, first_bowl, mode=self.mode)
-        bowl_xy = t_init.bowl_fence_xy or (t_init.pick_xyz[0], t_init.pick_xyz[1])
-        move_thresh = float(bcfg.get("remeasure_distance_m", 0.045))
-        if self._measured_bowl is not None:
-            dist = math.hypot(
-                bowl_xy[0] - self._measured_bowl.center_xy[0],
-                bowl_xy[1] - self._measured_bowl.center_xy[1],
+        # 1. Decide whether the cup is new / moved / visually swapped
+        need_cup = False
+        cup_xy: tuple[float, float] = (0.0, 0.0)
+        est_cup_rim_z = float(ws.get("cup_rim_z_m", 0.078))
+        est_cup_r = float((ws.get("cup_fencing") or {}).get("default_cup_radius_m", 0.050))
+        cur_cup_sig: CupVisualSignature | None = None
+        t_cup0: ResolvedActionTargets | None = None
+        if cup_enabled:
+            t_cup0 = compute_action_targets(
+                self.cfg,
+                self.calibration,
+                first_act,
+                mode=self.mode,
+                obstacle_bowl_box=obs_box,
+                obstacle_bowl_rim_height_mm=obs_rim,
             )
-            if dist <= move_thresh:
-                logger.info(
-                    "Using cached bowl measurement (rim=%dmm, diam=%smm, shift=%.1fmm <= %.0fmm).",
-                    self._measured_bowl.rim_height_mm,
-                    self._measured_bowl.diameter_mm if self._measured_bowl.diameter_mm is not None else "n/a",
-                    dist * 1000.0,
-                    move_thresh * 1000.0,
+            cup_xy = t_cup0.cup_fence_xy
+            est_cup_rim_z = t_cup0.cup_xyz[2]
+            est_cup_r = t_cup0.cup_radius_m
+            cur_cup_sig = extract_cup_visual_signature(
+                frame, first_act.cup_box, self.calibration.image_width, self.calibration.image_height
+            )
+            if self._measured_cup is None:
+                need_cup = True
+            else:
+                cup_thresh = float(ws.get("cup_remeasure_distance_m", 0.045))
+                cup_dist = math.hypot(
+                    cup_xy[0] - self._measured_cup.center_xy[0],
+                    cup_xy[1] - self._measured_cup.center_xy[1],
                 )
-                return False
+                hist_thresh = float(ws.get("cup_visual_change_threshold", 0.35))
+                if cup_dist > cup_thresh:
+                    need_cup = True
+                elif cup_visual_changed(self._measured_cup.visual_sig, cur_cup_sig, hist_thresh=hist_thresh):
+                    logger.info("Cup visual signature changed in same spot; re-measuring cup.")
+                    need_cup = True
+                else:
+                    logger.info(
+                        "Using cached cup measurement (height=%dmm, diam=%smm, shift=%.1fmm <= %.0fmm).",
+                        self._measured_cup.height_mm,
+                        self._measured_cup.diameter_mm if self._measured_cup.diameter_mm is not None else "n/a",
+                        cup_dist * 1000.0,
+                        cup_thresh * 1000.0,
+                    )
 
-        est_rim_z = t_init.bowl_rim_z_m or float(bcfg.get("default_bowl_rim_z_m", 0.080))
-        est_r = t_init.bowl_radius_m or float(bcfg.get("default_bowl_radius_m", 0.065))
-        joint_limits = parse_joint_limits(self.cfg.get("arm"))
-        view_res = solve_bowl_view_waypoints(
-            self.kinematics,
-            bowl_xy=bowl_xy,
-            bowl_radius_m=est_r,
-            est_bowl_rim_z_m=est_rim_z,
-            home_pose_deg=self.arm.home_pose_deg,
-            workspace_cfg=ws,
-            joint_limits_deg=joint_limits,
-            cup_xy=t_init.cup_fence_xy,
-            cup_rim_z_m=t_init.cup_xyz[2],
-            cup_radius_m=t_init.cup_radius_m,
-        )
-        if view_res is None:
-            logger.warning("No fence-safe side-view standoff reachable for bowl at %s; using overhead estimate.", bowl_xy)
+        # 2. Decide whether the bowl is new / moved
+        need_bowl = False
+        bowl_xy: tuple[float, float] | None = None
+        est_bowl_rim_z = float(bcfg.get("default_bowl_rim_z_m", 0.080))
+        est_bowl_r = float(bcfg.get("default_bowl_radius_m", 0.065))
+        t_bowl0: ResolvedActionTargets | None = None
+        if bowl_enabled and first_bowl is not None:
+            t_bowl0 = compute_action_targets(self.cfg, self.calibration, first_bowl, mode=self.mode)
+            bowl_xy = t_bowl0.bowl_fence_xy or (t_bowl0.pick_xyz[0], t_bowl0.pick_xyz[1])
+            est_bowl_rim_z = t_bowl0.bowl_rim_z_m or est_bowl_rim_z
+            est_bowl_r = t_bowl0.bowl_radius_m or est_bowl_r
+            move_thresh = float(bcfg.get("remeasure_distance_m", 0.045))
+            if self._measured_bowl is None:
+                need_bowl = True
+            else:
+                bowl_dist = math.hypot(
+                    bowl_xy[0] - self._measured_bowl.center_xy[0],
+                    bowl_xy[1] - self._measured_bowl.center_xy[1],
+                )
+                if bowl_dist > move_thresh:
+                    need_bowl = True
+                else:
+                    logger.info(
+                        "Using cached bowl measurement (rim=%dmm, diam=%smm, shift=%.1fmm <= %.0fmm).",
+                        self._measured_bowl.rim_height_mm,
+                        self._measured_bowl.diameter_mm if self._measured_bowl.diameter_mm is not None else "n/a",
+                        bowl_dist * 1000.0,
+                        move_thresh * 1000.0,
+                    )
+
+        if not need_cup and not need_bowl:
             return False
 
-        view_wps, cam_z_m = view_res
-        self._speak("One moment, I'm measuring the bowl.")
+        # 3. Solve fence-safe side-view standoffs BEFORE moving
+        obs_bowl_xy = t_cup0.bowl_fence_xy if t_cup0 is not None else bowl_xy
+        obs_bowl_rim_z = t_cup0.bowl_rim_z_m if t_cup0 is not None else (est_bowl_rim_z if first_bowl is not None else None)
+        obs_bowl_r = t_cup0.bowl_radius_m if t_cup0 is not None else (est_bowl_r if first_bowl is not None else None)
+
+        cup_view_res: tuple[list[Waypoint], float] | None = None
+        if need_cup:
+            cup_view_res = solve_cup_view_waypoints(
+                self.kinematics,
+                cup_xy=cup_xy,
+                cup_radius_m=est_cup_r,
+                est_cup_rim_z_m=est_cup_rim_z,
+                home_pose_deg=self.arm.home_pose_deg,
+                workspace_cfg=ws,
+                joint_limits_deg=joint_limits,
+                bowl_xy=obs_bowl_xy,
+                bowl_rim_z_m=obs_bowl_rim_z,
+                bowl_radius_m=obs_bowl_r,
+            )
+            if cup_view_res is None:
+                logger.warning("No fence-safe side-view standoff reachable for cup at %s; using overhead estimate.", cup_xy)
+                need_cup = False
+
+        bowl_view_res: tuple[list[Waypoint], float] | None = None
+        direct_cup_to_bowl = False
+        if need_bowl:
+            assert bowl_xy is not None
+            bowl_cup_xy = t_bowl0.cup_fence_xy if t_bowl0 is not None else cup_xy
+            bowl_cup_r = t_bowl0.cup_radius_m if t_bowl0 is not None else est_cup_r
+            bowl_cup_rim = (
+                max(est_cup_rim_z, float(ws.get("cup_inspect_min_height_m", 0.145)))
+                if need_cup
+                else (
+                    float(self._measured_cup.height_mm) / 1000.0
+                    if self._measured_cup is not None
+                    else (t_bowl0.cup_xyz[2] if t_bowl0 is not None else est_cup_rim_z)
+                )
+            )
+            if need_cup and cup_view_res is not None:
+                bowl_view_res = solve_bowl_view_waypoints(
+                    self.kinematics,
+                    bowl_xy=bowl_xy,
+                    bowl_radius_m=est_bowl_r,
+                    est_bowl_rim_z_m=est_bowl_rim_z,
+                    home_pose_deg=self.arm.home_pose_deg,
+                    workspace_cfg=ws,
+                    from_joints_deg=cup_view_res[0][-1].joints_deg,
+                    joint_limits_deg=joint_limits,
+                    cup_xy=bowl_cup_xy,
+                    cup_rim_z_m=bowl_cup_rim,
+                    cup_radius_m=bowl_cup_r,
+                )
+                direct_cup_to_bowl = bowl_view_res is not None
+            if bowl_view_res is None:
+                bowl_view_res = solve_bowl_view_waypoints(
+                    self.kinematics,
+                    bowl_xy=bowl_xy,
+                    bowl_radius_m=est_bowl_r,
+                    est_bowl_rim_z_m=est_bowl_rim_z,
+                    home_pose_deg=self.arm.home_pose_deg,
+                    workspace_cfg=ws,
+                    joint_limits_deg=joint_limits,
+                    cup_xy=bowl_cup_xy,
+                    cup_rim_z_m=bowl_cup_rim,
+                    cup_radius_m=bowl_cup_r,
+                )
+            if bowl_view_res is None:
+                logger.warning("No fence-safe side-view standoff reachable for bowl at %s; using overhead estimate.", bowl_xy)
+                need_bowl = False
+
+        if not need_cup and not need_bowl:
+            return False
+
+        # 4. Announce once and execute inspection trip(s), returning home cleanly
+        if need_cup and need_bowl:
+            self._speak("One moment, I'm measuring the cup and bowl.")
+        elif need_cup:
+            self._speak("One moment, I'm measuring the cup.")
+        else:
+            self._speak("One moment, I'm measuring the bowl.")
+
+        cup_side_frame: Any = None
+        bowl_side_frame: Any = None
+        moved_from_home = False
         try:
-            self.arm.execute_waypoints(view_wps)
-            side_frame = self.cameras.capture_wrist()
+            if need_cup and cup_view_res is not None:
+                cup_wps, cup_cam_z_m = cup_view_res
+                self.arm.execute_waypoints(cup_wps)
+                moved_from_home = True
+                cup_side_frame = self.cameras.capture_wrist()
+            if need_bowl and bowl_view_res is not None:
+                bowl_wps, bowl_cam_z_m = bowl_view_res
+                if moved_from_home and not direct_cup_to_bowl:
+                    self.arm.move_home()
+                    moved_from_home = False
+                self.arm.execute_waypoints(bowl_wps)
+                moved_from_home = True
+                bowl_side_frame = self.cameras.capture_wrist()
         except Exception as exc:
-            logger.warning("Bowl side-view capture failed (%s); falling back to overhead estimate.", exc)
-            self.arm.move_home()
-            return False
-        self.arm.move_home()
-        self._assert_frame_uncovered(side_frame, "wrist")
+            logger.warning("Side-view measurement capture failed (%s); falling back to overhead estimate.", exc)
+        finally:
+            if moved_from_home:
+                self.arm.move_home()
 
         debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
-        try:
-            debug_dir.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(debug_dir / "bowl_measure_debug.jpg"), side_frame)
-        except Exception:
-            pass
+        overhead_jpeg = self._encode_brain_jpeg(frame, "plan") if (cup_side_frame is not None or bowl_side_frame is not None) else b""
 
-        try:
-            overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-            side_jpeg = self._encode_brain_jpeg(side_frame, "plan")
-            meas = self.brain.measure_bowl(
-                overhead_jpeg,
-                side_jpeg,
-                camera_z_mm=int(round(cam_z_m * 1000.0)),
-                item_type=first_bowl.item_type,
-            )
-        except Exception as exc:
-            logger.warning("Gemini bowl measurement failed (%s); using overhead estimate.", exc)
-            return False
-        if not isinstance(meas, BowlMeasureResponse):
-            return False
+        if cup_side_frame is not None and cup_view_res is not None:
+            self._assert_frame_uncovered(cup_side_frame, "wrist")
+            try:
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(debug_dir / "cup_measure_debug.jpg"), cup_side_frame)
+            except Exception:
+                pass
+            try:
+                cup_meas = self.brain.measure_cup(
+                    overhead_jpeg,
+                    self._encode_brain_jpeg(cup_side_frame, "plan"),
+                    camera_z_mm=int(round(cup_view_res[1] * 1000.0)),
+                )
+                if isinstance(cup_meas, CupMeasureResponse):
+                    diam_r = (cup_meas.cup_diameter_mm / 2000.0) if cup_meas.cup_diameter_mm else est_cup_r
+                    safe_r = max(est_cup_r, diam_r)  # Keep handle-safe radius from cup_box
+                    self._measured_cup = MeasuredCup(
+                        center_xy=cup_xy,
+                        height_mm=cup_meas.cup_height_mm,
+                        diameter_mm=cup_meas.cup_diameter_mm,
+                        radius_m=safe_r,
+                        visual_sig=cur_cup_sig,
+                    )
+                    logger.info(
+                        "Measured cup at (%.3f, %.3f): height=%dmm, diam=%smm, safe_r=%.0fmm (%s)",
+                        cup_xy[0],
+                        cup_xy[1],
+                        cup_meas.cup_height_mm,
+                        cup_meas.cup_diameter_mm if cup_meas.cup_diameter_mm is not None else "n/a",
+                        safe_r * 1000.0,
+                        cup_meas.reason,
+                    )
+            except Exception as exc:
+                logger.warning("Gemini cup measurement failed (%s); using overhead estimate.", exc)
 
-        meas_r = (meas.bowl_diameter_mm / 2000.0) if meas.bowl_diameter_mm else est_r
-        self._measured_bowl = MeasuredBowl(
-            center_xy=bowl_xy,
-            rim_height_mm=meas.bowl_rim_height_mm,
-            diameter_mm=meas.bowl_diameter_mm,
-            radius_m=meas_r,
-            item_center_z_mm=meas.item_center_z_mm,
-        )
-        logger.info(
-            "Measured bowl at (%.3f, %.3f): rim=%dmm, diam=%smm, center_z=%smm, fill=%s (%s)",
-            bowl_xy[0],
-            bowl_xy[1],
-            meas.bowl_rim_height_mm,
-            meas.bowl_diameter_mm if meas.bowl_diameter_mm is not None else "n/a",
-            meas.item_center_z_mm if meas.item_center_z_mm is not None else "n/a",
-            meas.fill_level,
-            meas.reason,
-        )
-        return True
+        bowl_fresh = False
+        if bowl_side_frame is not None and bowl_view_res is not None and first_bowl is not None:
+            assert bowl_xy is not None
+            self._assert_frame_uncovered(bowl_side_frame, "wrist")
+            try:
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(debug_dir / "bowl_measure_debug.jpg"), bowl_side_frame)
+            except Exception:
+                pass
+            try:
+                meas = self.brain.measure_bowl(
+                    overhead_jpeg,
+                    self._encode_brain_jpeg(bowl_side_frame, "plan"),
+                    camera_z_mm=int(round(bowl_view_res[1] * 1000.0)),
+                    item_type=first_bowl.item_type,
+                )
+                if isinstance(meas, BowlMeasureResponse):
+                    meas_r = (meas.bowl_diameter_mm / 2000.0) if meas.bowl_diameter_mm else est_bowl_r
+                    self._measured_bowl = MeasuredBowl(
+                        center_xy=bowl_xy,
+                        rim_height_mm=meas.bowl_rim_height_mm,
+                        diameter_mm=meas.bowl_diameter_mm,
+                        radius_m=meas_r,
+                        item_center_z_mm=meas.item_center_z_mm,
+                    )
+                    bowl_fresh = True
+                    logger.info(
+                        "Measured bowl at (%.3f, %.3f): rim=%dmm, diam=%smm, center_z=%smm, fill=%s (%s)",
+                        bowl_xy[0],
+                        bowl_xy[1],
+                        meas.bowl_rim_height_mm,
+                        meas.bowl_diameter_mm if meas.bowl_diameter_mm is not None else "n/a",
+                        meas.item_center_z_mm if meas.item_center_z_mm is not None else "n/a",
+                        meas.fill_level,
+                        meas.reason,
+                    )
+            except Exception as exc:
+                logger.warning("Gemini bowl measurement failed (%s); using overhead estimate.", exc)
+        return bowl_fresh
 
     def _speak(self, message: str) -> None:
         if not message:
@@ -528,6 +825,7 @@ class DrinkAssistantOrchestrator:
             t.bowl_rim_z_m,
             effective_ws,
             bowl_radius_m=t.bowl_radius_m,
+            as_obstacle=not t.is_bowl_pick,
         )
         if spec is None and bowl_spec is None:
             return core_pre
@@ -540,6 +838,7 @@ class DrinkAssistantOrchestrator:
                 spec,
                 joint_limits,
                 bowl_spec=bowl_spec,
+                allow_bowl_pick_mouth=t.is_bowl_pick,
             )
             return fres.waypoints
         except CupFenceViolation as exc:
@@ -626,6 +925,7 @@ class DrinkAssistantOrchestrator:
             t.bowl_rim_z_m,
             effective_ws,
             bowl_radius_m=t.bowl_radius_m,
+            as_obstacle=not t.is_bowl_pick,
         )
         if spec is None and bowl_spec is None:
             return core_transit
@@ -638,6 +938,7 @@ class DrinkAssistantOrchestrator:
                 spec,
                 joint_limits,
                 bowl_spec=bowl_spec,
+                allow_bowl_pick_mouth=t.is_bowl_pick,
             )
             return fres.waypoints
         except CupFenceViolation as exc:
@@ -734,6 +1035,10 @@ class DrinkAssistantOrchestrator:
                     joint_limits_deg=parse_joint_limits(self.cfg.get("arm")),
                     cup_radius_m=t_cur.cup_radius_m,
                     cup_fence_xy=t_cur.cup_fence_xy,
+                    bowl_rim_z_m=t_cur.bowl_rim_z_m,
+                    bowl_radius_m=t_cur.bowl_radius_m,
+                    bowl_fence_xy=t_cur.bowl_fence_xy,
+                    is_bowl_pick=t_cur.is_bowl_pick,
                 )
             except CupFenceViolation as exc:
                 logger.warning(
@@ -760,6 +1065,13 @@ class DrinkAssistantOrchestrator:
                 effective_ws,
                 cup_radius_m=t_cur.cup_radius_m,
             )
+            bspec = resolve_bowl_fence_spec(
+                t_cur.bowl_fence_xy,
+                t_cur.bowl_rim_z_m,
+                effective_ws,
+                bowl_radius_m=t_cur.bowl_radius_m,
+                as_obstacle=not t_cur.is_bowl_pick,
+            )
             if cur_pre is not None and nudge_wp is not None and fspec is not None:
                 c_step = check_joint_segment_cup_fence(
                     self.kinematics, cur_pre.joints_deg, nudge_wp.joints_deg, fspec, allow_drop_mouth=False
@@ -770,6 +1082,22 @@ class DrinkAssistantOrchestrator:
                         dx_m * 1000.0,
                         dy_m * 1000.0,
                         c_step * 1000.0,
+                    )
+                    break
+            if cur_pre is not None and nudge_wp is not None and bspec is not None:
+                cb_step = check_joint_segment_bowl_fence(
+                    self.kinematics,
+                    cur_pre.joints_deg,
+                    nudge_wp.joints_deg,
+                    bspec,
+                    allow_pick_mouth=t_cur.is_bowl_pick,
+                )
+                if cb_step < 0.0:
+                    logger.warning(
+                        "Wrist nudge spline (%.1f, %.1f)mm dips into bowl fence (%.1fmm); keeping current target.",
+                        dx_m * 1000.0,
+                        dy_m * 1000.0,
+                        cb_step * 1000.0,
                     )
                     break
 
@@ -824,7 +1152,19 @@ class DrinkAssistantOrchestrator:
             (a for a in new_plan.actions if a.item_type == prev_action.item_type),
             new_plan.actions[0],
         )
-        t_new = compute_action_targets(self.cfg, self.calibration, picked, mode=self.mode)
+        picked = self._apply_measured_cup(picked)
+        obs_box, obs_rim = self._extract_plan_obstacle_bowl(new_plan)
+        if obs_box is None:
+            obs_box, obs_rim = self._active_obstacle_bowl
+        t_new = compute_action_targets(
+            self.cfg,
+            self.calibration,
+            picked,
+            mode=self.mode,
+            obstacle_bowl_box=obs_box,
+            obstacle_bowl_rim_height_mm=obs_rim,
+            measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
+        )
         if t_new.too_wide:
             return new_plan, None
         annotated = frame.copy()
@@ -862,6 +1202,7 @@ class DrinkAssistantOrchestrator:
                 bowl_rim_z_m=t_new.bowl_rim_z_m,
                 bowl_radius_m=t_new.bowl_radius_m,
                 bowl_fence_xy=t_new.bowl_fence_xy,
+                is_bowl_pick=t_new.is_bowl_pick,
             )
         except ValueError as exc:
             logger.warning("Overhead retry target out of IK reach: %s", exc)
@@ -985,6 +1326,7 @@ class DrinkAssistantOrchestrator:
         skip_empty_retry: bool = False,
         prior_drops: int = 0,
         start_pose_deg: dict[str, float] | None = None,
+        speak_on_failure: bool = True,
     ) -> tuple[bool, dict[str, float] | None]:
         """Execute one pick-and-drop sequence, skipping return-home between picks when more picks follow."""
         ws = self.cfg["workspace"]
@@ -1091,7 +1433,7 @@ class DrinkAssistantOrchestrator:
                         if reacq is not None:
                             new_plan, resolved_new = reacq
                             if resolved_new is None:
-                                if prior_drops == 0:
+                                if prior_drops == 0 and speak_on_failure:
                                     self._speak(
                                         new_plan.spoken_reply
                                         or f"I lost sight of the {action.item_type} after retrying — could you place it back in view?"
@@ -1153,7 +1495,7 @@ class DrinkAssistantOrchestrator:
                             grip_dbg,
                         )
                     self.arm.move_home()
-                    if prior_drops == 0:
+                    if prior_drops == 0 and speak_on_failure:
                         self._speak(
                             f"Sorry, I couldn't get a clean grip on that {action.item_type}."
                         )
@@ -1214,8 +1556,8 @@ class DrinkAssistantOrchestrator:
         base_req = request_text.strip() or f"put a {target_item_type} in the cup"
         alt_query = (
             f"{base_req}. IMPORTANT: Do NOT pick the blocked {target_item_type}(s) crossed out with a red X "
-            f"at {bad_pts} ({last_reason}). Choose a DIFFERENT visible {target_item_type} well clear of the cup "
-            "and handle inside the colored reach zones; set feasible=false only if no clear alternative exists."
+            f"at {bad_pts} ({last_reason}). Choose a DIFFERENT visible {target_item_type} well clear of the cup/handle "
+            "and any bowl walls inside the colored reach zones; set feasible=false only if no clear alternative exists."
         )
         try:
             jpeg = self._encode_brain_jpeg(replan_img, "plan")
@@ -1260,6 +1602,7 @@ class DrinkAssistantOrchestrator:
             bowl_rim_z_m=t.bowl_rim_z_m,
             bowl_radius_m=t.bowl_radius_m,
             bowl_fence_xy=t.bowl_fence_xy,
+            is_bowl_pick=t.is_bowl_pick,
         )
         t_planned = replace(
             t,
@@ -1274,9 +1617,21 @@ class DrinkAssistantOrchestrator:
         action: PickDropAction,
         ws: dict[str, Any],
         joint_limits: Any,
+        *,
+        obstacle_bowl_box: list[int] | None = None,
+        obstacle_bowl_rim_height_mm: int | None = None,
     ) -> tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]] | None:
         """Lazily resolve a backup candidate's IK and fences without extra Gemini alternate replans."""
-        t = compute_action_targets(self.cfg, self.calibration, action, mode=self.mode)
+        action = self._apply_measured_cup(action)
+        t = compute_action_targets(
+            self.cfg,
+            self.calibration,
+            action,
+            mode=self.mode,
+            obstacle_bowl_box=obstacle_bowl_box,
+            obstacle_bowl_rim_height_mm=obstacle_bowl_rim_height_mm,
+            measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
+        )
         if t.too_wide:
             logger.debug("Lazy backup candidate skipped (too wide): %s", action.pick_point)
             return None
@@ -1351,13 +1706,21 @@ class DrinkAssistantOrchestrator:
         if not isinstance(new_plan, PlanResponse) or not new_plan.feasible or not new_plan.actions:
             return None
 
-        self._maybe_measure_bowl(new_plan.actions, frame)
+        self._maybe_measure_cup_and_bowl(new_plan, frame)
+        obs_box, obs_rim = self._extract_plan_obstacle_bowl(new_plan)
+        self._active_obstacle_bowl = (obs_box, obs_rim)
         primaries: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
         backups: list[PickDropAction] = []
         for raw_act in new_plan.actions:
-            act = self._apply_measured_bowl(raw_act, override_item_center=False)
+            act = self._apply_measured_cup(self._apply_measured_bowl(raw_act, override_item_center=False))
             if len(primaries) < remaining_count:
-                res = self._resolve_backup_candidate(act, ws, joint_limits)
+                res = self._resolve_backup_candidate(
+                    act,
+                    ws,
+                    joint_limits,
+                    obstacle_bowl_box=obs_box,
+                    obstacle_bowl_rim_height_mm=obs_rim,
+                )
                 if res is not None:
                     primaries.append(res)
             elif len(backups) < backup_extra and act.item_type == "marshmallow":
@@ -1375,7 +1738,10 @@ class DrinkAssistantOrchestrator:
         target_marshmallow_drops: int | None = None,
         _reset_request_count: bool = True,
         _announce_cap: bool = True,
+        _tell_joke: bool = True,
+        _speak_on_zero_drop_failure: bool = True,
     ) -> bool:
+        self._last_plan_attempts = 0
         if _reset_request_count:
             self.last_request_marshmallow_drops = 0
         ws = self.cfg["workspace"]
@@ -1410,19 +1776,20 @@ class DrinkAssistantOrchestrator:
         backup_actions: list[PickDropAction] = []
         planned_m_slots = 0
         last_speak_error = ""
-        fresh_bowl_measured = self._maybe_measure_bowl(plan.actions, frame)
+        fresh_bowl_measured = self._maybe_measure_cup_and_bowl(plan, frame)
+        obs_bowl_box, obs_bowl_rim_mm = self._extract_plan_obstacle_bowl(plan)
+        self._active_obstacle_bowl = (obs_bowl_box, obs_bowl_rim_mm)
 
         for idx, initial_action in enumerate(plan.actions, start=1):
+            measured_act = self._apply_measured_cup(
+                self._apply_measured_bowl(initial_action, override_item_center=fresh_bowl_measured)
+            )
             if initial_action.item_type == "marshmallow" and planned_m_slots >= eff_target_m:
                 if len(backup_actions) < backup_extra:
-                    backup_actions.append(
-                        self._apply_measured_bowl(initial_action, override_item_center=fresh_bowl_measured)
-                    )
+                    backup_actions.append(measured_act)
                 continue
 
-            cand_action: PickDropAction | None = self._apply_measured_bowl(
-                initial_action, override_item_center=fresh_bowl_measured
-            )
+            cand_action: PickDropAction | None = measured_act
             slot_resolved = False
             for alt_try in range(max_alt_picks + 1):
                 if cand_action is None:
@@ -1435,14 +1802,28 @@ class DrinkAssistantOrchestrator:
                     logger.warning("Alternate pick repeated already-rejected point %s.", cand_action.pick_point)
                     break
 
-                t = compute_action_targets(self.cfg, self.calibration, cand_action, mode=self.mode)
-                bowl_log = (
-                    f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"center_z={(t.item_center_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
-                    if t.is_bowl_pick
-                    else ""
+                t = compute_action_targets(
+                    self.cfg,
+                    self.calibration,
+                    cand_action,
+                    mode=self.mode,
+                    obstacle_bowl_box=obs_bowl_box,
+                    obstacle_bowl_rim_height_mm=obs_bowl_rim_mm,
+                    measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
                 )
+                if t.is_bowl_pick:
+                    bowl_log = (
+                        f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"center_z={(t.item_center_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
+                    )
+                elif t.bowl_fence_xy is not None:
+                    bowl_log = (
+                        f" | obs_bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
+                    )
+                else:
+                    bowl_log = ""
                 logger.info(
                     "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
                     "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%%%s | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
@@ -1530,8 +1911,15 @@ class DrinkAssistantOrchestrator:
                     last_speak_error = speak_msg
                     if can_replan and alt_try < max_alt_picks and frame is not None and self.brain is not None:
                         logger.info("Searching for an alternate valid pick after %s block (%d/%d)...", reject_tag, alt_try + 1, max_alt_picks)
-                        cand_action = self._request_alternate_pick(
+                        alt_cand = self._request_alternate_pick(
                             frame, request_text, cand_action.item_type, rejected
+                        )
+                        cand_action = (
+                            self._apply_measured_cup(
+                                self._apply_measured_bowl(alt_cand, override_item_center=fresh_bowl_measured)
+                            )
+                            if alt_cand is not None
+                            else None
                         )
                         continue
                     break
@@ -1588,14 +1976,20 @@ class DrinkAssistantOrchestrator:
             save_debug_overlay(annotated)
 
         if not planned_trajectories:
-            self._speak(
-                last_speak_error
-                or "Pardon me, either the cup or that item is slightly beyond my arm's reach. Could you nudge it a touch closer?"
-            )
+            if (
+                _is_marshmallow_request(request_text, plan.actions)
+                and "cup looks slightly out of reach" not in (last_speak_error or "").lower()
+            ):
+                self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
+            else:
+                self._speak(
+                    last_speak_error
+                    or "Pardon me, either the cup or that item is slightly beyond my arm's reach. Could you nudge it a touch closer?"
+                )
             return False
 
         joke_thread: threading.Thread | None = None
-        if self.gatekeeper is not None and planned_trajectories:
+        if _tell_joke and self.gatekeeper is not None and planned_trajectories:
             gk = self.gatekeeper
             first_type = planned_trajectories[0][0].item_type
             item_query = request_text or first_type
@@ -1612,6 +2006,7 @@ class DrinkAssistantOrchestrator:
             )
             joke_thread.start()
 
+        prior_req_drops = 0 if _reset_request_count else self.last_request_marshmallow_drops
         m_dropped = 0
         non_m_dropped = 0
         consec_fails = 0
@@ -1635,12 +2030,24 @@ class DrinkAssistantOrchestrator:
                             action, bowl_trim_mm, fallback_center_m=t.item_center_z_m
                         )
                         if trimmed_act is not action:
-                            retuned = self._resolve_backup_candidate(trimmed_act, ws, joint_limits)
+                            retuned = self._resolve_backup_candidate(
+                                trimmed_act,
+                                ws,
+                                joint_limits,
+                                obstacle_bowl_box=self._active_obstacle_bowl[0],
+                                obstacle_bowl_rim_height_mm=self._active_obstacle_bowl[1],
+                            )
                             if retuned is not None:
                                 action, t, waypoints = retuned
                 else:
                     cand_bak = self._apply_bowl_depth_trim(backup_queue.pop(0), bowl_trim_mm)
-                    resolved_bak = self._resolve_backup_candidate(cand_bak, ws, joint_limits)
+                    resolved_bak = self._resolve_backup_candidate(
+                        cand_bak,
+                        ws,
+                        joint_limits,
+                        obstacle_bowl_box=self._active_obstacle_bowl[0],
+                        obstacle_bowl_rim_height_mm=self._active_obstacle_bowl[1],
+                    )
                     if resolved_bak is None:
                         consec_fails += 1
                         if consec_fails >= max_consec_fails:
@@ -1651,6 +2058,7 @@ class DrinkAssistantOrchestrator:
                                 fresh_recaptures += 1
                                 consec_fails = 0
                                 rem_m = max(1, eff_target_m - m_dropped)
+                                self._speak(_RETRY_PLAN_REPLY)
                                 refreshed = self._recapture_plan_from_overhead(
                                     cand_bak.item_type,
                                     remaining_count=rem_m,
@@ -1679,8 +2087,9 @@ class DrinkAssistantOrchestrator:
                     need_more_after_success = bool(primary_queue) or (
                         m_dropped < eff_target_m and bool(backup_queue)
                     )
-                prior_total_drops = m_dropped + non_m_dropped
+                prior_total_drops = prior_req_drops + m_dropped + non_m_dropped
 
+                self._last_plan_attempts += 1
                 ok, end_pose = self._execute_action_with_wrist(
                     action,
                     t,
@@ -1694,6 +2103,7 @@ class DrinkAssistantOrchestrator:
                     ),
                     prior_drops=prior_total_drops,
                     start_pose_deg=cur_pose,
+                    speak_on_failure=_speak_on_zero_drop_failure,
                 )
                 cur_pose = end_pose
                 if ok:
@@ -1728,6 +2138,7 @@ class DrinkAssistantOrchestrator:
                             max_fresh_recaptures,
                             rem_m,
                         )
+                        self._speak(_RETRY_PLAN_REPLY)
                         refreshed = self._recapture_plan_from_overhead(
                             action.item_type,
                             remaining_count=rem_m,
@@ -1740,7 +2151,8 @@ class DrinkAssistantOrchestrator:
                             continue
                     if prior_total_drops == 0:
                         had_blocking_failure = True
-                        self._speak(f"Sorry, I couldn't get a clean grip on that {action.item_type}.")
+                        if _speak_on_zero_drop_failure:
+                            self._speak(f"Sorry, I couldn't get a clean grip on that {action.item_type}.")
                     break
 
                 if has_more_cands:
@@ -1754,7 +2166,7 @@ class DrinkAssistantOrchestrator:
                 self.arm.move_home()
             if joke_thread is not None:
                 joke_thread.join(timeout=20.0)
-        return (not had_blocking_failure) and ((m_dropped + non_m_dropped) > 0 or total_initial_primary == 0)
+        return (not had_blocking_failure) and ((prior_req_drops + m_dropped + non_m_dropped) > 0 or total_initial_primary == 0)
 
     def _encode_brain_jpeg(self, frame: Any, kind: Literal["plan", "verify"]) -> bytes:
         brain_cfg = self.cfg.get("brain", {})
@@ -1838,10 +2250,13 @@ class DrinkAssistantOrchestrator:
                 return False
 
         if not plan.feasible or not plan.actions:
-            self._speak(
-                plan.spoken_reply
-                or "Beg pardon, I cannot see both that item and a cup on the mat right now."
-            )
+            if _is_marshmallow_request(clean_req, plan.actions) and not _is_cup_missing_reply(plan.spoken_reply):
+                self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
+            else:
+                self._speak(
+                    plan.spoken_reply
+                    or "Beg pardon, I cannot see both that item and a cup on the mat right now."
+                )
             return False
 
         plan, plan_capped = _cap_plan_marshmallow_actions(
@@ -1856,26 +2271,94 @@ class DrinkAssistantOrchestrator:
             announced_cap = True
 
         max_retries = int(self.cfg["brain"].get("max_retries", 1))
+        iter_target_m = target_m_drops
         for attempt in range(max_retries + 1):
+            is_final_attempt = attempt >= max_retries
             if self.gatekeeper is not None:
                 with self.gatekeeper.suppress_listening():
                     executed = self._execute_plan(
                         plan,
                         frame=frame,
                         request_text=clean_req,
-                        target_marshmallow_drops=target_m_drops,
+                        target_marshmallow_drops=iter_target_m,
                         _reset_request_count=False,
                         _announce_cap=not announced_cap,
+                        _tell_joke=(attempt == 0),
+                        _speak_on_zero_drop_failure=is_final_attempt,
                     )
             else:
                 executed = self._execute_plan(
                     plan,
                     frame=frame,
                     request_text=clean_req,
-                    target_marshmallow_drops=target_m_drops,
+                    target_marshmallow_drops=iter_target_m,
                     _reset_request_count=False,
                     _announce_cap=not announced_cap,
+                    _tell_joke=(attempt == 0),
+                    _speak_on_zero_drop_failure=is_final_attempt,
                 )
+
+            has_marshmallow_actions = any(a.item_type == "marshmallow" for a in plan.actions)
+            shortfall_m = (
+                max(0, target_m_drops - self.last_request_marshmallow_drops)
+                if target_m_drops is not None
+                else (
+                    1
+                    if (not executed and self._last_plan_attempts > 0 and has_marshmallow_actions)
+                    else 0
+                )
+            )
+            if shortfall_m > 0 and attempt < max_retries and (executed or self._last_plan_attempts > 0):
+                self._speak(_RETRY_PLAN_REPLY)
+                logger.warning(
+                    "Plan finished short of requested marshmallows (%d/%s drops); asking Gemini for %d remaining.",
+                    self.last_request_marshmallow_drops,
+                    target_m_drops if target_m_drops is not None else "requested",
+                    shortfall_m,
+                )
+                replan_spoken_error = ""
+                replan_success = False
+                try:
+                    frame = self.cameras.capture_overhead()
+                    self._assert_frame_uncovered(frame, "overhead")
+                    noun = "marshmallow" if shortfall_m == 1 else "marshmallows"
+                    _, retry_plan_req, _, _ = _prepare_marshmallow_request(
+                        f"put {shortfall_m} {noun} in the cup",
+                        max_count=max_m,
+                        backup_extra=backup_extra,
+                    )
+                    replan = self._call_plan_task(
+                        self._encode_brain_jpeg(frame, "plan"), retry_plan_req
+                    )
+                    if isinstance(replan, PlanResponse) and replan.feasible and replan.actions:
+                        plan, _ = _cap_plan_marshmallow_actions(
+                            replan,
+                            max_count=max_m,
+                            backup_extra=backup_extra,
+                            target_count=shortfall_m,
+                            explicit_many=False,
+                        )
+                        iter_target_m = shortfall_m
+                        replan_success = True
+                    elif isinstance(replan, PlanResponse) and replan.spoken_reply:
+                        replan_spoken_error = replan.spoken_reply
+                except _LensCoverBlockedError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Shortfall replan attempt failed (%s)", exc)
+                if replan_success:
+                    continue
+                if not executed and self.last_request_marshmallow_drops == 0:
+                    if replan_spoken_error:
+                        if _is_marshmallow_request(clean_req, plan.actions) and not _is_cup_missing_reply(
+                            replan_spoken_error
+                        ):
+                            self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
+                        else:
+                            self._speak(replan_spoken_error)
+                    else:
+                        self._speak("Sorry, I couldn't get a clean grip on that marshmallow.")
+                    return False
 
             if not executed:
                 if self.last_request_marshmallow_drops > 0:

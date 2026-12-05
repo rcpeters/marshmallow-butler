@@ -140,8 +140,9 @@ def resolve_bowl_fence_spec(
     workspace_cfg: dict[str, Any],
     *,
     bowl_radius_m: float | None = None,
+    as_obstacle: bool = False,
 ) -> BowlFenceSpec | None:
-    """Build a tight near-dead-on `BowlFenceSpec` from `bowl_picking` config (independent of wide cup margins)."""
+    """Build a `BowlFenceSpec` from `bowl_picking` config (tight for in-bowl picks, solid keep-out when `as_obstacle=True`)."""
     if bowl_xy is None or bowl_rim_z_m is None:
         return None
     fcfg = workspace_cfg.get("cup_fencing") or {}
@@ -158,8 +159,26 @@ def resolve_bowl_fence_spec(
         min(float(bcfg.get("max_bowl_radius_m", 0.120)), r_base),
     )
     wall_thick = float(bcfg.get("wall_thickness_m", 0.004))
-    margin_xy = float(bcfg.get("bowl_margin_xy_m", 0.002))
-    margin_z = float(bcfg.get("bowl_margin_z_m", 0.004))
+    margin_xy = (
+        float(bcfg.get("obstacle_margin_xy_m", 0.010))
+        if as_obstacle
+        else float(bcfg.get("bowl_margin_xy_m", 0.002))
+    )
+    margin_z = (
+        float(bcfg.get("obstacle_margin_z_m", 0.012))
+        if as_obstacle
+        else float(bcfg.get("bowl_margin_z_m", 0.004))
+    )
+    grip_closed_r = (
+        float(fcfg.get("gripper_closed_radius_m", 0.018))
+        if as_obstacle
+        else float(bcfg.get("gripper_closed_radius_m", 0.014))
+    )
+    grip_open_r = (
+        float(fcfg.get("gripper_open_radius_m", 0.034))
+        if as_obstacle
+        else float(bcfg.get("gripper_open_radius_m", 0.018))
+    )
     return BowlFenceSpec(
         bowl_xy=(float(bowl_xy[0]), float(bowl_xy[1])),
         bowl_rim_z_m=float(bowl_rim_z_m),
@@ -170,8 +189,8 @@ def resolve_bowl_fence_spec(
         cam_rim_clearance_m=float(bcfg.get("cam_rim_clearance_m", 0.006)),
         upper_arm_radius_m=float(bcfg.get("upper_arm_radius_m", fcfg.get("upper_arm_radius_m", 0.022))),
         forearm_radius_m=float(bcfg.get("forearm_radius_m", fcfg.get("forearm_radius_m", 0.022))),
-        gripper_closed_radius_m=float(bcfg.get("gripper_closed_radius_m", 0.014)),
-        gripper_open_radius_m=float(bcfg.get("gripper_open_radius_m", 0.018)),
+        gripper_closed_radius_m=grip_closed_r,
+        gripper_open_radius_m=grip_open_r,
         cam_along_m=float(fcfg.get("wrist_camera_along_m", 0.045)),
         cam_up_m=float(fcfg.get("wrist_camera_up_m", 0.035)),
         cam_radius_m=float(bcfg.get("wrist_camera_radius_m", fcfg.get("wrist_camera_radius_m", 0.032))),
@@ -677,12 +696,13 @@ def enforce_cup_fence(
     limits: dict[str, tuple[float, float]] | None = None,
     *,
     bowl_spec: BowlFenceSpec | None = None,
+    allow_bowl_pick_mouth: bool = True,
 ) -> FenceCheckResult:
     """Verify full cosine-interpolated waypoint path against cup (and optional bowl) fences, injecting safe detours."""
     if not waypoints or (spec is None and bowl_spec is None):
         return FenceCheckResult(waypoints=list(waypoints), min_clearance_m=float("inf"), detour_applied=False)
 
-    # Step 1: Pick-site corridor must clear cup strictly and clear bowl inner walls/rim cleanly
+    # Step 1: Pick-site corridor must clear cup strictly and clear bowl (hollow-mouth when picking from bowl, solid keep-out on mat picks)
     for wp in waypoints:
         if wp.label == "PRE_GRASP" or wp.label.startswith(("DESCEND_TO_ITEM", "DESCEND_STEP", "GRASP_", "LIFT_VERTICAL")):
             if spec is not None:
@@ -695,7 +715,7 @@ def enforce_cup_fence(
                         item_too_close=True,
                     )
             if bowl_spec is not None:
-                cb = pose_bowl_fence_clearance(ik, wp.joints_deg, bowl_spec, allow_pick_mouth=True)
+                cb = pose_bowl_fence_clearance(ik, wp.joints_deg, bowl_spec, allow_pick_mouth=allow_bowl_pick_mouth)
                 if cb < 0.0:
                     raise CupFenceViolation(
                         f"Target item sits too close to the bowl wall/rim at {wp.label} (clearance {cb * 1000.0:.1f}mm).",
@@ -754,7 +774,7 @@ def enforce_cup_fence(
 
     for wp in waypoints:
         drop_mode = _is_drop_transition(wp.label, prev_label)
-        bowl_mouth_mode = _is_bowl_pick_transition(wp.label, prev_label)
+        bowl_mouth_mode = allow_bowl_pick_mouth and _is_bowl_pick_transition(wp.label, prev_label)
         c_seg = _segment_clearance(prev_q, wp.joints_deg, drop_mode=drop_mode, bowl_mouth_mode=bowl_mouth_mode)
         if c_seg >= 0.0:
             min_clearance = min(min_clearance, c_seg)

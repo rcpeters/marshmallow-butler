@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import cv2
+import numpy as np
 
 from src.brain.gemini_hydrogen import PickDropAction, norm_box_to_pixels, norm_yx_to_pixel
 from src.skills.calibration import (
@@ -26,6 +27,81 @@ from src.skills.ik_controller import (
     resolve_cup_safe_plan,
 )
 from src.skills.wrist_vision import grip_delta_to_base_xy
+
+
+@dataclass(frozen=True)
+class CupVisualSignature:
+    """Compact LAB color + normalized box-size signature for detecting cup swaps in the same spot."""
+
+    lab_hist: np.ndarray
+    box_w_norm: float
+    box_h_norm: float
+
+
+def extract_cup_visual_signature(
+    frame_bgr: Any,
+    cup_box_yx: list[int] | None,
+    width_px: int,
+    height_px: int,
+) -> CupVisualSignature | None:
+    """Compute an outer-ring LAB histogram (ignoring the cup opening/contents) and normalized box size."""
+    if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 3:
+        return None
+    if cup_box_yx is None or len(cup_box_yx) != 4:
+        return None
+    h_img, w_img = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    if h_img < 20 or w_img < 20:
+        return None
+    ref_w = w_img if width_px <= 0 else min(w_img, int(width_px))
+    ref_h = h_img if height_px <= 0 else min(h_img, int(height_px))
+    ymin, xmin, ymax, xmax = cup_box_yx
+    u0 = max(0, int(math.floor((xmin / 1000.0) * ref_w)))
+    v0 = max(0, int(math.floor((ymin / 1000.0) * ref_h)))
+    u1 = min(w_img, int(math.ceil((xmax / 1000.0) * ref_w)))
+    v1 = min(h_img, int(math.ceil((ymax / 1000.0) * ref_h)))
+    crop_w, crop_h = u1 - u0, v1 - v0
+    if crop_w < 12 or crop_h < 12:
+        return None
+
+    crop_bgr = frame_bgr[v0:v1, u0:u1]
+    crop_lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+    mask = np.full((crop_h, crop_w), 255, dtype=np.uint8)
+    ax_x = max(2, int(round(0.28 * crop_w)))
+    ax_y = max(2, int(round(0.28 * crop_h)))
+    cv2.ellipse(mask, (crop_w // 2, crop_h // 2), (ax_x, ax_y), 0, 0, 360, 0, -1)
+    if int(np.count_nonzero(mask)) < 16:
+        mask[:, :] = 255
+
+    chans = []
+    for ch in range(3):
+        hist = cv2.calcHist([crop_lab], [ch], mask, [16], [0, 256]).astype(np.float32).reshape(-1)
+        chans.append(hist)
+    full_hist = np.concatenate(chans, axis=0)
+    total = float(full_hist.sum())
+    if total <= 1e-6:
+        return None
+    full_hist /= total
+    return CupVisualSignature(
+        lab_hist=full_hist,
+        box_w_norm=max(1e-3, float(xmax - xmin) / 1000.0),
+        box_h_norm=max(1e-3, float(ymax - ymin) / 1000.0),
+    )
+
+
+def cup_visual_changed(
+    prev: CupVisualSignature | None,
+    cur: CupVisualSignature | None,
+    *,
+    hist_thresh: float = 0.35,
+    size_ratio_thresh: float = 0.22,
+) -> bool:
+    """Return True when the cup's outer appearance or size changed significantly (likely a swapped mug)."""
+    if prev is None or cur is None:
+        return False
+    hist_dist = float(cv2.compareHist(prev.lab_hist, cur.lab_hist, cv2.HISTCMP_BHATTACHARYYA))
+    w_diff = abs(prev.box_w_norm - cur.box_w_norm) / max(prev.box_w_norm, cur.box_w_norm, 1e-6)
+    h_diff = abs(prev.box_h_norm - cur.box_h_norm) / max(prev.box_h_norm, cur.box_h_norm, 1e-6)
+    return (hist_dist > hist_thresh) or (w_diff > size_ratio_thresh) or (h_diff > size_ratio_thresh)
 
 
 @dataclass(frozen=True)
@@ -159,6 +235,10 @@ def compute_action_targets(
     calibration: MatCalibration,
     action: PickDropAction,
     mode: str = "toy",
+    *,
+    obstacle_bowl_box: list[int] | None = None,
+    obstacle_bowl_rim_height_mm: int | None = None,
+    measured_cup_radius_m: float | None = None,
 ) -> ResolvedActionTargets:
     """Convert one Gemini PickDropAction into calibrated 3D pose, grip width, and wrist roll."""
     del mode
@@ -218,17 +298,28 @@ def compute_action_targets(
     cup_xyz = (cx_cmd, cy_cmd, cup_rim_z)
 
     fcfg = ws.get("cup_fencing") or {}
-    if is_bowl_pick:
+    fence_bowl_box = action.bowl_box if is_bowl_pick else obstacle_bowl_box
+    fence_bowl_rim_mm = action.bowl_rim_height_mm if is_bowl_pick else obstacle_bowl_rim_height_mm
+    if is_bowl_pick or fence_bowl_box is not None:
+        rim_raw = (
+            bowl_rim_raw
+            if is_bowl_pick
+            else (
+                max(0.020, min(0.160, float(fence_bowl_rim_mm) / 1000.0))
+                if fence_bowl_rim_mm is not None
+                else float(bcfg.get("default_bowl_rim_z_m", 0.080))
+            )
+        )
         r_b_def = float(bcfg.get("default_bowl_radius_m", 0.065))
-        if action.bowl_box is not None:
+        if fence_bowl_box is not None:
             bu0, bv0, bu1, bv1 = norm_box_to_pixels(
-                action.bowl_box, calibration.image_width, calibration.image_height
+                fence_bowl_box, calibration.image_width, calibration.image_height
             )
             bx, by, _ = calibration.pixel_to_base_xyz(
-                0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1), z_target_m=0.5 * bowl_rim_raw
+                0.5 * (bu0 + bu1), 0.5 * (bv0 + bv1), z_target_m=0.5 * rim_raw
             )
             bw_m, bl_m = estimate_box_dimensions_m(
-                calibration, action.bowl_box, z_visual_m=0.5 * bowl_rim_raw
+                calibration, fence_bowl_box, z_visual_m=0.5 * rim_raw
             )
             bowl_r_raw = 0.5 * max(bw_m, bl_m)
         else:
@@ -239,9 +330,13 @@ def compute_action_targets(
             min(float(bcfg.get("max_bowl_radius_m", 0.120)), bowl_r_raw),
         )
         bowl_fence_xy = (bx, by)
-        bowl_margin_xy = float(bcfg.get("bowl_margin_xy_m", 0.002))
+        bowl_margin_xy = (
+            float(bcfg.get("bowl_margin_xy_m", 0.002))
+            if is_bowl_pick
+            else float(bcfg.get("obstacle_margin_xy_m", 0.010))
+        )
         bowl_fence_radius_m = bowl_radius_m + bowl_margin_xy
-        bowl_rim_z_m = bowl_rim_raw + compute_radial_sag_comp_m(bx, by, kin_cfg)
+        bowl_rim_z_m = rim_raw + compute_radial_sag_comp_m(bx, by, kin_cfg)
         transit_z = max(transit_z, bowl_rim_z_m + float(bcfg.get("rim_transit_clearance_m", 0.035)))
     r_def = float(fcfg.get("default_cup_radius_m", 0.050))
     if action.cup_box is not None:
@@ -249,6 +344,8 @@ def compute_action_targets(
         cup_radius_raw = 0.5 * max(cw_m, cl_m)
     else:
         cup_radius_raw = r_def
+    if measured_cup_radius_m is not None:
+        cup_radius_raw = max(cup_radius_raw, float(measured_cup_radius_m))
     cup_radius_m = max(
         float(fcfg.get("min_cup_radius_m", 0.035)),
         min(float(fcfg.get("max_cup_radius_m", 0.085)), cup_radius_raw),
@@ -475,7 +572,6 @@ def annotate_action_overlay(
     if (
         calibration is not None
         and targets is not None
-        and targets.is_bowl_pick
         and targets.bowl_fence_xy is not None
         and targets.bowl_fence_radius_m is not None
         and targets.bowl_rim_z_m is not None

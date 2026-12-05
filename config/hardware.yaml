@@ -86,6 +86,10 @@ workspace:
   item_point_z_m:
     marshmallow: 0.012
   use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
+  cup_side_measure_enabled: true # Slide wrist cam to angled side view for new/moved/swapped cups
+  cup_remeasure_distance_m: 0.045 # Re-measure if cup center moves > 4.5cm from cached position
+  cup_visual_change_threshold: 0.35 # Re-measure if outer-ring LAB hist distance > threshold (mug swap)
+  cup_inspect_min_height_m: 0.145 # Conservative tall-cup clearance height before side measurement
   cup_rim_z_m: 0.078          # Fallback cup rim height above mat (meters)
   transit_z_m: 0.115          # Minimum transit height (auto-raised to cup_rim_z + cup_transit_clearance_m)
   cup_drop_z_m: 0.092         # Fallback drop height (1.4cm above 7.8cm rim center)
@@ -126,6 +130,8 @@ workspace:
     wall_thickness_m: 0.004     # Tight physical wall thickness (4mm) for hollow-mouth entry
     bowl_margin_xy_m: 0.002     # Tight near-dead-on outer rim margin (2mm vs wide cup margin)
     bowl_margin_z_m: 0.004      # Tight rim height margin (4mm) during approach/transit
+    obstacle_margin_xy_m: 0.010 # Keep-out XY margin (10mm) when avoiding bowl on mat picks
+    obstacle_margin_z_m: 0.012  # Keep-out vertical rim margin (12mm) when avoiding bowl on mat picks
     rim_clearance_m: 0.003      # Tight vertical rim clearance (3mm) inside bowl mouth
     cam_rim_clearance_m: 0.006  # Tight dorsal camera rim clearance (6mm)
     rim_hover_clearance_m: 0.025

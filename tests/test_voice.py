@@ -208,7 +208,20 @@ def test_butler_nested_mute_joke_and_missing_item_speech() -> None:
         verify_drops=False,
     )
     assert orch.handle_request("put a marshmallow in the cup") is False
-    mock_gk.speak.assert_called_once_with("I cannot see any marshmallow on the mat right now.")
+    mock_gk.speak.assert_called_once_with(
+        "Oh my, I can't serve any marshmallows right now. Please be a dear and add some "
+        "to the bowl or place a few on the mat away from any cups or bowls."
+    )
+
+    # Missing cup still preserves the cup-missing explanation
+    mock_gk.speak.reset_mock()
+    mock_brain.plan_task.return_value = PlanResponse(
+        feasible=False,
+        spoken_reply="I cannot see a cup on the mat right now.",
+        actions=[],
+    )
+    assert orch.handle_request("put a marshmallow in the cup") is False
+    mock_gk.speak.assert_called_once_with("I cannot see a cup on the mat right now.")
 
 
 def test_ensure_playback_unmuted_only_unmutes_when_off_or_zero(monkeypatch) -> None:
@@ -902,3 +915,126 @@ def test_marshmallow_backup_candidates_lazy_ik_and_three_fail_recapture(monkeypa
     final4 = str(gk4.speak.call_args.args[0]).lower()
     assert "i successfully had 2 drops" in final4
     assert "at least 2 marshmallows" in final4
+
+
+def test_shortfall_replan_calls_gemini_again_and_speaks_retry_message() -> None:
+    """When a full marshmallow plan finishes short of target, robot says 'Oh dear, please let me try again.' and replans once."""
+    from src.brain.gemini_hydrogen import PickDropAction
+    from src.hardware.arm import GripResult
+    from src.skills.calibration import MatCalibration
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.5),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    home = {
+        j: 0.0
+        for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+    }
+    ws = {
+        **_sample_workspace_cfg(),
+        "item_pick_z_m": {"marshmallow": 0.018},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "marshmallow_backup_candidates": 3,
+        "max_consecutive_fails": 3,
+        "bowl_picking": {"fence_enabled": False, "side_measure_enabled": False},
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 0.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+        },
+        "wrist_servo": {"enabled": False, "max_regrab_attempts": 1},
+    }
+    cands = [
+        PickDropAction(
+            item_type="marshmallow",
+            pick_point=[40 + i * 8, 220],
+            pick_box=[32 + i * 8, 212, 48 + i * 8, 228],
+            grasp_p1=[40 + i * 8, 212],
+            grasp_p2=[40 + i * 8, 228],
+            estimated_height_mm=15,
+            cup_point=[200, 100],
+            bowl_box=[20, 180, 120, 260],
+            bowl_rim_height_mm=80,
+            item_center_z_mm=55,
+        )
+        for i in range(6)
+    ]
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=40, peak_current_ma=10.0)
+
+    # 1) "3 marshmallows. please.": Plan 1 gets 2/3 drops -> says retry line -> Plan 2 gets 1 more -> 3 drops total!
+    cams1 = MagicMock()
+    cams1.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams1.encode_jpeg.return_value = b"jpeg"
+    arm1 = MagicMock(home_pose_deg=home)
+    arm1.execute_waypoints.side_effect = [
+        None, held_grip, None,   # plan 1 #1 succeeds (stays out)
+        None, empty_grip,        # plan 1 #2 misses -> continues to #3
+        None, held_grip, None,   # plan 1 #3 succeeds -> RETURN_HOME -> 2/3 drops
+        None, held_grip, None,   # plan 2 #1 succeeds -> RETURN_HOME -> stops at 1/1 remaining (even with backups!)
+    ]
+    brain1 = MagicMock()
+    brain1.plan_task.side_effect = [
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=cands[:3]),
+        PlanResponse(feasible=True, spoken_reply="Got it!", actions=cands[3:6]),
+    ]
+    gk1 = MagicMock()
+    gk1.generate_item_joke.return_value = "Toasty!"
+    orch1 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 1}},
+        calibration=cal,
+        brain=brain1,
+        cameras=cams1,
+        arm=arm1,
+        gatekeeper=gk1,
+    )
+    assert orch1.handle_request("3 marshmallows. please.", pre_speak="Right away!") is True
+    assert orch1.last_request_marshmallow_drops == 3
+    assert brain1.plan_task.call_count == 2
+    assert "put 1 marshmallow in the cup" in brain1.plan_task.call_args_list[1].args[1]
+    assert gk1.generate_item_joke.call_count == 1  # No duplicate joke on second plan
+    spoken1 = [str(c.args[0]).lower() for c in gk1.speak.call_args_list]
+    assert "oh dear, please let me try again." in spoken1
+    assert "all done! i successfully had 3 drops — that was at least 3 marshmallows." in spoken1[-1]
+
+    # 2) Replan returns feasible=False after 2/3 drops -> still spoke retry message & finishes cleanly reporting 2 drops
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams2.encode_jpeg.return_value = b"jpeg"
+    arm2 = MagicMock(home_pose_deg=home)
+    arm2.execute_waypoints.side_effect = [
+        None, held_grip, None,
+        None, empty_grip,
+        None, held_grip, None,
+    ]
+    brain2 = MagicMock()
+    brain2.plan_task.side_effect = [
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=cands[:3]),
+        PlanResponse(feasible=False, spoken_reply="No more left!", actions=[]),
+    ]
+    gk2 = MagicMock()
+    gk2.generate_item_joke.return_value = "Sweet!"
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"verify_drops": False, "max_retries": 1}},
+        calibration=cal,
+        brain=brain2,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=gk2,
+    )
+    assert orch2.handle_request("3 marshmallows. please.") is True
+    assert orch2.last_request_marshmallow_drops == 2
+    assert brain2.plan_task.call_count == 2
+    spoken2 = [str(c.args[0]).lower() for c in gk2.speak.call_args_list]
+    assert "oh dear, please let me try again." in spoken2
+    assert "i successfully had 2 drops — that was at least 2 marshmallows." in spoken2[-1]

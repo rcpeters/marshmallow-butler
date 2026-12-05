@@ -961,6 +961,7 @@ def resolve_cup_safe_plan(
     bowl_rim_z_m: float | None = None,
     bowl_radius_m: float | None = None,
     bowl_fence_xy: tuple[float, float] | None = None,
+    is_bowl_pick: bool | None = None,
     enforce_fence: bool = True,
 ) -> SafePickDropPlan:
     """Resolve collision-safe waypoints, using auto-pitch fallback (or steep bowl rescue) when top-down reach runs out."""
@@ -975,10 +976,8 @@ def resolve_cup_safe_plan(
         )
 
     bowl_cfg = workspace_cfg.get("bowl_picking") or {}
-    is_bowl_pick = bowl_rim_z_m is not None
-    if is_bowl_pick:
-        assert bowl_rim_z_m is not None
-        rim_hover_clear = float(bowl_cfg.get("rim_hover_clearance_m", 0.025))
+    effective_is_bowl_pick = (bowl_rim_z_m is not None) if is_bowl_pick is None else bool(is_bowl_pick)
+    if bowl_rim_z_m is not None:
         rim_transit_clear = float(bowl_cfg.get("rim_transit_clearance_m", 0.035))
         transit_z = max(transit_z, float(bowl_rim_z_m) + rim_transit_clear)
 
@@ -992,21 +991,21 @@ def resolve_cup_safe_plan(
     strict_two_angle = pitched_enabled and fallback_pitch is not None
     z_step_m = float(pitched_cfg.get("z_step_m", 0.008 if strict_two_angle else 0.0))
     limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
-    top_limits = limits if (pitched_enabled or is_bowl_pick) else None
+    top_limits = limits if (pitched_enabled or effective_is_bowl_pick) else None
 
     # 1. Try top-down (-90 deg) pick first
     pick_pitch_deg = -90.0
     effective_roll = wrist_roll_deg
     z_hover = (
         max(pz + pre_offset, float(bowl_rim_z_m) + float(bowl_cfg.get("rim_hover_clearance_m", 0.025)))
-        if is_bowl_pick
+        if effective_is_bowl_pick and bowl_rim_z_m is not None
         else pz + pre_offset
     )
 
     pre_grasp = _try_solve_ik_within_limits(
         ik, (px, py, z_hover), open_pct, wrist_roll_deg, -90.0, top_limits
     )
-    if pre_grasp is None and not strict_two_angle and not is_bowl_pick:
+    if pre_grasp is None and not strict_two_angle and not effective_is_bowl_pick:
         r_pick_off = math.hypot(px, py) - ik.shoulder_offset_x_m
         span = ik.upper_arm_m + ik.forearm_m - 0.002
         if abs(r_pick_off) < span:
@@ -1042,7 +1041,7 @@ def resolve_cup_safe_plan(
 
     pick_stage: list[Waypoint] | None = None
     if pre_grasp is not None and descend_wps is not None and grasp is not None:
-        if strict_two_angle or is_bowl_pick:
+        if strict_two_angle or effective_is_bowl_pick:
             lift_clear = _try_solve_ik_within_limits(
                 ik, (px, py, transit_z), close_pct, wrist_roll_deg, -90.0, top_limits
             )
@@ -1051,7 +1050,7 @@ def resolve_cup_safe_plan(
                     z_hover,
                     cup_rim_z + 0.022,
                     (float(bowl_rim_z_m) + float(bowl_cfg.get("rim_hover_clearance_m", 0.025)))
-                    if is_bowl_pick
+                    if effective_is_bowl_pick and bowl_rim_z_m is not None
                     else 0.0,
                 )
                 if min_safe_lift <= max(0.105, z_hover + 0.005):
@@ -1139,7 +1138,7 @@ def resolve_cup_safe_plan(
 
     # 2. Auto-fallback: steep bowl rescue (-85..-55 deg) for tall bowls, or pitched (-20 deg) for flat mat
     if pick_stage is None:
-        if is_bowl_pick:
+        if effective_is_bowl_pick:
             assert bowl_rim_z_m is not None
             steep_res = _bowl_steep_pick_waypoints(
                 ik,
@@ -1211,9 +1210,18 @@ def resolve_cup_safe_plan(
             bowl_rim_z_m,
             workspace_cfg,
             bowl_radius_m=bowl_radius_m,
+            as_obstacle=not effective_is_bowl_pick,
         )
         if spec is not None or bowl_spec is not None:
-            fres = enforce_cup_fence(ik, full_wps, home_pose_deg, spec, limits, bowl_spec=bowl_spec)
+            fres = enforce_cup_fence(
+                ik,
+                full_wps,
+                home_pose_deg,
+                spec,
+                limits,
+                bowl_spec=bowl_spec,
+                allow_bowl_pick_mouth=effective_is_bowl_pick,
+            )
             full_wps = fres.waypoints
             detour_applied = fres.detour_applied
             min_clearance = fres.min_clearance_m
@@ -1236,12 +1244,13 @@ def solve_bowl_view_waypoints(
     home_pose_deg: dict[str, float],
     workspace_cfg: dict[str, Any],
     *,
+    from_joints_deg: dict[str, float] | None = None,
     joint_limits_deg: dict[str, tuple[float, float]] | None = None,
     cup_xy: tuple[float, float] | None = None,
     cup_rim_z_m: float | None = None,
     cup_radius_m: float | None = None,
 ) -> tuple[list[Waypoint], float] | None:
-    """Solve a fence-safe angled standoff path (`HOME -> BOWL_INSPECT`) for wrist-camera bowl measurement.
+    """Solve a fence-safe angled standoff path (`BOWL_INSPECT`) for wrist-camera bowl measurement.
 
     Returns `(waypoints, camera_z_m)` or `None` if no collision-free vantage point is reachable.
     """
@@ -1251,6 +1260,7 @@ def solve_bowl_view_waypoints(
         return None
     ux, uy = bx / r_bowl, by / r_bowl
     limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    start_pose = from_joints_deg if from_joints_deg is not None else home_pose_deg
 
     from src.skills.cup_fence import (
         CupFenceViolation,
@@ -1299,7 +1309,101 @@ def solve_bowl_view_waypoints(
                 if cup_spec is not None or bowl_spec is not None:
                     try:
                         fres = enforce_cup_fence(
-                            ik, wps, home_pose_deg, cup_spec, limits, bowl_spec=bowl_spec
+                            ik, wps, start_pose, cup_spec, limits, bowl_spec=bowl_spec
+                        )
+                        wps = fres.waypoints
+                    except CupFenceViolation:
+                        continue
+                cam_z = ik.solve_link_geometry(q_view).camera[2]
+                return wps, float(cam_z)
+    return None
+
+
+def solve_cup_view_waypoints(
+    ik: SO101Kinematics,
+    cup_xy: tuple[float, float],
+    cup_radius_m: float,
+    est_cup_rim_z_m: float,
+    home_pose_deg: dict[str, float],
+    workspace_cfg: dict[str, Any],
+    *,
+    from_joints_deg: dict[str, float] | None = None,
+    joint_limits_deg: dict[str, tuple[float, float]] | None = None,
+    bowl_xy: tuple[float, float] | None = None,
+    bowl_rim_z_m: float | None = None,
+    bowl_radius_m: float | None = None,
+) -> tuple[list[Waypoint], float] | None:
+    """Solve a fence-safe angled standoff path (`CUP_INSPECT`) for wrist-camera cup height measurement.
+
+    Uses a conservative tall-cup safety height (`cup_inspect_min_height_m`) on approach so an unmeasured
+    tall mug/tumbler cannot be clipped before it is measured.
+    """
+    cx, cy = float(cup_xy[0]), float(cup_xy[1])
+    r_cup = math.hypot(cx, cy)
+    if r_cup <= 1e-6:
+        return None
+    ux, uy = cx / r_cup, cy / r_cup
+    limits = joint_limits_deg if joint_limits_deg is not None else DEFAULT_JOINT_LIMITS_DEG
+    start_pose = from_joints_deg if from_joints_deg is not None else home_pose_deg
+
+    from src.skills.cup_fence import (
+        CupFenceViolation,
+        enforce_cup_fence,
+        resolve_bowl_fence_spec,
+        resolve_cup_fence_spec,
+    )
+
+    safe_cup_rim_z = max(float(est_cup_rim_z_m), float(workspace_cfg.get("cup_inspect_min_height_m", 0.145)))
+    cup_spec = resolve_cup_fence_spec(
+        (cx, cy), safe_cup_rim_z, workspace_cfg, cup_radius_m=cup_radius_m
+    )
+    bowl_spec = (
+        resolve_bowl_fence_spec(
+            bowl_xy, float(bowl_rim_z_m), workspace_cfg, bowl_radius_m=bowl_radius_m, as_obstacle=True
+        )
+        if bowl_xy is not None and bowl_rim_z_m is not None
+        else None
+    )
+
+    z_cands = (
+        max(0.125, float(est_cup_rim_z_m) + 0.035),
+        max(0.105, float(est_cup_rim_z_m) + 0.015),
+        max(0.175, safe_cup_rim_z + 0.030),
+        max(0.200, safe_cup_rim_z + 0.055),
+    )
+    pitch_cands = (-20.0, -30.0, -40.0, -50.0, -60.0, -15.0)
+
+    for pitch in pitch_cands:
+        p_rad = math.radians(pitch)
+        r_min_pitch = max(ik.r_min, ik.shoulder_offset_x_m + ik.wrist_to_tip_m * math.cos(p_rad) + 0.022)
+        r_cands: list[float] = []
+        for r_raw in (
+            r_cup - cup_radius_m - 0.045,
+            r_cup - cup_radius_m - 0.025,
+            r_cup - cup_radius_m * 0.5,
+            r_min_pitch,
+        ):
+            r_clamped = max(r_min_pitch, min(ik.r_max, r_raw))
+            if not any(abs(r_clamped - prev) < 0.004 for prev in r_cands):
+                r_cands.append(r_clamped)
+        for z_try in z_cands:
+            for r_try in r_cands:
+                q_view = _try_solve_ik_within_limits(
+                    ik, (ux * r_try, uy * r_try, z_try), 0.0, 0.0, pitch, limits, min_wrist_z_m=0.055
+                )
+                if q_view is None:
+                    continue
+                wps = [Waypoint("CUP_INSPECT", q_view, duration_s=1.1)]
+                if cup_spec is not None or bowl_spec is not None:
+                    try:
+                        fres = enforce_cup_fence(
+                            ik,
+                            wps,
+                            start_pose,
+                            cup_spec,
+                            limits,
+                            bowl_spec=bowl_spec,
+                            allow_bowl_pick_mouth=False,
                         )
                         wps = fres.waypoints
                     except CupFenceViolation:
@@ -1651,6 +1755,7 @@ def build_cup_safe_waypoints(
     bowl_rim_z_m: float | None = None,
     bowl_radius_m: float | None = None,
     bowl_fence_xy: tuple[float, float] | None = None,
+    is_bowl_pick: bool | None = None,
     enforce_fence: bool = True,
 ) -> list[Waypoint]:
     """Build a collision-safe pick-and-drop sequence that clears the cup (and optional bowl) rims."""
@@ -1670,5 +1775,6 @@ def build_cup_safe_waypoints(
         bowl_rim_z_m=bowl_rim_z_m,
         bowl_radius_m=bowl_radius_m,
         bowl_fence_xy=bowl_fence_xy,
+        is_bowl_pick=is_bowl_pick,
         enforce_fence=enforce_fence,
     ).waypoints
