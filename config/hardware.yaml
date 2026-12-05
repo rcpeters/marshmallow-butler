@@ -139,8 +139,6 @@ workspace:
     pocket_check_clear_margin_m: 0.030  # Keep POCKET_CHECK >= 3cm outside bowl & cup rims over the mat
     tip_below_center_m: 0.012   # Target z_pick = item_center_z - 12mm so recessed TPU pocket (12mm above tips) centers on item
     min_bowl_pick_z_m: 0.006    # Floor guard 6mm above mat (~2mm above typical bowl base)
-    miss_step_down_m: 0.005     # Adaptive -5mm depth trim per consecutive bowl air-pinch miss
-    max_miss_trim_m: 0.020      # Cap cumulative adaptive bowl depth trim at 20mm (floored by min_bowl_pick_z_m)
     min_pitch_deg: -55.0        # Steep pitch rescue limit (refuse flat -20 deg to avoid hitting bowl walls)
     open_jaw_width_m: 0.030     # 3.0cm bowl opening (~21%) so jaws clear neighboring treats & bowl walls
     gripper_closed_radius_m: 0.014

@@ -1351,24 +1351,17 @@ class DrinkAssistantOrchestrator:
 
         p20 = scfg.get("pitched_20")
         has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-        run_nudge = wrist_enabled and (not t.is_bowl_pick) and ((t.pick_pitch_deg <= -89.9) or has_pitched_servo)
+        run_nudge = wrist_enabled and ((t.pick_pitch_deg <= -89.9) or (has_pitched_servo and not t.is_bowl_pick))
         self.arm.execute_waypoints(exec_to_pre, contact_cfg=action_contact)
         if run_nudge:
             t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
         else:
             if wrist_enabled:
-                if t.is_bowl_pick:
-                    logger.info(
-                        "Bowl pick (pitch=%.1fdeg, rim=%.3fm): skipping wrist XY centering nudge; checking pocket clear of bowl/cup.",
-                        t.pick_pitch_deg,
-                        t.bowl_rim_z_m or 0.0,
-                    )
-                else:
-                    logger.info(
-                        "Pitched far pick (pitch=%.1fdeg, cup=%.1fdeg): pitched_20 wrist servo disabled; checking pocket at upright LIFT_CLEAR.",
-                        t.pick_pitch_deg,
-                        t.cup_pitch_deg,
-                    )
+                logger.info(
+                    "Pitched pick (pitch=%.1fdeg, cup=%.1fdeg): skipping wrist XY centering nudge; checking pocket at LIFT_CLEAR.",
+                    t.pick_pitch_deg,
+                    t.cup_pitch_deg,
+                )
             t_cur, rebuilt, open_frame = t, waypoints, None
 
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
@@ -1382,7 +1375,7 @@ class DrinkAssistantOrchestrator:
 
         reacquired = False
         held = True
-        if (use_wrist_pocket or use_tactile) and (t_cur.is_bowl_pick or max_regrabs > 0):
+        if (use_wrist_pocket or use_tactile) and (skip_empty_retry or max_regrabs > 0 or t_cur.is_bowl_pick):
             held, fill_ratio = self._check_pick_held(
                 grip_res,
                 open_frame,
@@ -1414,20 +1407,18 @@ class DrinkAssistantOrchestrator:
                             grip_dbg = self._format_grip_debug(grip_res)
                         if fill_ratio is not None:
                             logger.warning(
-                                "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); %s.",
+                                "Grip check: jaws appear empty (fill=%.2f, %s, retry %d/%d); re-acquiring target.",
                                 fill_ratio,
                                 grip_dbg,
                                 attempt + 1,
                                 max_regrabs,
-                                "moving to next pick" if t_cur.is_bowl_pick else "re-acquiring target",
                             )
                         else:
                             logger.warning(
-                                "Post-lift torque check: jaws appear empty (%s, retry %d/%d); %s.",
+                                "Post-lift torque check: jaws appear empty (%s, retry %d/%d); re-acquiring target.",
                                 grip_dbg,
                                 attempt + 1,
                                 max_regrabs,
-                                "moving to next pick" if t_cur.is_bowl_pick else "re-acquiring target",
                             )
                         reacq = self._reacquire_action_from_overhead(action, request_text=request_text)
                         if reacq is not None:
@@ -1445,7 +1436,7 @@ class DrinkAssistantOrchestrator:
                             use_tactile = bool(action_contact and action_contact.get("enabled", False))
                             p20 = scfg.get("pitched_20")
                             has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-                            run_nudge = wrist_enabled and (not t_cur.is_bowl_pick) and ((t_cur.pick_pitch_deg <= -89.9) or has_pitched_servo)
+                            run_nudge = wrist_enabled and ((t_cur.pick_pitch_deg <= -89.9) or (has_pitched_servo and not t_cur.is_bowl_pick))
                             to_pre, _, _ = self._split_action_waypoints(rebuilt)
                             self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
                             if run_nudge:
@@ -1458,9 +1449,6 @@ class DrinkAssistantOrchestrator:
                                 else None
                             )
                             continue
-
-                        if t_cur.is_bowl_pick:
-                            break
 
                         pre_wp = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
                         if pre_wp is None:
@@ -1641,35 +1629,6 @@ class DrinkAssistantOrchestrator:
         except (CupFenceViolation, ValueError) as exc:
             logger.debug("Lazy backup candidate %s skipped (%s).", action.pick_point, exc)
             return None
-
-    def _apply_bowl_depth_trim(
-        self,
-        action: PickDropAction,
-        trim_mm: int,
-        *,
-        fallback_center_m: float | None = None,
-    ) -> PickDropAction:
-        """Lower a bowl action's target center height after air-pinch misses (floored cleanly at >= 8mm)."""
-        if trim_mm <= 0 or (action.bowl_box is None and action.bowl_rim_height_mm is None):
-            return action
-        if action.item_center_z_mm is not None:
-            base_mm = int(action.item_center_z_mm)
-        elif fallback_center_m is not None:
-            base_mm = int(round(fallback_center_m * 1000.0))
-        elif action.bowl_rim_height_mm is not None:
-            base_mm = max(12, int(round(float(action.bowl_rim_height_mm) * 0.55)))
-        else:
-            return action
-        new_center_mm = max(8, base_mm - trim_mm)
-        if new_center_mm >= base_mm:
-            return action
-        logger.info(
-            "Applying -%dmm bowl miss depth trim: item_center_z_mm %dmm -> %dmm.",
-            trim_mm,
-            base_mm,
-            new_center_mm,
-        )
-        return action.model_copy(update={"item_center_z_mm": new_center_mm})
 
     def _recapture_plan_from_overhead(
         self,
@@ -2010,10 +1969,6 @@ class DrinkAssistantOrchestrator:
         m_dropped = 0
         non_m_dropped = 0
         consec_fails = 0
-        bcfg = ws.get("bowl_picking") or {}
-        bowl_step_mm = max(0, int(round(float(bcfg.get("miss_step_down_m", 0.005)) * 1000.0)))
-        bowl_max_trim_mm = max(0, int(round(float(bcfg.get("max_miss_trim_m", 0.020)) * 1000.0)))
-        bowl_trim_mm = 0
         fresh_recaptures = 0
         had_blocking_failure = False
         total_initial_primary = len(planned_trajectories)
@@ -2025,22 +1980,8 @@ class DrinkAssistantOrchestrator:
             while primary_queue or (m_dropped < eff_target_m and backup_queue):
                 if primary_queue:
                     action, t, waypoints = primary_queue.pop(0)
-                    if t.is_bowl_pick and bowl_trim_mm > 0:
-                        trimmed_act = self._apply_bowl_depth_trim(
-                            action, bowl_trim_mm, fallback_center_m=t.item_center_z_m
-                        )
-                        if trimmed_act is not action:
-                            retuned = self._resolve_backup_candidate(
-                                trimmed_act,
-                                ws,
-                                joint_limits,
-                                obstacle_bowl_box=self._active_obstacle_bowl[0],
-                                obstacle_bowl_rim_height_mm=self._active_obstacle_bowl[1],
-                            )
-                            if retuned is not None:
-                                action, t, waypoints = retuned
                 else:
-                    cand_bak = self._apply_bowl_depth_trim(backup_queue.pop(0), bowl_trim_mm)
+                    cand_bak = backup_queue.pop(0)
                     resolved_bak = self._resolve_backup_candidate(
                         cand_bak,
                         ws,
@@ -2108,8 +2049,6 @@ class DrinkAssistantOrchestrator:
                 cur_pose = end_pose
                 if ok:
                     consec_fails = 0
-                    if t.is_bowl_pick:
-                        bowl_trim_mm = 0
                     if action.item_type == "marshmallow":
                         m_dropped += 1
                     else:
@@ -2121,8 +2060,6 @@ class DrinkAssistantOrchestrator:
                     continue
 
                 consec_fails += 1
-                if t.is_bowl_pick and bowl_step_mm > 0:
-                    bowl_trim_mm = min(bowl_max_trim_mm, bowl_trim_mm + bowl_step_mm)
                 if consec_fails >= max_consec_fails:
                     if cur_pose is not None:
                         self.arm.move_home()

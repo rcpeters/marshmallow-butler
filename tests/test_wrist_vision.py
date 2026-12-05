@@ -794,8 +794,8 @@ def test_check_startup_lens_covers_polls_speaks_and_skips(monkeypatch) -> None:
     assert check_startup_lens_covers(cfg_no_wrist, cams3, sleep_fn=_raise_kbi) is False
 
 
-def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_path) -> None:
-    """Bowl picks skip PRE_GRASP wrist XY centering nudges while still verifying pocket at LIFT_CLEAR."""
+def test_orchestrator_bowl_pick_runs_wrist_nudge_on_90_deg_and_keeps_pocket_check(tmp_path) -> None:
+    """Top-down (-90 deg) bowl picks run fence-guarded PRE_GRASP wrist centering nudges and POCKET_CHECK."""
     cfg_ws = _sample_wrist_cfg(enabled=True)
     cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
     kin = {
@@ -849,9 +849,11 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
         image_height=1000,
         reprojection_error_m=0.0,
     )
+    off_center = _synth_wrist_frame(blob_uv=(328, 160), blob_bgr=(252, 252, 252))
+    centered = _synth_wrist_frame(blob_uv=(320, 160), blob_bgr=(252, 252, 252))
     held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
     cams = MagicMock()
-    cams.capture_wrist.return_value = held
+    cams.capture_wrist.side_effect = [off_center, centered, held]
     arm = MagicMock()
     arm.home_pose_deg = {
         "shoulder_pan": -5.4,
@@ -887,15 +889,16 @@ def test_orchestrator_bowl_pick_skips_wrist_nudge_and_keeps_pocket_check(tmp_pat
                 cup_point=[220, 140],
                 cup_height_mm=78,
                 bowl_box=[5, 115, 135, 245],
-                bowl_rim_height_mm=85,
-                item_center_z_mm=60,
+                bowl_rim_height_mm=50,
+                item_center_z_mm=22,
             )
         ],
     )
     assert orch._execute_plan(plan, frame=None, request_text="marshmallow from bowl") is True
-    # Only 1 wrist capture (LIFT_CLEAR pocket check), zero PRE_GRASP wrist centering nudges
-    assert cams.capture_wrist.call_count == 1
-    assert not (tmp_path / "wrist_servo_debug.jpg").exists()
+    # 2 PRE_GRASP wrist centering captures (1 nudge + confirm) + 1 POCKET_CHECK capture
+    assert cams.capture_wrist.call_count == 3
+    assert arm.move_to_joints.call_count == 1
+    assert (tmp_path / "wrist_servo_debug.jpg").exists()
     assert (tmp_path / "wrist_pocket_debug.jpg").exists()
 
 
@@ -1195,7 +1198,7 @@ def test_bowl_pick_unguarded_descent_and_empty_lift_moves_to_next_pick(tmp_path)
     assert executed_labels1.count("RETURN_HOME") == 1
     assert executed_labels1[-1] == "RETURN_HOME"
     assert not any("couldn't get a clean grip" in str(c.args[0]).lower() for c in gk1.speak.call_args_list)
-    # Adaptive -5mm bowl miss step-down: a2 grasps 5mm deeper after a1's air-pinch miss
+    # Same miss recovery & depth policy as mat picks: a2 uses planned Z without bowl-only -5mm trim
     from src.skills.ik_controller import SO101Kinematics
 
     ik_check = SO101Kinematics(kin)
@@ -1208,7 +1211,7 @@ def test_bowl_pick_unguarded_descent_and_empty_lift_moves_to_next_pick(tmp_path)
     assert len(grasp_wps) == 2
     z_a1 = ik_check.solve_fk(grasp_wps[0].joints_deg)[2]
     z_a2 = ik_check.solve_fk(grasp_wps[1].joints_deg)[2]
-    assert (z_a1 - z_a2) == pytest.approx(0.005, abs=0.0015)
+    assert z_a1 == pytest.approx(z_a2, abs=0.0015)
 
     # Scenario 2: Single bowl pick empty at LIFT_CLEAR with max_regrab_attempts=1 -> re-acquires next pick from overhead (never guards/probes same spot)
     cams2 = MagicMock()
