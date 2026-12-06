@@ -41,9 +41,9 @@ Request: `"Bye Marshmallows please."` (5/5 bowl drops succeeded; cold cache for 
 
 ## Ranked Speedup Tasks (Focus: Time to First Pick)
 
-- [ ] **#1 — Replace the fixed `10 s` ASR `/flush` timer with local VAD-triggered flush** *(est. `3–9 s` saved per spoken request)*
+- [x] **#1 — Replace the fixed `10 s` ASR `/flush` timer with local VAD-triggered flush** *(est. `3–9 s` saved per spoken request)*
   - **Where:** `WhisperASRClient._run_session` ([src/voice/audio_pipeline.py](src/voice/audio_pipeline.py))
-  - **Change:** Track short-term RMS energy in `_mic_reader`; once unmuted speech is detected and followed by `~0.6–0.8 s` of silence, trigger `_flush_session(session_id)` immediately (and skip periodic flushes while muted).
+  - **Change:** Track short-term RMS energy in `_mic_reader`; once unmuted speech is detected and followed by `~1.0 s` of silence, trigger `_flush_session(session_id)` immediately (and skip periodic flushes while muted).
 
 - [ ] **#2 — Speak `"One moment, I'm measuring..."` asynchronously during inspection** *(est. `~5.4 s` saved on cold-cache first request)*
   - **Where:** `DrinkAssistantOrchestrator._maybe_measure_cup_and_bowl` ([src/main.py](src/main.py))

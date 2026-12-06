@@ -291,6 +291,8 @@ voice:
   asr_model: "${ASR_MODEL:-whisper-small-quantized}"
   asr_language: "${ASR_LANGUAGE:-en}"
   asr_vad_ms: 450
+  asr_flush_silence_s: 1.0    # Wait 1.0s of quiet after local speech before flushing ASR
+  asr_min_speech_rms: 250.0   # Minimum 16-bit PCM RMS threshold to count a chunk as speech
   tts_api_url: "${TTS_API_URL:-http://kokoro-tts:9100/speak}"
   tts_voice: "${TTS_VOICE:-bm_george}"
   tts_speed: 1.08

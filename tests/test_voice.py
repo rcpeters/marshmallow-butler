@@ -1284,3 +1284,70 @@ def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) ->
     assert len(seen_targets2) == 2
     assert seen_targets2[0] == ([20, 200], pytest.approx(-90.0))
     assert seen_targets2[1] == ([20, 165], pytest.approx(-90.0))
+
+
+def test_speech_end_flush_tracker_waits_for_silence_and_ignores_muted_or_noise() -> None:
+    from src.voice.audio_pipeline import SpeechEndFlushTracker, pcm16_rms
+
+    def _chunk(amp: int, n_samples: int = 1600) -> bytes:
+        return np.full(n_samples, amp, dtype="<i2").tobytes()
+
+    noise = _chunk(40)
+    loud = _chunk(1200)
+    assert pcm16_rms(b"") == 0.0
+    assert pcm16_rms(loud) == pytest.approx(1200.0)
+
+    tracker = SpeechEndFlushTracker(silence_s=1.0, min_speech_rms=250.0, max_speech_s=3.0)
+
+    # 1) Ambient noise never triggers flush
+    for _ in range(15):
+        assert tracker.observe_chunk(noise) is False
+
+    # 2) Single 100ms loud click (< 2 chunks) followed by silence never triggers flush
+    assert tracker.observe_chunk(loud) is False
+    for _ in range(15):
+        assert tracker.observe_chunk(noise) is False
+
+    # 3) Speech (3 chunks) -> 0.9s silence does NOT flush -> 1.0s silence flushes
+    for _ in range(3):
+        assert tracker.observe_chunk(loud) is False
+    for _ in range(9):
+        assert tracker.observe_chunk(noise) is False
+    assert tracker.observe_chunk(noise) is True
+
+    # 4) Mid-sentence 0.6s pause + resumed speech resets silence timer, then flushes 1.0s after 2nd phrase
+    for _ in range(2):
+        assert tracker.observe_chunk(loud) is False
+    for _ in range(6):
+        assert tracker.observe_chunk(noise) is False
+    assert tracker.observe_chunk(loud) is False  # Resumes speech -> resets silence_s
+    for _ in range(9):
+        assert tracker.observe_chunk(noise) is False
+    assert tracker.observe_chunk(noise) is True
+
+    # 5) Muted audio suppresses & resets pending flush; reset() cancels pending flush on server done
+    for _ in range(2):
+        assert tracker.observe_chunk(loud) is False
+    for _ in range(5):
+        assert tracker.observe_chunk(noise) is False
+    assert tracker.observe_chunk(loud, muted=True) is False
+    for _ in range(12):
+        assert tracker.observe_chunk(noise) is False  # Had been reset by muted=True
+
+    # 6) Server speech marker triggers flush after 1.0s quiet even on soft audio
+    tracker.mark_server_speech()
+    for _ in range(9):
+        assert tracker.observe_chunk(noise) is False
+    assert tracker.observe_chunk(noise) is True
+
+    # reset() clears pending state before silence finishes
+    tracker.mark_server_speech()
+    for _ in range(5):
+        assert tracker.observe_chunk(noise) is False
+    tracker.reset()
+    for _ in range(12):
+        assert tracker.observe_chunk(noise) is False
+
+    # 7) max_speech_s safety cap flushes continuous loud audio
+    flushed = any(tracker.observe_chunk(loud) for _ in range(32))
+    assert flushed is True

@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Iterator
 
 import httpx
+import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
@@ -85,6 +86,102 @@ def parse_asr_ws_event(raw_message: str | dict[str, Any], expected_session_id: s
     if evt_type == "error":
         return ("error", str(data.get("message") or data.get("error") or data))
     return None
+
+
+def pcm16_rms(pcm_bytes: bytes) -> float:
+    """Compute RMS amplitude (0..32768) for little-endian 16-bit PCM audio."""
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if usable < 2:
+        return 0.0
+    samples = np.frombuffer(pcm_bytes[:usable], dtype="<i2").astype(np.float32)
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+class SpeechEndFlushTracker:
+    """Detect local speech activity followed by `silence_s` quietness to flush ASR promptly."""
+
+    def __init__(
+        self,
+        *,
+        silence_s: float = 1.0,
+        min_speech_rms: float = 250.0,
+        speech_ratio: float = 2.4,
+        min_speech_chunks: int = 2,
+        max_speech_s: float = 12.0,
+    ) -> None:
+        self.silence_s = max(0.3, float(silence_s))
+        self.min_speech_rms = max(20.0, float(min_speech_rms))
+        self.speech_ratio = max(1.2, float(speech_ratio))
+        self.min_speech_chunks = max(1, int(min_speech_chunks))
+        self.max_speech_s = max(self.silence_s + 0.5, float(max_speech_s))
+        self._lock = threading.Lock()
+        self._noise_floor_rms: float | None = None
+        self._speech_chunks = 0
+        self._speech_active = False
+        self._silence_elapsed_s = 0.0
+        self._active_elapsed_s = 0.0
+
+    def reset(self) -> None:
+        """Reset active utterance tracking while preserving learned background noise floor."""
+        with self._lock:
+            self._speech_chunks = 0
+            self._speech_active = False
+            self._silence_elapsed_s = 0.0
+            self._active_elapsed_s = 0.0
+
+    def mark_server_speech(self) -> None:
+        """Mark utterance active when server-side ASR reports speech start or partial text."""
+        with self._lock:
+            self._speech_active = True
+            self._silence_elapsed_s = 0.0
+
+    def observe_chunk(self, pcm_bytes: bytes, *, chunk_dur_s: float = 0.1, muted: bool = False) -> bool:
+        """Observe one PCM chunk; return True when utterance ended cleanly and ASR should flush."""
+        with self._lock:
+            if muted:
+                self._speech_chunks = 0
+                self._speech_active = False
+                self._silence_elapsed_s = 0.0
+                self._active_elapsed_s = 0.0
+                return False
+
+            rms = pcm16_rms(pcm_bytes)
+            if self._noise_floor_rms is None:
+                if rms > 0.0:
+                    self._noise_floor_rms = rms
+            elif not self._speech_active and rms < max(self.min_speech_rms, self._noise_floor_rms * self.speech_ratio):
+                self._noise_floor_rms = 0.95 * self._noise_floor_rms + 0.05 * rms
+
+            start_thresh = max(self.min_speech_rms, (self._noise_floor_rms or 0.0) * self.speech_ratio)
+            hold_thresh = start_thresh * 0.75
+
+            if not self._speech_active:
+                if rms >= start_thresh:
+                    self._speech_chunks += 1
+                    if self._speech_chunks >= self.min_speech_chunks:
+                        self._speech_active = True
+                        self._silence_elapsed_s = 0.0
+                        self._active_elapsed_s = self._speech_chunks * chunk_dur_s
+                else:
+                    self._speech_chunks = 0
+                return False
+
+            self._active_elapsed_s += chunk_dur_s
+            if rms >= hold_thresh:
+                self._silence_elapsed_s = 0.0
+            else:
+                self._silence_elapsed_s += chunk_dur_s
+
+            if (
+                self._silence_elapsed_s >= self.silence_s - 1e-6
+                or self._active_elapsed_s >= self.max_speech_s - 1e-6
+            ):
+                self._speech_chunks = 0
+                self._speech_active = False
+                self._silence_elapsed_s = 0.0
+                self._active_elapsed_s = 0.0
+                return True
+            return False
 
 
 class AlsaMicCapture:
@@ -163,6 +260,9 @@ class WhisperASRClient:
         self.model = str(voice_cfg.get("asr_model", "whisper-small-quantized"))
         self.language = str(voice_cfg.get("asr_language", "")).strip() or None
         self.vad_ms = int(voice_cfg.get("asr_vad_ms", 700))
+        self.flush_silence_s = max(0.3, float(voice_cfg.get("asr_flush_silence_s", 1.0)))
+        self.min_speech_rms = max(20.0, float(voice_cfg.get("asr_min_speech_rms", 250.0)))
+        self.flush_max_speech_s = max(3.0, float(voice_cfg.get("asr_flush_max_speech_s", 12.0)))
         self.capture_device = str(voice_cfg.get("capture_device", "plughw:CARD=Array,DEV=0"))
         self.sample_rate = int(voice_cfg.get("sample_rate", 16000))
         self.channels = int(voice_cfg.get("channels", 1))
@@ -206,9 +306,16 @@ class WhisperASRClient:
         max_duration_s: float | None = None,
     ) -> None:
         session_id = await asyncio.to_thread(self._create_session)
+        loop = asyncio.get_running_loop()
         pcm_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=40)
         muted_state = {"speech_while_muted": False, "cooldown_until": 0.0}
         session_stop = threading.Event()
+        flush_trigger = asyncio.Event()
+        tracker = SpeechEndFlushTracker(
+            silence_s=self.flush_silence_s,
+            min_speech_rms=self.min_speech_rms,
+            max_speech_s=self.flush_max_speech_s,
+        )
         deadline = (time.monotonic() + max_duration_s) if max_duration_s else None
 
         def _mic_reader() -> None:
@@ -221,7 +328,13 @@ class WhisperASRClient:
                 ) as mic:
                     while not stop_event.is_set() and not session_stop.is_set():
                         chunk = mic.read_chunk()
-                        if is_muted():
+                        cur_muted = is_muted()
+                        if tracker.observe_chunk(chunk, chunk_dur_s=0.1, muted=cur_muted) and not loop.is_closed():
+                            try:
+                                loop.call_soon_threadsafe(flush_trigger.set)
+                            except RuntimeError:
+                                pass
+                        if cur_muted:
                             muted_state["speech_while_muted"] = True
                             muted_state["cooldown_until"] = time.monotonic() + 0.4
                             chunk = b"\x00" * len(chunk)
@@ -272,8 +385,16 @@ class WhisperASRClient:
                     continue
                 kind, payload = evt
                 if kind == "speech_start":
-                    muted_state["speech_while_muted"] = is_muted()
+                    cur_muted = is_muted()
+                    muted_state["speech_while_muted"] = cur_muted
+                    if not cur_muted:
+                        tracker.mark_server_speech()
+                elif kind == "partial":
+                    if not is_muted():
+                        tracker.mark_server_speech()
                 elif kind == "done":
+                    tracker.reset()
+                    flush_trigger.clear()
                     drop = (
                         is_muted()
                         or muted_state["speech_while_muted"]
@@ -294,9 +415,15 @@ class WhisperASRClient:
 
         async def _flush_loop() -> None:
             while not stop_event.is_set() and not session_stop.is_set():
-                await asyncio.sleep(10.0)
-                if not stop_event.is_set() and not session_stop.is_set():
-                    await asyncio.to_thread(self._flush_session, session_id)
+                try:
+                    await asyncio.wait_for(flush_trigger.wait(), timeout=0.5)
+                except TimeoutError:
+                    continue
+                flush_trigger.clear()
+                if stop_event.is_set() or session_stop.is_set() or is_muted():
+                    continue
+                logger.debug("Flushing ASR session %s after %.1fs silence.", session_id, self.flush_silence_s)
+                await asyncio.to_thread(self._flush_session, session_id)
 
         try:
             async with (
