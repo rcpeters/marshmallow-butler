@@ -61,7 +61,7 @@ Request: `"Bye Marshmallows please."` (5/5 bowl drops succeeded; cold cache for 
   - **Where:** `run_voice_loop` & `DrinkAssistantOrchestrator` ([src/main.py](src/main.py))
   - **Change:** Open the Whisper ASR session concurrently while Kokoro/Gemma warm up and speak the startup greeting; optionally pre-measure any visible cup/bowl during idle startup so the first voice command hits a warm cache (`0 s` inspection).
 
-- [ ] **#6 — Skip `move_home()` at the end of `BOWL_INSPECT` when proceeding straight to Action 1** *(est. `~1.5–2.0 s` saved when side measures return fast)*
+- [x] **#6 — Skip `move_home()` at the end of `BOWL_INSPECT` when proceeding straight to Action 1** *(est. `~1.5–2.0 s` saved when side measures return fast)*
   - **Where:** `_maybe_measure_cup_and_bowl` / `_execute_plan` ([src/main.py](src/main.py))
   - **Change:** Wait briefly at `BOWL_INSPECT` (or transit straight from `BOWL_INSPECT` to `PRE_GRASP` once measurements finish) instead of folding all the way home (`1.8 s`) and unfolding back out to the bowl (`1.0 s`).
 

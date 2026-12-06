@@ -316,6 +316,7 @@ class DrinkAssistantOrchestrator:
         self.kinematics = SO101Kinematics(cfg["kinematics"])
         self._measured_bowl: MeasuredBowl | None = None
         self._measured_cup: MeasuredCup | None = None
+        self._last_inspect_end_pose: dict[str, float] | None = None
         self._active_obstacle_bowl: tuple[list[int] | None, int | None] = (None, None)
         self.marshmallow_drops_total: int = 0
         self.last_request_marshmallow_drops: int = 0
@@ -512,11 +513,13 @@ class DrinkAssistantOrchestrator:
         *,
         allow_cup: bool = True,
         announce: bool = True,
+        return_home: bool = True,
     ) -> bool:
         """Slide wrist camera to angled side views for new/moved/swapped cup and/or bowl in one trip.
 
         Returns True if a fresh bowl measurement was performed on this call.
         """
+        self._last_inspect_end_pose = None
         actions = list(plan.actions)
         if frame is None or self.brain is None or not actions:
             return False
@@ -714,6 +717,9 @@ class DrinkAssistantOrchestrator:
         cup_future: Future[CupMeasureResponse] | None = None
         bowl_future: Future[BowlMeasureResponse] | None = None
         moved_from_home = False
+        last_inspect_pose: dict[str, float] | None = None
+        last_inspect_label = ""
+        capture_failed = False
         lens_blocked_exc: _LensCoverBlockedError | None = None
 
         def _run_cup_measure(
@@ -751,6 +757,8 @@ class DrinkAssistantOrchestrator:
                     cup_wps, cup_cam_z_m = cup_view_res
                     self.arm.execute_waypoints(cup_wps)
                     moved_from_home = True
+                    last_inspect_pose = dict(cup_wps[-1].joints_deg)
+                    last_inspect_label = cup_wps[-1].label
                     cup_side_frame = self.cameras.capture_wrist()
                     self._assert_frame_uncovered(cup_side_frame, "wrist")
                     cup_side_jpeg = self._encode_brain_jpeg(cup_side_frame, "plan")
@@ -760,8 +768,12 @@ class DrinkAssistantOrchestrator:
                     if moved_from_home and not direct_cup_to_bowl:
                         self.arm.move_home()
                         moved_from_home = False
+                        last_inspect_pose = None
+                        last_inspect_label = ""
                     self.arm.execute_waypoints(bowl_wps)
                     moved_from_home = True
+                    last_inspect_pose = dict(bowl_wps[-1].joints_deg)
+                    last_inspect_label = bowl_wps[-1].label
                     bowl_side_frame = self.cameras.capture_wrist()
                     self._assert_frame_uncovered(bowl_side_frame, "wrist")
                     bowl_side_jpeg = self._encode_brain_jpeg(bowl_side_frame, "plan")
@@ -769,13 +781,22 @@ class DrinkAssistantOrchestrator:
                         _run_bowl_measure, bowl_side_frame, bowl_side_jpeg, bowl_cam_z_m, first_bowl.item_type
                     )
             except _LensCoverBlockedError as exc:
+                capture_failed = True
                 lens_blocked_exc = exc
                 raise
             except Exception as exc:
+                capture_failed = True
                 logger.warning("Side-view measurement capture failed (%s); falling back to overhead estimate.", exc)
             finally:
                 if moved_from_home:
-                    self.arm.move_home()
+                    if return_home or capture_failed or last_inspect_pose is None:
+                        self.arm.move_home()
+                    else:
+                        self._last_inspect_end_pose = last_inspect_pose
+                        logger.info(
+                            "Holding at %s pose for direct transition to Action 1 (skipping home fold).",
+                            last_inspect_label or "INSPECT",
+                        )
 
             if cup_future is not None:
                 try:
@@ -949,6 +970,21 @@ class DrinkAssistantOrchestrator:
         if spec is None and bowl_spec is None:
             return core_pre
         joint_limits = parse_joint_limits(self.cfg.get("arm"))
+        if len(core_pre) > 1 and core_pre[-1].label == "PRE_GRASP":
+            try:
+                direct_res = enforce_cup_fence(
+                    self.kinematics,
+                    [core_pre[-1]],
+                    start_pose_deg,
+                    spec,
+                    joint_limits,
+                    bowl_spec=bowl_spec,
+                    allow_bowl_pick_mouth=t.is_bowl_pick,
+                )
+                if not direct_res.detour_applied:
+                    return direct_res.waypoints
+            except CupFenceViolation:
+                pass
         try:
             fres = enforce_cup_fence(
                 self.kinematics,
@@ -1490,6 +1526,8 @@ class DrinkAssistantOrchestrator:
 
         to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
         if not pick_lift or not transit_home:
+            if start_pose_deg is not None:
+                self.arm.move_home()
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
             return True, None
 
@@ -1995,286 +2033,287 @@ class DrinkAssistantOrchestrator:
         backup_actions: list[PickDropAction] = []
         planned_m_slots = 0
         last_speak_error = ""
-        fresh_bowl_measured = self._maybe_measure_cup_and_bowl(plan, frame)
+        fresh_bowl_measured = self._maybe_measure_cup_and_bowl(plan, frame, return_home=False)
+        cur_pose: dict[str, float] | None = self._last_inspect_end_pose
+        self._last_inspect_end_pose = None
+        joke_thread: threading.Thread | None = None
         obs_bowl_box, obs_bowl_rim_mm = self._extract_plan_obstacle_bowl(plan)
         self._active_obstacle_bowl = (obs_bowl_box, obs_bowl_rim_mm)
 
-        def _try_resolve_candidate(
-            cand_action: PickDropAction,
-            overlay_idx: int,
-        ) -> tuple[bool, bool, str]:
-            nonlocal last_speak_error, planned_m_slots
-            t = compute_action_targets(
-                self.cfg,
-                self.calibration,
-                cand_action,
-                mode=self.mode,
-                obstacle_bowl_box=obs_bowl_box,
-                obstacle_bowl_rim_height_mm=obs_bowl_rim_mm,
-                measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
-            )
-            if t.is_bowl_pick:
-                bowl_log = (
-                    f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"center_z={(t.item_center_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
-                )
-            elif t.bowl_fence_xy is not None:
-                bowl_log = (
-                    f" | obs_bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
-                    f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
-                )
-            else:
-                bowl_log = ""
-            logger.info(
-                "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
-                "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%%%s | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
-                overlay_idx,
-                len(plan.actions),
-                self.mode,
-                cand_action.item_type,
-                t.pick_px[0],
-                t.pick_px[1],
-                t.gnd_pick_xy[0],
-                t.gnd_pick_xy[1],
-                tuple(round(v, 3) for v in t.pick_xyz),
-                t.width_m * 1000.0,
-                cand_action.estimated_height_mm,
-                t.wrist_roll_deg,
-                t.open_pct,
-                t.close_pct,
-                bowl_log,
-                t.cup_px[0],
-                t.cup_px[1],
-                t.gnd_cup_xy[0],
-                t.gnd_cup_xy[1],
-                tuple(round(v, 3) for v in t.cup_xyz),
-                t.cup_radius_m * 1000.0,
-                t.cup_fence_radius_m * 1000.0,
-                cand_action.cup_height_mm if cand_action.cup_height_mm is not None else "cfg",
-                t.cup_drop_z_m,
-            )
-
-            reject_tag = ""
-            reject_reason = ""
-            speak_msg = ""
-            can_replan = True
-            plan_res_pair: tuple[ResolvedActionTargets, list[Waypoint]] | None = None
-            if t.too_wide:
-                reject_tag = "WIDE"
-                reject_reason = f"wider than {t.open_jaw_limit_m * 1000.0:.0f}mm open gripper"
-                speak_msg = (
-                    f"That item looks about {t.width_m * 1000.0:.0f} millimeters wide, "
-                    f"which is wider than my {t.open_jaw_limit_m * 1000.0:.0f} millimeter open gripper!"
-                )
-            else:
-                try:
-                    plan_res_pair = self._resolve_action_plan(cand_action, t, ws, joint_limits)
-                except CupFenceViolation as exc:
-                    logger.warning("Target blocked by safety fence: %s", exc)
-                    reject_tag = "FENCE"
-                    if "bowl" in str(exc).lower():
-                        reject_reason = "too close to the bowl wall/rim"
-                        speak_msg = (
-                            "That treat is tucked right against the inside wall of the bowl. "
-                            "Could you nudge the bowl or leave one near the center?"
-                        )
-                    else:
-                        reject_reason = "too close to the cup safety fence"
-                        speak_msg = (
-                            "That treat is tucked right against the cup safety fence. "
-                            "Could you nudge it a couple centimeters away from the cup?"
-                        )
-                except ValueError as exc:
-                    logger.warning("Target out of safe IK reach: %s", exc)
-                    reject_tag = "REACH"
-                    if "Cup target" in str(exc):
-                        can_replan = False
-                        reject_reason = "cup position is outside safe arm IK reach"
-                        speak_msg = (
-                            "The cup looks slightly out of reach at that angle and height. "
-                            "Could you slide the cup a touch into range?"
-                        )
-                    elif "Bowl target" in str(exc):
-                        reject_reason = "bowl target is too tall or far for steep vertical reach"
-                        speak_msg = (
-                            "The bowl looks a bit too tall or far for a straight reach. "
-                            "Could you slide the bowl a touch closer?"
-                        )
-                    else:
-                        reject_reason = "outside safe arm IK reach"
-                        speak_msg = (
-                            "Pardon me, either the cup or that item is slightly beyond my arm's reach. "
-                            "Could you nudge it a touch closer?"
-                        )
-
-            if plan_res_pair is None:
-                rejected.append((cand_action, t, reject_tag, reject_reason))
-                last_speak_error = speak_msg
-                return False, can_replan, reject_tag
-
-            t_planned, wps_planned = plan_res_pair
-            if annotated is not None:
-                annotate_action_overlay(
-                    annotated,
-                    overlay_idx,
+        try:
+            def _try_resolve_candidate(
+                cand_action: PickDropAction,
+                overlay_idx: int,
+            ) -> tuple[bool, bool, str]:
+                nonlocal last_speak_error, planned_m_slots
+                t = compute_action_targets(
+                    self.cfg,
+                    self.calibration,
                     cand_action,
-                    t.width_m * 1000.0,
-                    self.calibration.image_width,
-                    self.calibration.image_height,
-                    calibration=self.calibration,
-                    targets=t,
+                    mode=self.mode,
+                    obstacle_bowl_box=obs_bowl_box,
+                    obstacle_bowl_rim_height_mm=obs_bowl_rim_mm,
+                    measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
                 )
-            if t_planned.pick_pitch_deg > -89.9 or t_planned.cup_pitch_deg > -89.9:
+                if t.is_bowl_pick:
+                    bowl_log = (
+                        f" | bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"center_z={(t.item_center_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
+                    )
+                elif t.bowl_fence_xy is not None:
+                    bowl_log = (
+                        f" | obs_bowl_rim={(t.bowl_rim_z_m or 0.0) * 1000.0:.0f}mm "
+                        f"bowl_r={(t.bowl_radius_m or 0.0) * 1000.0:.0f}mm"
+                    )
+                else:
+                    bowl_log = ""
                 logger.info(
-                    "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
-                    t_planned.pick_pitch_deg,
-                    t_planned.cup_pitch_deg,
-                    t_planned.wrist_roll_deg,
+                    "Action %d/%d [%s/%s]: pick_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s "
+                    "w=%.0fmm h_est=%dmm roll=%.1fdeg grip=%.1f->%.1f%%%s | cup_px=(%.0f,%.0f) gnd=(%.3f,%.3f) xyz=%s cup_r=%.0fmm(fence=%.0fmm) cup_h=%smm drop_z=%.3f",
+                    overlay_idx,
+                    len(plan.actions),
+                    self.mode,
+                    cand_action.item_type,
+                    t.pick_px[0],
+                    t.pick_px[1],
+                    t.gnd_pick_xy[0],
+                    t.gnd_pick_xy[1],
+                    tuple(round(v, 3) for v in t.pick_xyz),
+                    t.width_m * 1000.0,
+                    cand_action.estimated_height_mm,
+                    t.wrist_roll_deg,
+                    t.open_pct,
+                    t.close_pct,
+                    bowl_log,
+                    t.cup_px[0],
+                    t.cup_px[1],
+                    t.gnd_cup_xy[0],
+                    t.gnd_cup_xy[1],
+                    tuple(round(v, 3) for v in t.cup_xyz),
+                    t.cup_radius_m * 1000.0,
+                    t.cup_fence_radius_m * 1000.0,
+                    cand_action.cup_height_mm if cand_action.cup_height_mm is not None else "cfg",
+                    t.cup_drop_z_m,
                 )
-            planned_trajectories.append((cand_action, t_planned, wps_planned))
-            if cand_action.item_type == "marshmallow":
-                planned_m_slots += 1
-            return True, can_replan, ""
 
-        # Phase A: Exhaust all candidates already in plan.actions locally before calling Gemini for alternates
-        any_can_replan = False
-        replan_item_type = "marshmallow"
-        last_reject_tag = "FENCE"
-        measured_candidates = self._prioritize_topdown_actions(
-            [
-                self._apply_measured_cup(
-                    self._apply_measured_bowl(initial_action, override_item_center=fresh_bowl_measured)
-                )
-                for initial_action in plan.actions
-            ],
-            ws,
-            joint_limits,
-            obstacle_bowl_box=obs_bowl_box,
-            obstacle_bowl_rim_height_mm=obs_bowl_rim_mm,
-        )
-        for idx, measured_act in enumerate(measured_candidates, start=1):
-            if measured_act.item_type == "marshmallow" and planned_m_slots >= eff_target_m:
-                if len(backup_actions) < backup_extra:
-                    backup_actions.append(measured_act)
-                continue
-            if any(
-                math.hypot(measured_act.pick_point[0] - ra.pick_point[0], measured_act.pick_point[1] - ra.pick_point[1])
-                <= 22.0
-                for ra, _, _, _ in rejected
-            ):
-                logger.warning("Plan candidate repeated already-rejected point %s.", measured_act.pick_point)
-                continue
+                reject_tag = ""
+                reject_reason = ""
+                speak_msg = ""
+                can_replan = True
+                plan_res_pair: tuple[ResolvedActionTargets, list[Waypoint]] | None = None
+                if t.too_wide:
+                    reject_tag = "WIDE"
+                    reject_reason = f"wider than {t.open_jaw_limit_m * 1000.0:.0f}mm open gripper"
+                    speak_msg = (
+                        f"That item looks about {t.width_m * 1000.0:.0f} millimeters wide, "
+                        f"which is wider than my {t.open_jaw_limit_m * 1000.0:.0f} millimeter open gripper!"
+                    )
+                else:
+                    try:
+                        plan_res_pair = self._resolve_action_plan(cand_action, t, ws, joint_limits)
+                    except CupFenceViolation as exc:
+                        logger.warning("Target blocked by safety fence: %s", exc)
+                        reject_tag = "FENCE"
+                        if "bowl" in str(exc).lower():
+                            reject_reason = "too close to the bowl wall/rim"
+                            speak_msg = (
+                                "That treat is tucked right against the inside wall of the bowl. "
+                                "Could you nudge the bowl or leave one near the center?"
+                            )
+                        else:
+                            reject_reason = "too close to the cup safety fence"
+                            speak_msg = (
+                                "That treat is tucked right against the cup safety fence. "
+                                "Could you nudge it a couple centimeters away from the cup?"
+                            )
+                    except ValueError as exc:
+                        logger.warning("Target out of safe IK reach: %s", exc)
+                        reject_tag = "REACH"
+                        if "Cup target" in str(exc):
+                            can_replan = False
+                            reject_reason = "cup position is outside safe arm IK reach"
+                            speak_msg = (
+                                "The cup looks slightly out of reach at that angle and height. "
+                                "Could you slide the cup a touch into range?"
+                            )
+                        elif "Bowl target" in str(exc):
+                            reject_reason = "bowl target is too tall or far for steep vertical reach"
+                            speak_msg = (
+                                "The bowl looks a bit too tall or far for a straight reach. "
+                                "Could you slide the bowl a touch closer?"
+                            )
+                        else:
+                            reject_reason = "outside safe arm IK reach"
+                            speak_msg = (
+                                "Pardon me, either the cup or that item is slightly beyond my arm's reach. "
+                                "Could you nudge it a touch closer?"
+                            )
 
-            resolved, can_replan, reject_tag = _try_resolve_candidate(measured_act, idx)
-            if not resolved:
-                if can_replan and not any_can_replan:
-                    replan_item_type = measured_act.item_type
-                any_can_replan = any_can_replan or can_replan
-                if reject_tag:
-                    last_reject_tag = reject_tag
+                if plan_res_pair is None:
+                    rejected.append((cand_action, t, reject_tag, reject_reason))
+                    last_speak_error = speak_msg
+                    return False, can_replan, reject_tag
 
-        # Phase B: Ask Gemini for alternate picks only when local candidates could not fill the request
-        alt_calls = 0
-        while (
-            ((not planned_trajectories) or (eff_target_m > 0 and planned_m_slots < eff_target_m))
-            and alt_calls < max_alt_picks
-            and any_can_replan
-            and frame is not None
-            and self.brain is not None
-        ):
-            alt_calls += 1
-            logger.info(
-                "Searching for an alternate valid pick after %s block (%d/%d)...",
-                last_reject_tag,
-                alt_calls,
-                max_alt_picks,
-            )
-            alt_cand = self._request_alternate_pick(
-                frame, request_text, replan_item_type, rejected
-            )
-            if alt_cand is None:
-                break
-            alt_act = self._apply_measured_cup(
-                self._apply_measured_bowl(alt_cand, override_item_center=fresh_bowl_measured)
-            )
-            if any(
-                math.hypot(alt_act.pick_point[0] - ra.pick_point[0], alt_act.pick_point[1] - ra.pick_point[1])
-                <= 22.0
-                for ra, _, _, _ in rejected
-            ):
-                logger.warning("Alternate pick repeated already-rejected point %s.", alt_act.pick_point)
-                break
-            _, _, reject_tag = _try_resolve_candidate(alt_act, len(planned_trajectories) + 1)
-            if reject_tag:
-                last_reject_tag = reject_tag
-
-        if annotated is not None:
-            for r_idx, (r_act, r_t, r_tag, _) in enumerate(rejected, start=1):
-                mark_rejected_pick_overlay(
-                    annotated,
-                    r_act,
-                    self.calibration.image_width,
-                    self.calibration.image_height,
-                    label=f"X:{r_tag}",
-                )
-                if r_tag == "FENCE" and not planned_trajectories:
+                t_planned, wps_planned = plan_res_pair
+                if annotated is not None:
                     annotate_action_overlay(
                         annotated,
-                        r_idx,
-                        r_act,
-                        r_t.width_m * 1000.0,
+                        overlay_idx,
+                        cand_action,
+                        t.width_m * 1000.0,
                         self.calibration.image_width,
                         self.calibration.image_height,
                         calibration=self.calibration,
-                        targets=r_t,
-                        fence_status="BLOCKED",
+                        targets=t,
                     )
-            save_debug_overlay(annotated)
+                if t_planned.pick_pitch_deg > -89.9 or t_planned.cup_pitch_deg > -89.9:
+                    logger.info(
+                        "Auto-pitch reach active: pick_pitch=%.1fdeg, cup_pitch=%.1fdeg (wrist_roll=%.1fdeg)",
+                        t_planned.pick_pitch_deg,
+                        t_planned.cup_pitch_deg,
+                        t_planned.wrist_roll_deg,
+                    )
+                planned_trajectories.append((cand_action, t_planned, wps_planned))
+                if cand_action.item_type == "marshmallow":
+                    planned_m_slots += 1
+                return True, can_replan, ""
 
-        if not planned_trajectories:
-            if (
-                _is_marshmallow_request(request_text, plan.actions)
-                and "cup looks slightly out of reach" not in (last_speak_error or "").lower()
-            ):
-                self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
-            else:
-                self._speak(
-                    last_speak_error
-                    or "Pardon me, either the cup or that item is slightly beyond my arm's reach. Could you nudge it a touch closer?"
-                )
-            return False
-
-        joke_thread: threading.Thread | None = None
-        if _tell_joke and self.gatekeeper is not None and planned_trajectories:
-            gk = self.gatekeeper
-            first_type = planned_trajectories[0][0].item_type
-            item_query = request_text or first_type
-
-            def _tell_item_joke() -> None:
-                joke = gk.generate_item_joke(item_query, item_type=first_type)
-                print(f"[ROBOT] {joke}")
-                gk.speak(joke)
-
-            joke_thread = threading.Thread(
-                target=_tell_item_joke,
-                daemon=True,
-                name="ItemJoke",
+            # Phase A: Exhaust all candidates already in plan.actions locally before calling Gemini for alternates
+            any_can_replan = False
+            replan_item_type = "marshmallow"
+            last_reject_tag = "FENCE"
+            measured_candidates = self._prioritize_topdown_actions(
+                [
+                    self._apply_measured_cup(
+                        self._apply_measured_bowl(initial_action, override_item_center=fresh_bowl_measured)
+                    )
+                    for initial_action in plan.actions
+                ],
+                ws,
+                joint_limits,
+                obstacle_bowl_box=obs_bowl_box,
+                obstacle_bowl_rim_height_mm=obs_bowl_rim_mm,
             )
-            joke_thread.start()
+            for idx, measured_act in enumerate(measured_candidates, start=1):
+                if measured_act.item_type == "marshmallow" and planned_m_slots >= eff_target_m:
+                    if len(backup_actions) < backup_extra:
+                        backup_actions.append(measured_act)
+                    continue
+                if any(
+                    math.hypot(measured_act.pick_point[0] - ra.pick_point[0], measured_act.pick_point[1] - ra.pick_point[1])
+                    <= 22.0
+                    for ra, _, _, _ in rejected
+                ):
+                    logger.warning("Plan candidate repeated already-rejected point %s.", measured_act.pick_point)
+                    continue
 
-        prior_req_drops = 0 if _reset_request_count else self.last_request_marshmallow_drops
-        m_dropped = 0
-        non_m_dropped = 0
-        consec_fails = 0
-        fresh_recaptures = 0
-        had_blocking_failure = False
-        total_initial_primary = len(planned_trajectories)
-        primary_queue = list(planned_trajectories)
-        backup_queue = list(backup_actions)
-        cur_pose: dict[str, float] | None = None
+                resolved, can_replan, reject_tag = _try_resolve_candidate(measured_act, idx)
+                if not resolved:
+                    if can_replan and not any_can_replan:
+                        replan_item_type = measured_act.item_type
+                    any_can_replan = any_can_replan or can_replan
+                    if reject_tag:
+                        last_reject_tag = reject_tag
 
-        try:
+            # Phase B: Ask Gemini for alternate picks only when local candidates could not fill the request
+            alt_calls = 0
+            while (
+                ((not planned_trajectories) or (eff_target_m > 0 and planned_m_slots < eff_target_m))
+                and alt_calls < max_alt_picks
+                and any_can_replan
+                and frame is not None
+                and self.brain is not None
+            ):
+                alt_calls += 1
+                logger.info(
+                    "Searching for an alternate valid pick after %s block (%d/%d)...",
+                    last_reject_tag,
+                    alt_calls,
+                    max_alt_picks,
+                )
+                alt_cand = self._request_alternate_pick(
+                    frame, request_text, replan_item_type, rejected
+                )
+                if alt_cand is None:
+                    break
+                alt_act = self._apply_measured_cup(
+                    self._apply_measured_bowl(alt_cand, override_item_center=fresh_bowl_measured)
+                )
+                if any(
+                    math.hypot(alt_act.pick_point[0] - ra.pick_point[0], alt_act.pick_point[1] - ra.pick_point[1])
+                    <= 22.0
+                    for ra, _, _, _ in rejected
+                ):
+                    logger.warning("Alternate pick repeated already-rejected point %s.", alt_act.pick_point)
+                    break
+                _, _, reject_tag = _try_resolve_candidate(alt_act, len(planned_trajectories) + 1)
+                if reject_tag:
+                    last_reject_tag = reject_tag
+
+            if annotated is not None:
+                for r_idx, (r_act, r_t, r_tag, _) in enumerate(rejected, start=1):
+                    mark_rejected_pick_overlay(
+                        annotated,
+                        r_act,
+                        self.calibration.image_width,
+                        self.calibration.image_height,
+                        label=f"X:{r_tag}",
+                    )
+                    if r_tag == "FENCE" and not planned_trajectories:
+                        annotate_action_overlay(
+                            annotated,
+                            r_idx,
+                            r_act,
+                            r_t.width_m * 1000.0,
+                            self.calibration.image_width,
+                            self.calibration.image_height,
+                            calibration=self.calibration,
+                            targets=r_t,
+                            fence_status="BLOCKED",
+                        )
+                save_debug_overlay(annotated)
+
+            if not planned_trajectories:
+                if (
+                    _is_marshmallow_request(request_text, plan.actions)
+                    and "cup looks slightly out of reach" not in (last_speak_error or "").lower()
+                ):
+                    self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
+                else:
+                    self._speak(
+                        last_speak_error
+                        or "Pardon me, either the cup or that item is slightly beyond my arm's reach. Could you nudge it a touch closer?"
+                    )
+                return False
+
+            if _tell_joke and self.gatekeeper is not None and planned_trajectories:
+                gk = self.gatekeeper
+                first_type = planned_trajectories[0][0].item_type
+                item_query = request_text or first_type
+
+                def _tell_item_joke() -> None:
+                    joke = gk.generate_item_joke(item_query, item_type=first_type)
+                    print(f"[ROBOT] {joke}")
+                    gk.speak(joke)
+
+                joke_thread = threading.Thread(
+                    target=_tell_item_joke,
+                    daemon=True,
+                    name="ItemJoke",
+                )
+                joke_thread.start()
+
+            prior_req_drops = 0 if _reset_request_count else self.last_request_marshmallow_drops
+            m_dropped = 0
+            non_m_dropped = 0
+            consec_fails = 0
+            fresh_recaptures = 0
+            had_blocking_failure = False
+            total_initial_primary = len(planned_trajectories)
+            primary_queue = list(planned_trajectories)
+            backup_queue = list(backup_actions)
+
             while primary_queue or (m_dropped < eff_target_m and backup_queue):
                 if primary_queue:
                     action, t, waypoints = primary_queue.pop(0)

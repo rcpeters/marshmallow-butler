@@ -1807,10 +1807,11 @@ def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -
     assert orch2.handle_request("marshmallow from bowl") is True
     assert brain2.measure_cup.call_count == 1
     assert brain2.measure_bowl.call_count == 1
-    assert arm2.move_home.call_count == 1  # Single trip for both inspections!
+    assert arm2.move_home.call_count == 0  # Single trip CUP_INSPECT -> BOWL_INSPECT straight into Action 1 (no home fold)!
     assert any("measuring the cup and bowl" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
     executed_labels_2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "CUP_INSPECT" in executed_labels_2 and "BOWL_INSPECT" in executed_labels_2
+    assert executed_labels_2[-1] == "RETURN_HOME"
 
 
 def test_capture_spec_retries_blank_and_overexposed_frames_and_returns_good_frame(monkeypatch) -> None:
@@ -2463,3 +2464,109 @@ def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) 
     assert speak_started.is_set()
     assert cup_inspect_started.is_set()
     assert speak_finished.is_set()
+
+
+def test_bowl_inspect_skips_home_fold_and_recovers_home_when_plan_blocked(tmp_path) -> None:
+    """Speedup #6: hold at BOWL_INSPECT straight into Action 1, but move_home() if Action 1 is blocked or return_home=True."""
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction, PlanResponse
+    from src.hardware.arm import GripResult
+    from src.main import DrinkAssistantOrchestrator, load_hardware_config
+    from src.skills.calibration import MatCalibration
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["enabled"] = False
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cfg["brain"]["max_retries"] = 0
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    # In cal: x = 0.35 - 0.001*v, y = 0.25 - 0.001*u -> bowl at (0.14, 0.12), cup at (0.14, -0.11)
+    cup_box = [165, 315, 255, 405]
+    bowl_box = [160, 80, 260, 180]
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    bowl_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=cup_box,
+        cup_height_mm=78,
+        bowl_box=bowl_box,
+        bowl_rim_height_mm=60,
+        item_center_z_mm=20,
+    )
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+
+    def _make_orch(action: PickDropAction):
+        cams = MagicMock()
+        cams.capture_overhead.return_value = frame
+        cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+        cams.encode_jpeg.return_value = b"jpg"
+        brain = MagicMock()
+        brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[action])
+        brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=98, cup_diameter_mm=84, reason="mug")
+        brain.measure_bowl.return_value = BowlMeasureResponse(
+            bowl_rim_height_mm=60, bowl_diameter_mm=145, item_center_z_mm=20, fill_level="low", reason="bowl"
+        )
+        arm = MagicMock(dry_run=False, home_pose_deg=home)
+        arm.execute_waypoints.return_value = held_grip
+        orch = DrinkAssistantOrchestrator(
+            cfg=cfg,
+            calibration=cal,
+            brain=brain,
+            cameras=cams,
+            arm=arm,
+            gatekeeper=None,
+            verify_drops=False,
+            mode="toy",
+        )
+        return orch, arm
+
+    # 1) Normal cold-cache request: CUP_INSPECT -> BOWL_INSPECT -> Action 1 PRE_GRASP with ZERO move_home() calls
+    orch1, arm1 = _make_orch(bowl_act)
+    assert orch1.handle_request("put a marshmallow in the cup") is True
+    assert arm1.move_home.call_count == 0
+    batches = [[wp.label for wp in call.args[0]] for call in arm1.execute_waypoints.call_args_list]
+    assert batches[0] == ["CUP_INSPECT"]
+    assert batches[1][-1] == "BOWL_INSPECT"
+    assert batches[2][0] == "PRE_GRASP"
+    assert batches[-1][-1] == "RETURN_HOME"
+
+    # 2) Blocked/out-of-reach pick after BOWL_INSPECT: handle_request fails safely AND calls move_home() once!
+    unreachable_act = bowl_act.model_copy(
+        update={
+            "pick_point": [5, 5],
+            "pick_box": [1, 1, 9, 9],
+            "grasp_p1": [5, 1],
+            "grasp_p2": [5, 9],
+            "bowl_box": None,
+            "bowl_rim_height_mm": None,
+            "item_center_z_mm": None,
+        }
+    )
+    orch2, arm2 = _make_orch(unreachable_act)
+    assert orch2.handle_request("put a marshmallow in the cup") is False
+    assert arm2.move_home.call_count == 1
+
+    # 3) Default return_home=True path (premeasure_scene): calls move_home() once after inspection
+    orch3, arm3 = _make_orch(bowl_act)
+    assert orch3.premeasure_scene(announce=False) is True
+    assert arm3.move_home.call_count == 1
+    assert arm3.relax_at_home.call_count == 1
