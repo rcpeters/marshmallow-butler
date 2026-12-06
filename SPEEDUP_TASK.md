@@ -1,59 +1,70 @@
-# Speedup Task List & Benchmark Breakdown (`SO-101` / `Mr. S More`)
+# Speedup Task List — Time to First Pick (`SO-101` / `Mr. S More`)
 
-## Baseline Benchmark (`2026-12-06 05:01:32 -> 05:03:44`)
+Previous execution speedups (`#1–#6` + continuous `50 Hz` vertical streaming) cut steady-state picking roughly in half: in the run below, all **5/5 bowl drops** finished in **`38.6 s`** (`~6.3–7.4 s` per drop once moving). The remaining bottleneck is **getting to the first pick**: **`24.5 s`** from transcript (`18:44:30.15`) to `APPROACH_CLEAR` (`18:44:54.66`), plus up to **`10 s`** waiting on the ASR flush timer and **`11.3 s`** at startup.
 
-Request: `"put four marshmallow in the cup"` (`4/4` drops succeeded across 5 pick attempts; cold cache for cup & bowl inspection).
+## Baseline Voice Benchmark (`2026-12-06 18:43:58 -> 18:45:42`)
 
-- **Startup (`Connected` -> `Arm at home`):** `05:01:32.5 -> 05:01:37.7` (**`5.1 s`**)
-- **Total request duration (`05:01:37.7 -> 05:03:44.6`):** **`127.0 s` (`2m 07s`)**
+Request: `"Bye Marshmallows please."` (5/5 bowl drops succeeded; cold cache for cup & bowl inspection).
 
-| Phase | Timestamps | Duration | Share | What Happened |
-|---|---|---:|---:|---|
-| **Initial plan** | `01:37.7 -> 01:48.3` | **10.7 s** | 8.4% | Overhead capture (12 warmup frames) + Gemini `plan_task` #1 |
-| **Cup & bowl inspect** *(one-time)* | `01:48.3 -> 02:06.2` | **17.9 s** | 14.1% | `CUP_INSPECT` (`2.5 s`) + `BOWL_INSPECT` (`~3 s`) + sequential `measure_cup` (`~8 s`) + `measure_bowl` (`4.5 s`) |
-| **2× FENCE replans** | `02:06.2 -> 02:20.0` | **13.7 s** | 10.8% | Action 1/7 blocked by cup fence (`-4.3 mm`), replan #2 blocked (`-32.6 mm`), replan #3 picked bowl |
-| **Attempt 1 (Bowl — MISS)** | `02:20.2 -> 02:31.4` | **11.2 s** | 8.8% | `PRE_GRASP` (`1.7 s`), 10-step `DESCEND` (`2.6 s`), `GRASP` (`1.0 s`), 11-step `LIFT` (`3.7 s`), `POCKET_CHECK` (`2.1 s`, empty) |
-| **Attempt 2 (Bowl — Drop #1)** | `02:31.4 -> 02:49.8` | **18.4 s** | 14.5% | `APPROACH`+`PRE_GRASP`+failed wrist nudge (`4.1 s`), `DESCEND` (`2.7 s`), `GRASP` (`0.5 s`), `LIFT`+torque re-check (`4.3 s`), `POCKET_CHECK` (`2.1 s`, `fill=0.25`), cup transit+drop+retract (`4.8 s`) |
-| **Attempt 3 (Bowl — Drop #2)** | `02:49.8 -> 03:05.6` | **15.9 s** | 12.5% | `PRE_GRASP` (`1.8 s`), `DESCEND` (`2.6 s`), `GRASP` (`0.7 s`), `LIFT`+torque re-check (`4.0 s`), `POCKET_CHECK` (`2.1 s`, `fill=0.99`), cup transit+drop+retract (`4.5 s`) |
-| **Attempt 4 (Bowl — Drop #3)** | `03:05.6 -> 03:22.9` | **17.2 s** | 13.5% | `CUP_DETOUR`+`PRE_GRASP` (`2.8 s`), `DESCEND` (`2.7 s`), `GRASP` (`0.7 s`), `LIFT`+torque re-check (`4.1 s`), `POCKET_CHECK` (`2.1 s`, `fill=0.41`), cup transit+drop+retract (`4.6 s`) |
-| **Attempt 5 (Bowl — Drop #4 + Home)** | `03:22.9 -> 03:44.6` | **21.8 s** | 17.2% | `DETOUR`+`APPROACH`+`PRE_GRASP`+failed wrist nudge (`5.2 s`), `DESCEND` (`2.6 s`), `GRASP` (`1.0 s`), `LIFT` (`3.9 s`), `POCKET_CHECK` (`2.0 s`, `fill=0.18`), cup transit+drop+retract (`4.7 s`), `RETURN_HOME` (`2.3 s`) |
+| Phase | Timestamps | Duration | What Happened |
+|---|---|---:|---|
+| **Startup** | `18:43:58.7 -> 18:44:10.1` | **11.3 s** | Arm home + lens check (`4.4 s`), Kokoro+Gemma warmup (`0.2 s`), blocking greeting TTS (`2.4 s`), ASR `/transcriptions/create` (`4.4 s`) |
+| **ASR flush wait** | `18:44:10.1 -> 18:44:30.2` | **0–10 s** | `WhisperASRClient._flush_loop` polls `/transcriptions/flush` every **`10.0 s`**; transcript emitted right after `18:44:30.15` flush |
+| **Gemma gatekeeper** | `18:44:30.2 -> 18:44:31.8` | **1.7 s** | Plural/misheard phrase `"Bye Marshmallows please."` missed `fast_match_transcript()` -> called local Gemma |
+| **Pre-speak + Gemini `plan_task`** | `18:44:31.8 -> 18:44:42.6` | **10.8 s** | `"Certainly!"` (`0.9 s` TTS) already overlapped `plan_task`; Gemini (`low` thinking, `800px`, 8 actions) took `~10.7 s` |
+| **Blocking inspect TTS** | `18:44:42.6 -> 18:44:48.1` | **5.4 s** | Synchronous `_speak("One moment, I'm measuring the cup and bowl.")` blocked the arm (`2.5 s` Kokoro synth + `2.9 s` playback & mute pad) |
+| **Cup & bowl side inspect** | `18:44:48.1 -> 18:44:54.4` | **6.3 s** | `CUP_INSPECT` (`1.2 s`) + `BOWL_INSPECT` + `move_home()` overlapped with parallel `measure_cup` (`4.6 s`) + `measure_bowl` (`5.1 s`) |
+| **Action 1 approach + nudge** | `18:44:54.4 -> 18:44:58.4` | **4.0 s** | IK sort/solve (`0.2 s`) + `APPROACH_CLEAR` (`1.0 s`) + `PRE_GRASP` (`1.4 s`) + 2 `-90°` bowl wrist nudges (`1.4 s`) |
+| **Drops 1–5 (execution)** | `18:44:54.7 -> 18:45:33.3` | **38.6 s** | 5/5 bowl picks & drops succeeded cleanly (`~6.3–7.4 s` per drop after Pick 1) |
 
-### Cost Buckets
-- **Gemini API calls (5 total):** `~34 s` (`10.7 s` plan + `~10 s` cup/bowl measures + `13.7 s` fence replans)
-- **Vertical 10-step `DESCEND` + 10-step `LIFT` (`5× ~5.2 s`):** `~26 s`
-- **Cup transit, drop, retract & detours (`4 drops` + `RETURN_HOME`):** `~24 s`
-- **`POCKET_CHECK` moves + wrist captures (`5× 2.05 s`):** `~10.3 s`
-- **`PRE_GRASP` / `APPROACH` / `LIFT_CLEAR` + 2 wasted `-90°` bowl wrist captures:** `~19 s`
-- **Gripper close + redundant post-lift torque re-checks:** `~7 s`
+### Key Totals
+- **Startup -> Ready to listen:** **`11.3 s`**
+- **Transcript -> First arm motion (`CUP_INSPECT`):** **`17.9 s`**
+- **Transcript -> First descent (`DESCEND_STEP_1`):** **`28.3 s`**
 
 ---
 
-## Ranked Speedup Tasks
+## ASR & Speech Concurrency Findings
 
-- [x] **#1 — Try all local `plan.actions` candidates before calling Gemini on a `FENCE`/`REACH`/`WIDE` block** *(est. `~13.7 s` saved)*
-  - **Where:** `DrinkAssistantOrchestrator._execute_plan` ([src/main.py](src/main.py))
-  - **Change:** Check remaining candidates already returned in `plan.actions` locally (`~0.04 s` each) instead of firing a fresh Gemini alternate-pick call the moment Action 1 fails. Only invoke `_request_alternate_pick` after exhausting local candidates without filling the requested count.
+1. **Is ASR blocking?**
+   - **During planning/execution: No.** `WhisperASRClient` runs in a background thread (`WhisperASRRunner`), so `18:44:40` / `18:44:50` / `18:45:00` / `18:45:10` / `18:45:20` / `18:45:30` `/flush` ticks do **not** stall planning or servo motion.
+   - **Before the task starts: Yes, effectively `0–10 s` per utterance.** In [audio_pipeline.py](src/voice/audio_pipeline.py), `_flush_loop()` sleeps a fixed `await asyncio.sleep(10.0)` regardless of when you actually finished speaking. That is why `"Bye Marshmallows please."` only came out right after the `18:44:30.15` 10-second flush tick.
+2. **Can he talk while starting the task?**
+   - **Already supported in two places, missed in three others:**
+     - **Already parallel:** `"Certainly!"` (`PreSpeakAck` in [main.py](src/main.py)) already speaks in a background thread while `capture_overhead()` + `plan_task()` run, and item jokes (`ItemJoke`) speak in a background thread while `PRE_GRASP` runs.
+     - **Still blocking synchronously (easy wins):**
+       1. `"One moment, I'm measuring the cup and bowl."` in `_maybe_measure_cup_and_bowl()` ([main.py](src/main.py)) blocks the arm completely for **`5.4 s`** before `CUP_INSPECT` even starts (`18:44:42.6 -> 18:44:48.1`).
+       2. Startup `"At your service. Mr. S More here, ready to help."` in `run_voice_loop()` blocks **`2.4 s`** before `WhisperASRClient` even starts `/transcriptions/create` (`4.4 s`).
+       3. `_MAX_MARSHMALLOWS_REPLY` (`"Sorry, the maximum is 5..."`) blocks before `_execute_plan` begins.
 
-- [x] **#2 — Coarsen & speed up vertical Z stepping (`DESCEND` & `LIFT_VERTICAL`)** *(est. `~10–14 s` saved)*
-  - **Where:** `workspace.pitched_reach.z_step_m` ([config/hardware.yaml](config/hardware.yaml)), `SafeSO101Arm.move_to_joints` ([src/hardware/arm.py](src/hardware/arm.py)), `_build_vertical_z_steps` ([src/skills/ik_controller.py](src/skills/ik_controller.py))
-  - **Change:** Increase `z_step_m` from `0.008` to `0.020` (`3–4` vertical steps instead of `10`), lower `move_to_joints` min step clamp from `0.20 s` to `0.10 s`, and tighten `DESCEND`/`LIFT` target durations (`0.70 s` / `0.65 s`).
+---
 
-- [x] **#3 — Parallelize `measure_cup` & `measure_bowl` and overlap with arm motion** *(est. `~6–8 s` saved on cold runs)*
-  - **Where:** `_maybe_measure_cup_and_bowl` ([src/main.py](src/main.py))
-  - **Change:** Dispatch `measure_cup` in a background thread immediately after capturing `CUP_INSPECT` while the arm moves to `BOWL_INSPECT`, and dispatch `measure_bowl` while the arm returns toward home / planning.
+## Ranked Speedup Tasks (Focus: Time to First Pick)
 
-- [x] **#4 — Keep camera handles open (`DualCameraRig` persistent capture / background grabber)** *(est. `~5–8 s` saved)*
-  - **Where:** `DualCameraRig` ([src/hardware/cameras.py](src/hardware/cameras.py))
-  - **Change:** Avoid cold-opening V4L2 + discarding 5–12 warmup frames (`~0.5–1.0 s`) on every overhead/wrist snapshot; flush 1–2 buffered frames on an open handle for `< 50 ms` captures.
+- [ ] **#1 — Replace the fixed `10 s` ASR `/flush` timer with local VAD-triggered flush** *(est. `3–9 s` saved per spoken request)*
+  - **Where:** `WhisperASRClient._run_session` ([src/voice/audio_pipeline.py](src/voice/audio_pipeline.py))
+  - **Change:** Track short-term RMS energy in `_mic_reader`; once unmuted speech is detected and followed by `~0.6–0.8 s` of silence, trigger `_flush_session(session_id)` immediately (and skip periodic flushes while muted).
 
-- [x] **#5 — Skip `verify_gripper_hold` torque re-check for marshmallows when `verify_pocket: true`** *(est. `~3 s` saved)*
-  - **Where:** `DrinkAssistantOrchestrator._execute_plan` ([src/main.py](src/main.py))
-  - **Change:** Soft marshmallows trigger false-empty on `verify_gripper_hold` even when held (`fill=0.25–0.99` in `POCKET_CHECK`). Skip the redundant `~0.9 s` post-lift squeeze when visual pocket verification is enabled.
+- [ ] **#2 — Speak `"One moment, I'm measuring..."` asynchronously during inspection** *(est. `~5.4 s` saved on cold-cache first request)*
+  - **Where:** `DrinkAssistantOrchestrator._maybe_measure_cup_and_bowl` ([src/main.py](src/main.py))
+  - **Change:** Speak the measurement notice in a daemon thread under `gatekeeper.suppress_listening()` while `CUP_INSPECT` and `BOWL_INSPECT` execute concurrently, joining before wrist/drop execution (same pattern as `PreSpeakAck`).
 
-- [x] **#6 — Streamline cup drops & `POCKET_CHECK` positioning** *(est. `~6–10 s` saved)*
-  - **Where:** `resolve_cup_safe_plan` ([src/skills/ik_controller.py](src/skills/ik_controller.py)) and `_resolve_pocket_check_waypoints` ([src/main.py](src/main.py))
-  - **Change:** Release cleanly from `cup_drop_z` without 3 intermediate descent steps, trim `RELEASE_IN_CUP` duration, and inspect `POCKET_CHECK` along the pick-to-cup transit arc.
+- [ ] **#3 — Speed up Gemini `plan_task`, `measure_cup`, and `measure_bowl`** *(est. `~4–6 s` saved)*
+  - **Where:** `brain` section ([config/hardware.yaml](config/hardware.yaml)) and `GeminiHydrogenBrain` ([src/brain/gemini_hydrogen.py](src/brain/gemini_hydrogen.py))
+  - **Change:** Test `brain.thinking_level: "minimal"`, lower `plan_image_max_width` (`800 -> 640`), trim `marshmallow_backup_candidates` (`3 -> 2` for fewer output tokens), and use `minimal` thinking for `measure_cup` / `measure_bowl`.
 
-- [ ] **#7 — Skip `-90°` wrist centering on packed bowls (unless `fill_level == "low"` / sparse)** *(est. `~2 s` saved)*
-  - **Where:** `DrinkAssistantOrchestrator._execute_plan` ([src/main.py](src/main.py))
-  - **Change:** Packed white marshmallow beds lack isolated dark-mat contrast (`no_target_blob`), so skip the `~1 s` `-90°` wrist capture inside dense bowls while keeping `POCKET_CHECK`.
+- [ ] **#4 — Expand `fast_match_transcript()` for plural/counted marshmallow phrases** *(est. `~1.7 s` saved)*
+  - **Where:** `fast_match_transcript` ([src/voice/prompts.py](src/voice/prompts.py))
+  - **Change:** Instantly match common plural/counted marshmallow triggers (and Whisper mishears like `"bye marshmallows please"` -> `"put 5 marshmallows in the cup"`) in Python (`0 ms`) instead of calling Gemma (`1.7 s`).
+
+- [ ] **#5 — Overlap startup greeting + ASR init & optional idle cup/bowl pre-scan** *(est. `~4–6 s` faster ready-to-listen, or `~6.3 s` saved on first request)*
+  - **Where:** `run_voice_loop` & `DrinkAssistantOrchestrator` ([src/main.py](src/main.py))
+  - **Change:** Open the Whisper ASR session concurrently while Kokoro/Gemma warm up and speak the startup greeting; optionally pre-measure any visible cup/bowl during idle startup so the first voice command hits a warm cache (`0 s` inspection).
+
+- [ ] **#6 — Skip `move_home()` at the end of `BOWL_INSPECT` when proceeding straight to Action 1** *(est. `~1.5–2.0 s` saved when side measures return fast)*
+  - **Where:** `_maybe_measure_cup_and_bowl` / `_execute_plan` ([src/main.py](src/main.py))
+  - **Change:** Wait briefly at `BOWL_INSPECT` (or transit straight from `BOWL_INSPECT` to `PRE_GRASP` once measurements finish) instead of folding all the way home (`1.8 s`) and unfolding back out to the bowl (`1.0 s`).
+
+- [ ] **#7 — Skip `-90°` wrist XY centering nudge on bowl picks** *(est. `~1.4–2.0 s` saved on Attempt 1)*
+  - **Where:** `DrinkAssistantOrchestrator._execute_action_with_wrist` ([src/main.py](src/main.py))
+  - **Change:** Bowl drops #2–#5 (`-80..-85°`) succeeded 4/4 without wrist nudging. Skip `run_nudge` when `t.is_bowl_pick` is `True` (keeping `POCKET_CHECK` intact) so Attempt 1 goes straight to `DESCEND`.
