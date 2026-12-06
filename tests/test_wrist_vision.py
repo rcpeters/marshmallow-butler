@@ -1927,3 +1927,269 @@ def test_handle_request_saves_debug_overlay_on_infeasible_plan(monkeypatch) -> N
     assert orch.handle_request("put a marshmallow in the cup") is False
     assert len(saved) == 1
     assert saved[0].shape == raw_frame.shape
+
+
+def test_measure_cup_and_bowl_overlaps_gemini_calls_with_arm_motion(tmp_path) -> None:
+    import threading
+    from unittest.mock import MagicMock
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction, PlanResponse
+    from src.hardware.arm import GripResult
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.calibration import MatCalibration
+
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"sugar_cube": 0.005, "marshmallow": 0.003, "rigid_object": 0.006},
+        "item_point_z_m": {"marshmallow": 0.012},
+        "use_estimated_cup_height": True,
+        "cup_side_measure_enabled": True,
+        "cup_remeasure_distance_m": 0.045,
+        "cup_visual_change_threshold": 0.35,
+        "cup_inspect_min_height_m": 0.145,
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "cup_drop_clearance_m": 0.014,
+        "cup_transit_clearance_m": 0.035,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 10.0},
+            "contact_detection": {"enabled": False},
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.020,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "wrist_servo": {"enabled": False, "debug_dir": str(tmp_path)},
+        "bowl_picking": {
+            "fence_enabled": True,
+            "side_measure_enabled": True,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "min_pitch_deg": -55.0,
+        },
+        "cup_fencing": {"enabled": True, "default_cup_radius_m": 0.050},
+    }
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cup_box = [165, 315, 255, 405]
+    bowl_box = [160, 80, 260, 180]
+    bowl_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=cup_box,
+        cup_height_mm=78,
+        bowl_box=bowl_box,
+        bowl_rim_height_mm=80,
+        item_center_z_mm=20,
+    )
+
+    overhead = np.full((1000, 1000, 3), 40, dtype=np.uint8)
+    cv2.rectangle(overhead, (315, 165), (405, 255), (190, 90, 20), -1)
+    wrist_img = np.full((480, 640, 3), 120, dtype=np.uint8)
+    wrist_img[80:200, 100:260] = (230, 230, 230)
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = overhead
+    cams.capture_wrist.return_value = wrist_img
+    cams.encode_jpeg.return_value = b"jpg"
+
+    events: list[str] = []
+    ev_lock = threading.Lock()
+    cup_started = threading.Event()
+    bowl_started = threading.Event()
+    both_concurrent = threading.Event()
+
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm = MagicMock(home_pose_deg=home)
+
+    def _exec_wps(wps, **_kw):
+        labels = [w.label for w in wps]
+        if "BOWL_INSPECT" in labels:
+            assert cup_started.wait(timeout=2.0), "measure_cup did not start before BOWL_INSPECT motion"
+            with ev_lock:
+                events.append("bowl_inspect_motion")
+        elif "CUP_INSPECT" in labels:
+            with ev_lock:
+                events.append("cup_inspect_motion")
+        return GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+
+    def _move_home():
+        with ev_lock:
+            events.append("move_home")
+
+    def _measure_cup(*_a, **_kw):
+        cup_started.set()
+        with ev_lock:
+            events.append("measure_cup_start")
+        if bowl_started.wait(timeout=2.0):
+            both_concurrent.set()
+        with ev_lock:
+            events.append("measure_cup_end")
+        return CupMeasureResponse(cup_height_mm=104, cup_diameter_mm=84, reason="overlap test mug")
+
+    def _measure_bowl(*_a, **_kw):
+        bowl_started.set()
+        with ev_lock:
+            events.append("measure_bowl_start")
+        assert cup_started.wait(timeout=2.0)
+        both_concurrent.set()
+        with ev_lock:
+            events.append("measure_bowl_end")
+        return BowlMeasureResponse(
+            bowl_rim_height_mm=56, bowl_diameter_mm=148, item_center_z_mm=19, fill_level="low", reason="overlap test bowl"
+        )
+
+    arm.execute_waypoints.side_effect = _exec_wps
+    arm.move_home.side_effect = _move_home
+    brain = MagicMock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[bowl_act])
+    brain.measure_cup.side_effect = _measure_cup
+    brain.measure_bowl.side_effect = _measure_bowl
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}, "cameras": {"lens_cover_check": {"enabled": False}}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch.handle_request("put marshmallow in cup") is True
+    assert both_concurrent.is_set()
+    assert events.index("measure_cup_start") < events.index("bowl_inspect_motion")
+    assert orch._measured_cup is not None and orch._measured_cup.height_mm == 104
+    assert orch._measured_bowl is not None and orch._measured_bowl.rim_height_mm == 56
+
+
+def test_dual_camera_rig_persistent_handles_reuse_flush_reopen_and_close(monkeypatch) -> None:
+    import cv2
+
+    from src.hardware.cameras import DualCameraRig
+
+    good1 = np.full((120, 160, 3), (25, 38, 22), dtype=np.uint8)
+    good1[25:85, 35:125] = (230, 230, 230)
+    good2 = good1.copy()
+    good2[25:40, 35:50] = (180, 180, 180)
+    good3 = good1.copy()
+    good3[25:40, 35:50] = (120, 120, 120)
+
+    t_now = [100.0]
+
+    def _fake_monotonic() -> float:
+        return t_now[0]
+
+    monkeypatch.setattr("src.hardware.cameras.time.monotonic", _fake_monotonic)
+
+    created_caps: list[object] = []
+
+    class _FakeCap:
+        def __init__(self, frames: list[np.ndarray], *, fail_warm_grab: bool = False) -> None:
+            self._frames = list(frames)
+            self._idx = 0
+            self.opened = True
+            self.release_calls = 0
+            self.grab_calls = 0
+            self.retrieve_calls = 0
+            self._fail_warm_grab = fail_warm_grab
+
+        def isOpened(self) -> bool:
+            return self.opened
+
+        def set(self, *_args: object) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, np.ndarray]:
+            idx = min(self._idx, len(self._frames) - 1)
+            self._idx += 1
+            t_now[0] += 0.035
+            return True, self._frames[idx].copy()
+
+        def grab(self) -> bool:
+            self.grab_calls += 1
+            if self._fail_warm_grab:
+                return False
+            # 1st grab drains a fast buffered frame (0.001s), 2nd grab blocks waiting for fresh exposure (0.040s)
+            t_now[0] += 0.001 if self.grab_calls == 1 else 0.040
+            return True
+
+        def retrieve(self) -> tuple[bool, np.ndarray]:
+            self.retrieve_calls += 1
+            idx = min(self._idx, len(self._frames) - 1)
+            self._idx += 1
+            return True, self._frames[idx].copy()
+
+        def release(self) -> None:
+            self.opened = False
+            self.release_calls += 1
+
+    # Cap #1 fails on warm grab during 3rd capture -> triggers automatic reopen (Cap #2)
+    cap_specs = [
+        lambda: _FakeCap([good1, good1, good2], fail_warm_grab=False),
+        lambda: _FakeCap([good3, good3], fail_warm_grab=False),
+    ]
+
+    def _open_cap(*_a, **_kw):
+        cap = cap_specs.pop(0)()
+        created_caps.append(cap)
+        return cap
+
+    monkeypatch.setattr(cv2, "VideoCapture", _open_cap)
+
+    cams_cfg = {
+        "persistent": True,
+        "overhead": {"device": "/dev/video0", "width": 160, "height": 120, "fps": 30, "warmup_frames": 2, "flush_frames": 4},
+        "wrist": {"device": "/dev/video2", "width": 160, "height": 120, "fps": 30, "warmup_frames": 2, "flush_frames": 4},
+    }
+    with DualCameraRig(cams_cfg) as rig:
+        f1 = rig.capture_overhead()
+        f2 = rig.capture_overhead()
+        assert len(created_caps) == 1  # Reused open handle on 2nd capture!
+        assert created_caps[0].grab_calls == 2
+        assert created_caps[0].retrieve_calls == 1
+        assert not np.array_equal(f1, f2)
+
+        # Simulate stale/disconnected handle on 3rd capture -> closes and reopens cleanly
+        created_caps[0]._fail_warm_grab = True
+        f3 = rig.capture_overhead()
+        assert len(created_caps) == 2
+        assert created_caps[0].release_calls == 1
+        assert np.array_equal(f3, good3)
+
+    assert created_caps[1].release_calls == 1

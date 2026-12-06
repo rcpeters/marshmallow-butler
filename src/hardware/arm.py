@@ -171,7 +171,7 @@ class SafeSO101Arm:
         """Smoothly interpolate from current pose to target_deg at control_hz."""
         self.ensure_torque_enabled()
         goal = self.clamp_joints(target_deg)
-        dur = self.default_duration_s if duration_s is None else max(0.2, float(duration_s))
+        dur = self.default_duration_s if duration_s is None else max(0.10, float(duration_s))
 
         if self.dry_run:
             logger.info("[DRY-RUN] Move (%.2fs) -> %s", dur, {k: round(v, 1) for k, v in goal.items()})

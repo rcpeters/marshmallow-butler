@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import atexit
+import logging
+import threading
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -116,14 +122,83 @@ class CameraSpec:
     fps: int
     fourcc: str = "MJPG"
     warmup_frames: int = 5
+    flush_frames: int = 4
+
+
+def _open_capture(spec: CameraSpec) -> Any:
+    """Open and configure one V4L2 VideoCapture device with minimal buffer size."""
+    cap = cv2.VideoCapture(spec.device, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(spec.device)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open {spec.name} camera at {spec.device!r}.")
+
+    fourcc_code = cv2.VideoWriter_fourcc(*spec.fourcc)
+    cap.set(cv2.CAP_PROP_FOURCC, fourcc_code)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, spec.width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, spec.height)
+    cap.set(cv2.CAP_PROP_FPS, spec.fps)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
+
+
+def _read_with_blank_retry(
+    cap: Any, initial_frame: np.ndarray | None, timeout_s: float = 1.5
+) -> np.ndarray | None:
+    """Retry reads briefly if frame is missing or auto-exposure returned blank/washed-out."""
+    frame = initial_frame
+    if frame is None or is_frame_blank_or_washed_out(frame)[0]:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            ok, candidate = cap.read()
+            if ok and candidate is not None:
+                frame = candidate
+                if not is_frame_blank_or_washed_out(candidate)[0]:
+                    break
+            time.sleep(0.03)
+    return frame
 
 
 class DualCameraRig:
-    """On-demand snapshot capture for overhead and wrist USB webcams."""
+    """Persistent or on-demand snapshot capture for overhead and wrist USB webcams."""
 
     def __init__(self, cams_cfg: dict[str, Any]) -> None:
         self.overhead = self._spec_from_dict("overhead", cams_cfg["overhead"])
         self.wrist = self._spec_from_dict("wrist", cams_cfg["wrist"])
+        self._persistent = bool(cams_cfg.get("persistent", True))
+        self._handles: dict[str, Any] = {}
+        self._locks: dict[str, threading.Lock] = {
+            "overhead": threading.Lock(),
+            "wrist": threading.Lock(),
+        }
+        rig_ref = weakref.ref(self)
+
+        def _cleanup_on_exit() -> None:
+            rig = rig_ref()
+            if rig is not None:
+                rig.close()
+
+        atexit.register(_cleanup_on_exit)
+
+    def __enter__(self) -> DualCameraRig:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _close_handle(self, name: str) -> None:
+        cap = self._handles.pop(name, None)
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Release any persistent open camera handles."""
+        for name in list(self._locks):
+            with self._locks[name]:
+                self._close_handle(name)
 
     @staticmethod
     def _spec_from_dict(name: str, cfg: dict[str, Any]) -> CameraSpec:
@@ -138,41 +213,78 @@ class DualCameraRig:
             fps=int(cfg["fps"]),
             fourcc=str(cfg.get("fourcc", "MJPG")),
             warmup_frames=int(cfg.get("warmup_frames", 5)),
+            flush_frames=int(cfg.get("flush_frames", 4)),
         )
 
     @staticmethod
-    def _capture_spec(spec: CameraSpec) -> np.ndarray:
-        cap = cv2.VideoCapture(spec.device, cv2.CAP_V4L2)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(spec.device)
-        if not cap.isOpened():
-            raise RuntimeError(f"Failed to open {spec.name} camera at {spec.device!r}.")
+    def _read_warmup_frame(cap: Any, spec: CameraSpec) -> np.ndarray | None:
+        frame: np.ndarray | None = None
+        for _ in range(max(1, spec.warmup_frames)):
+            ok, candidate = cap.read()
+            if ok and candidate is not None:
+                frame = candidate
+        return _read_with_blank_retry(cap, frame, timeout_s=1.5)
 
+    @classmethod
+    def _open_and_warmup_handle(cls, spec: CameraSpec) -> tuple[Any, np.ndarray]:
+        cap = _open_capture(spec)
         try:
-            fourcc_code = cv2.VideoWriter_fourcc(*spec.fourcc)
-            cap.set(cv2.CAP_PROP_FOURCC, fourcc_code)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, spec.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, spec.height)
-            cap.set(cv2.CAP_PROP_FPS, spec.fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            frame = cls._read_warmup_frame(cap, spec)
+            if frame is None:
+                raise RuntimeError(f"Camera {spec.name} ({spec.device!r}) returned no frames.")
+            return cap, frame
+        except Exception:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            raise
 
-            frame: np.ndarray | None = None
-            for _ in range(max(1, spec.warmup_frames)):
-                ok, candidate = cap.read()
-                if ok and candidate is not None:
-                    frame = candidate
-
-            # Retry until auto-exposure settles or UVC webcam finishes cold-open spin-up
-            if frame is None or is_frame_blank_or_washed_out(frame)[0]:
-                deadline = time.monotonic() + 1.5
-                while time.monotonic() < deadline:
-                    ok, candidate = cap.read()
-                    if ok and candidate is not None:
+    @staticmethod
+    def _read_warm_handle(cap: Any, spec: CameraSpec) -> np.ndarray | None:
+        """Drain buffered frames via grab() and return a fresh non-blank frame, or None to reopen."""
+        frame: np.ndarray | None = None
+        if hasattr(cap, "grab") and hasattr(cap, "retrieve"):
+            for _ in range(max(1, spec.flush_frames)):
+                t0 = time.monotonic()
+                ok = cap.grab()
+                dt = time.monotonic() - t0
+                if not ok:
+                    return None
+                if dt >= 0.025:
+                    ok_ret, candidate = cap.retrieve()
+                    if ok_ret and candidate is not None:
                         frame = candidate
-                        if not is_frame_blank_or_washed_out(candidate)[0]:
-                            break
-                    time.sleep(0.03)
+                    break
+        if frame is None:
+            ok, candidate = cap.read()
+            if not ok or candidate is None:
+                return None
+            frame = candidate
+        return _read_with_blank_retry(cap, frame, timeout_s=1.5)
 
+    def _capture_persistent(self, spec: CameraSpec) -> np.ndarray:
+        if not self._persistent:
+            return self._capture_spec(spec)
+        lock = self._locks.setdefault(spec.name, threading.Lock())
+        with lock:
+            cap = self._handles.get(spec.name)
+            if cap is not None and cap.isOpened():
+                frame = self._read_warm_handle(cap, spec)
+                if frame is not None:
+                    return frame
+                logger.warning("Warm read failed on %s camera; reopening handle.", spec.name)
+                self._close_handle(spec.name)
+
+            cap, frame = self._open_and_warmup_handle(spec)
+            self._handles[spec.name] = cap
+            return frame
+
+    @classmethod
+    def _capture_spec(cls, spec: CameraSpec) -> np.ndarray:
+        cap = _open_capture(spec)
+        try:
+            frame = cls._read_warmup_frame(cap, spec)
             if frame is None:
                 raise RuntimeError(f"Camera {spec.name} ({spec.device!r}) returned no frames.")
             return frame
@@ -181,11 +293,11 @@ class DualCameraRig:
 
     def capture_overhead(self) -> np.ndarray:
         """Capture one fresh BGR frame from the overhead webcam."""
-        return self._capture_spec(self.overhead)
+        return self._capture_persistent(self.overhead)
 
     def capture_wrist(self) -> np.ndarray:
         """Capture one fresh BGR frame from the wrist webcam."""
-        return self._capture_spec(self.wrist)
+        return self._capture_persistent(self.wrist)
 
     def check_lens_covers(
         self,

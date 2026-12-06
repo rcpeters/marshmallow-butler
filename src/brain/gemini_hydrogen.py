@@ -120,16 +120,18 @@ class PlanResponse(BaseModel):
     feasible: bool = Field(
         description="True only if both a cup and the requested item(s) are clearly visible."
     )
+    actions: list[PickDropAction] = Field(
+        description=(
+            "REQUIRED ordered list of pick-and-drop actions. Must contain at least one PickDropAction "
+            "whenever feasible=true (NEVER return feasible=true with actions=[]); return [] ONLY when feasible=false."
+        ),
+    )
     spoken_reply: str = Field(
         description=(
             "Short wrap-up reply for TTS: if feasible=true, write in past/completed tense "
             "as if the drop just finished (e.g. 'All done, dropped in your cup!'); "
             "if feasible=false, explain what is missing."
         )
-    )
-    actions: list[PickDropAction] = Field(
-        default_factory=list,
-        description="Ordered list of pick-and-drop actions to fulfill the request.",
     )
     obstacle_bowl_box: list[int] | None = Field(
         default=None,
@@ -249,7 +251,7 @@ Given an overhead camera image of the workspace and a user's request:
    - 'marshmallow' for marshmallows or soft, squishy, foam, plush, or delicate items
    - 'sugar_cube' for sugar cubes or small crisp cubes/candies
    - 'rigid_object' for solid/rigid items (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys)
-4. Otherwise set feasible=true and output one action per requested item (or up to requested + 3 best-first distinct backup candidates if extra marshmallow backups are requested; max 5 delivered per run) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]):
+4. Otherwise set feasible=true and output one action per requested item (or up to requested + 3 best-first distinct backup candidates if extra marshmallow backups are requested; max 5 delivered per run) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]). NEVER return feasible=true with an empty actions=[] list; if you cannot localize at least one valid pick_point and cup_point, set feasible=false:
    - pick_point: exact center of mass / grasp center of the item.
    - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
    - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
@@ -261,6 +263,7 @@ Given an overhead camera image of the workspace and a user's request:
    - obstacle_bowl_box, obstacle_bowl_rim_height_mm (top-level on PlanResponse): ALWAYS set these whenever any supply bowl/container is visible anywhere on the workspace mat (even when all actions pick loose items on the flat mat), so the arm fences and detours around the bowl cleanly; leave them null ONLY if no bowl is visible.
 5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
+   - Always prefer closer items inside the inner top-down (-90 deg) reach zone (roughly within ~25 cm of the robot base) BEFORE farther items in the outer angled (-20 deg) reach zone, using outer far-reach items only when no clear closer items are available.
    - Prefer items clearly away from both the cup walls/handle and any bowl walls (at least ~10 cm from the cup rim and clear of the bowl rim) rather than one tucked beside the cup or bowl.
    - When picking from a bowl, pick a single treat near the middle of the inside of the bowl (targeting the center of one distinct item, not a gap between touching items), well clear of the bowl's inner walls. Never select any item crossed out with a red X.
 If feasible=true, write spoken_reply in completed/past tense as a brief wrap-up without stating item quantities/counts (e.g. 'All done!' — never future tense like 'I'll pick it up' and never claim a count like 'I dropped five'). Keep spoken_reply concise and friendly (1 short sentence)."""

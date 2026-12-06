@@ -1213,6 +1213,120 @@ def test_orchestrator_replans_alternate_pick_when_first_is_fenced(tmp_path, monk
     gk_mock.speak.assert_called_once_with("Here comes a clear marshmallow!")
     assert (tmp_path / "data" / "last_plan_debug.png").exists()
 
+
+def test_orchestrator_exhausts_local_plan_candidates_before_replanning_on_fence(tmp_path, monkeypatch) -> None:
+    """When plan.actions has [fenced, clear], try clear locally with 0 Gemini replan calls, and verify coarse Z steps."""
+    from unittest.mock import MagicMock
+    from src.brain.gemini_hydrogen import PlanResponse
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.ik_controller import _build_vertical_z_steps
+
+    monkeypatch.chdir(tmp_path)
+    home = {"shoulder_pan": -5.4, "shoulder_lift": -95.0, "elbow_flex": 181.0, "wrist_flex": -100.0, "wrist_roll": 0.4, "gripper": 19.9}
+    kin_cfg = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.50], [-0.001, 0.0, 0.50], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cfg = {
+        "arm": {"home_pose_deg": home, "joint_limits_deg": DEFAULT_JOINT_LIMITS_DEG},
+        "kinematics": kin_cfg,
+        "workspace": {
+            **_sample_workspace_cfg(),
+            "cup_rim_z_m": 0.078,
+            "cup_drop_z_m": 0.106,
+            "transit_z_m": 0.115,
+            "pitched_reach": {
+                "enabled": True,
+                "fallback_pitch_deg": -20.0,
+                "cup_fallback_pitch_deg": -20.0,
+                "pure_z_descent": True,
+                "z_step_m": 0.020,
+                "min_wrist_z_m": 0.055,
+                "approach_up_m": 0.050,
+            },
+            "cup_fencing": {
+                "enabled": True,
+                "default_cup_radius_m": 0.050,
+                "cup_margin_xy_m": 0.012,
+                "cup_margin_z_m": 0.015,
+                "wrist_camera_along_m": 0.045,
+                "wrist_camera_up_m": 0.035,
+                "wrist_camera_radius_m": 0.032,
+                "max_alternate_picks": 2,
+            },
+            "wrist_servo": {"enabled": False},
+        },
+        "brain": {"plan_image_max_width": 800, "plan_jpeg_quality": 78},
+    }
+    fenced_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[230, 480],
+        pick_box=[222, 472, 238, 488],
+        grasp_p1=[222, 480],
+        grasp_p2=[238, 480],
+        estimated_height_mm=14,
+        cup_point=[175, 480],
+        cup_box=[125, 420, 225, 540],
+        cup_height_mm=78,
+    )
+    clear_action = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[290, 340],
+        pick_box=[282, 332, 298, 348],
+        grasp_p1=[282, 340],
+        grasp_p2=[298, 340],
+        estimated_height_mm=14,
+        cup_point=[175, 480],
+        cup_box=[125, 420, 225, 540],
+        cup_height_mm=78,
+    )
+    brain_mock = MagicMock()
+    cams_mock = MagicMock()
+    arm_mock = MagicMock()
+    arm_mock.home_pose_deg = home
+    gk_mock = MagicMock()
+    gk_mock.generate_item_joke.return_value = "Quick pick!"
+
+    orch = DrinkAssistantOrchestrator(cfg, cal, brain_mock, cams_mock, arm_mock, gk_mock)
+    ok = orch._execute_plan(
+        PlanResponse(feasible=True, spoken_reply="Done!", actions=[fenced_action, clear_action]),
+        frame=np.zeros((1000, 1000, 3), dtype=np.uint8),
+        request_text="put 1 marshmallow in the cup",
+        target_marshmallow_drops=1,
+    )
+    assert ok is True
+    assert brain_mock.plan_task.call_count == 0
+    assert arm_mock.execute_waypoints.called
+
+    # Verify coarse 20mm vertical stepping produces 4 steps for 75mm with <=0.18s per step
+    coarse_wps = _build_vertical_z_steps(
+        SO101Kinematics(kin_cfg),
+        0.20,
+        0.02,
+        0.080,
+        0.005,
+        30.0,
+        0.0,
+        -90.0,
+        DEFAULT_JOINT_LIMITS_DEG,
+        step_m=0.020,
+        total_duration_s=0.70,
+    )
+    assert coarse_wps is not None and len(coarse_wps) == 4
+    assert all(wp.duration_s is not None and wp.duration_s <= 0.18 for wp in coarse_wps)
+
     # Tall mug in inner Green zone (r~0.184m, h=95mm): -90 clips wrist_flex & -20 hits shoulder, so steep -80deg rescues cleanly
     ws_tall_inner = {**cfg["workspace"], "cup_rim_z_m": 0.094, "cup_drop_z_m": 0.122, "transit_z_m": 0.130}
     plan_tall_inner = resolve_cup_safe_plan(

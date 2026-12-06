@@ -66,7 +66,7 @@ workspace:
     fallback_pitch_deg: -20.0     # Outer pick angle (deg from horizontal) when -90 deg cannot reach
     cup_fallback_pitch_deg: -20.0 # Outer cup drop angle when -90 deg cannot reach
     pure_z_descent: true          # Hover directly at (px, py, pz + approach_up_m) and descend purely in -Z
-    z_step_m: 0.008               # 8mm Cartesian -Z/+Z step interpolation (eliminates XY arc push)
+    z_step_m: 0.020               # 20mm Cartesian -Z/+Z step interpolation: 3-4 steps vs 10 while preventing XY arc push
     min_wrist_z_m: 0.055          # Minimum wrist axle Z height above tabletop mat (meters)
     approach_up_m: 0.050          # Vertical hover height above pick_z before pure -Z descent (meters)
     grip_pocket_inset_m: 0.0152   # TPU jaw pocket inset (+3.0mm along +R at -20 deg: 15.2*cos(20)=14.3mm vs 11.3mm)

@@ -1038,3 +1038,249 @@ def test_shortfall_replan_calls_gemini_again_and_speaks_retry_message() -> None:
     spoken2 = [str(c.args[0]).lower() for c in gk2.speak.call_args_list]
     assert "oh dear, please let me try again." in spoken2
     assert "i successfully had 2 drops — that was at least 2 marshmallows." in spoken2[-1]
+
+
+def test_call_plan_task_retries_once_on_contradictory_feasible_empty_actions() -> None:
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from src.brain.gemini_hydrogen import PickDropAction, PlanResponse
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.calibration import MatCalibration
+
+    schema = PlanResponse.model_json_schema()
+    assert "actions" in schema.get("required", [])
+    prop_keys = list((schema.get("properties") or {}).keys())
+    assert prop_keys.index("actions") < prop_keys.index("spoken_reply")
+
+    valid_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[500, 500],
+        pick_box=[480, 480, 520, 520],
+        grasp_p1=[500, 480],
+        grasp_p2=[500, 520],
+        estimated_height_mm=15,
+        cup_point=[300, 300],
+        cup_height_mm=78,
+    )
+    brain = MagicMock()
+    brain.plan_task.side_effect = [
+        PlanResponse(feasible=True, actions=[], spoken_reply="All done, dropped the marshmallows in your cup!"),
+        PlanResponse(feasible=True, actions=[valid_act], spoken_reply="All done!"),
+    ]
+    cal = MatCalibration(
+        homography=np.eye(3, dtype=float),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    orch = DrinkAssistantOrchestrator(
+        cfg={
+            "kinematics": _sample_kin_cfg(),
+            "workspace": {
+                "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 0.0}},
+                "item_pick_z_m": {"marshmallow": 0.001},
+            },
+            "brain": {},
+        },
+        calibration=cal,
+        brain=brain,
+        cameras=MagicMock(),
+        arm=MagicMock(home_pose_deg={}),
+    )
+
+    plan = orch._call_plan_task(b"jpg", "put 1 marshmallow in the cup")
+    assert brain.plan_task.call_count == 2
+    assert "feasible=true with actions=[]" in brain.plan_task.call_args_list[1].args[1]
+    assert len(plan.actions) == 1
+
+
+def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When both -90 deg and -20 deg picks exist, -90 deg is always preferred (single target, primary, and backup)."""
+    from src.brain.gemini_hydrogen import PickDropAction
+    from src.hardware.arm import GripResult
+    from src.skills.ik_controller import SO101Kinematics, parse_joint_limits, resolve_cup_safe_plan
+
+    kin_cfg = {
+        "base_height_m": 0.1072,
+        "shoulder_offset_x_m": 0.0264,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.4,
+        "gripper": 19.9,
+    }
+    arm_cfg = {
+        "home_pose_deg": home,
+        "joint_limits_deg": {
+            "shoulder_pan": [-110.0, 110.0],
+            "shoulder_lift": [-95.0, 95.0],
+            "elbow_flex": [-100.0, 181.0],
+            "wrist_flex": [-100.0, 110.0],
+            "wrist_roll": [-150.0, 150.0],
+            "gripper": [0.0, 100.0],
+        },
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"marshmallow": 0.001, "sugar_cube": 0.003, "rigid_object": 0.004},
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "use_estimated_cup_height": False,
+        "cup_side_measure_enabled": False,
+        "marshmallow_backup_candidates": 3,
+        "max_consecutive_fails": 3,
+        "cup_fencing": {"enabled": True},
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.020,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+            "grip_pocket_inset_m": 0.0152,
+            "fixed_jaw_clearance_m": 0.012,
+            "pick_z_offset_m": 0.008,
+            "open_clearance_m": 0.016,
+        },
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 10.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["marshmallow"],
+                "toy_soft_profile": {"enabled": True, "load_threshold": 250, "load_delta": 40},
+            },
+        },
+        "wrist_servo": {"enabled": False},
+        "bowl_picking": {"fence_enabled": False, "side_measure_enabled": False},
+    }
+
+    # 1) Single-target overlap zone (reachable at both -90 deg and -20 deg) must pick at -90 deg.
+    ik = SO101Kinematics(kin_cfg)
+    limits = parse_joint_limits(arm_cfg)
+    overlap_res = resolve_cup_safe_plan(
+        ik=ik,
+        pick_xyz=(0.200, 0.0, 0.001),
+        cup_xyz=(0.180, 0.180, 0.078),
+        item_type="marshmallow",
+        workspace_cfg=ws,
+        home_pose_deg=home,
+        joint_limits_deg=limits,
+        enforce_fence=False,
+    )
+    assert overlap_res.pick_pitch_deg == pytest.approx(-90.0)
+
+    def _mk_m(y: int, x: int) -> PickDropAction:
+        return PickDropAction(
+            item_type="marshmallow",
+            pick_point=[y, x],
+            pick_box=[y - 8, x - 8, y + 8, x + 8],
+            grasp_p1=[y - 8, x],
+            grasp_p2=[y + 8, x],
+            estimated_height_mm=15,
+            cup_point=[180, 180],
+        )
+
+    outer_20_1 = _mk_m(20, 320)
+    outer_20_2 = _mk_m(40, 320)
+    outer_20_3 = _mk_m(60, 320)
+    outer_20_4 = _mk_m(80, 320)
+    inner_90_1 = _mk_m(20, 200)
+    inner_90_2 = _mk_m(20, 165)
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.50),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+    empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=60, peak_current_ma=15.0)
+
+    # 2) Pre-cap promotion + lazy IK: 4 outer -20 deg candidates come first, inner -90 deg is 5th (past keep_limit=4).
+    #    _execute_plan must promote inner_90_1 BEFORE capping, pick it at -90 deg, and keep backups lazy (1 resolve call).
+    cams1 = MagicMock()
+    cams1.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams1.encode_jpeg.return_value = b"jpeg"
+    arm1 = MagicMock(home_pose_deg=home)
+    arm1.execute_waypoints.side_effect = [None, held_grip, None]
+    brain1 = MagicMock()
+    brain1.plan_task.return_value = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        actions=[outer_20_1, outer_20_2, outer_20_3, outer_20_4, inner_90_1],
+    )
+    orch1 = DrinkAssistantOrchestrator(
+        cfg={"arm": arm_cfg, "kinematics": kin_cfg, "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain1,
+        cameras=cams1,
+        arm=arm1,
+        gatekeeper=None,
+    )
+    seen_targets1 = []
+    orig_resolve1 = orch1._resolve_action_plan
+
+    def _spy_resolve1(action, t, ws_arg, jl_arg):
+        t_p, wps = orig_resolve1(action, t, ws_arg, jl_arg)
+        seen_targets1.append((action.pick_point, t_p.pick_pitch_deg))
+        return t_p, wps
+
+    monkeypatch.setattr(orch1, "_resolve_action_plan", _spy_resolve1)
+    assert orch1.handle_request("put 1 marshmallow in the cup") is True
+    assert len(seen_targets1) == 1
+    assert seen_targets1[0][0] == [20, 200]
+    assert seen_targets1[0][1] == pytest.approx(-90.0)
+
+    # 3) Backup ordering: if pick #1 (inner_90_1) misses, lazy backup selects inner_90_2 (-90 deg) ahead of outer_20_*.
+    cams2 = MagicMock()
+    cams2.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
+    cams2.encode_jpeg.return_value = b"jpeg"
+    arm2 = MagicMock(home_pose_deg=home)
+    arm2.execute_waypoints.side_effect = [
+        None, empty_grip,       # inner_90_1 misses
+        None, held_grip, None,  # inner_90_2 backup succeeds
+    ]
+    brain2 = MagicMock()
+    brain2.plan_task.return_value = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        actions=[outer_20_1, inner_90_1, outer_20_2, inner_90_2],
+    )
+    orch2 = DrinkAssistantOrchestrator(
+        cfg={"arm": arm_cfg, "kinematics": kin_cfg, "workspace": ws, "brain": {"verify_drops": False, "max_retries": 0}},
+        calibration=cal,
+        brain=brain2,
+        cameras=cams2,
+        arm=arm2,
+        gatekeeper=None,
+    )
+    seen_targets2 = []
+    orig_resolve2 = orch2._resolve_action_plan
+
+    def _spy_resolve2(action, t, ws_arg, jl_arg):
+        t_p, wps = orig_resolve2(action, t, ws_arg, jl_arg)
+        seen_targets2.append((action.pick_point, t_p.pick_pitch_deg))
+        return t_p, wps
+
+    monkeypatch.setattr(orch2, "_resolve_action_plan", _spy_resolve2)
+    assert orch2.handle_request("put 1 marshmallow in the cup") is True
+    assert len(seen_targets2) == 2
+    assert seen_targets2[0] == ([20, 200], pytest.approx(-90.0))
+    assert seen_targets2[1] == ([20, 165], pytest.approx(-90.0))
