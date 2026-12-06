@@ -438,7 +438,7 @@ def _build_vertical_z_steps(
     min_wrist_z_m: float | None = None,
     final_label: str = "DESCEND_TO_ITEM",
     mid_prefix: str = "DESCEND_STEP",
-    total_duration_s: float = 0.70,
+    total_duration_s: float = 0.60,
 ) -> list[Waypoint] | None:
     """Subdivide a vertical Z move into Cartesian IK steps so joint interpolation never pushes in XY."""
     dz_total = abs(z_end - z_start)
@@ -447,7 +447,7 @@ def _build_vertical_z_steps(
     else:
         n_steps = max(1, int(math.ceil(dz_total / step_m)))
 
-    step_dur = max(0.10, float(total_duration_s) / n_steps) if n_steps > 1 else float(total_duration_s)
+    step_dur = float(total_duration_s) / n_steps
     waypoints: list[Waypoint] = []
     for idx in range(1, n_steps + 1):
         frac = idx / n_steps
@@ -543,7 +543,7 @@ def _pitched_pick_waypoints(
                 min_wrist_z_m=min_wrist_z,
                 final_label="DESCEND_TO_ITEM",
                 mid_prefix="DESCEND_STEP",
-                total_duration_s=0.70,
+                total_duration_s=0.60,
             )
             lift_wps = _build_vertical_z_steps(
                 ik,
@@ -559,7 +559,7 @@ def _pitched_pick_waypoints(
                 min_wrist_z_m=min_wrist_z,
                 final_label="LIFT_VERTICAL",
                 mid_prefix="LIFT_VERTICAL_STEP",
-                total_duration_s=0.65,
+                total_duration_s=0.55,
             )
             if lift_wps is None:
                 lift_wps = _build_vertical_z_steps(
@@ -576,7 +576,7 @@ def _pitched_pick_waypoints(
                     min_wrist_z_m=min_wrist_z,
                     final_label="LIFT_VERTICAL",
                     mid_prefix="LIFT_VERTICAL_STEP",
-                    total_duration_s=0.65,
+                    total_duration_s=0.55,
                 )
             if descend_wps is None or lift_wps is None:
                 continue
@@ -868,7 +868,7 @@ def _bowl_steep_pick_waypoints(
                     min_wrist_z_m=min_wrist_z,
                     final_label="DESCEND_TO_ITEM",
                     mid_prefix="DESCEND_STEP",
-                    total_duration_s=0.70,
+                    total_duration_s=0.60,
                 )
                 lift_wps = _build_vertical_z_steps(
                     ik,
@@ -884,7 +884,7 @@ def _bowl_steep_pick_waypoints(
                     min_wrist_z_m=min_wrist_z,
                     final_label="LIFT_VERTICAL",
                     mid_prefix="LIFT_VERTICAL_STEP",
-                    total_duration_s=0.65,
+                    total_duration_s=0.55,
                 )
                 if descend_wps is not None and lift_wps is not None:
                     lift_clear = _try_solve_ik_within_limits(
@@ -1001,7 +1001,7 @@ def resolve_cup_safe_plan(
             step_m=z_step_m,
             final_label="DESCEND_TO_ITEM",
             mid_prefix="DESCEND_STEP",
-            total_duration_s=0.70,
+            total_duration_s=0.60,
         )
         if pre_grasp is not None
         else None
@@ -1040,8 +1040,8 @@ def resolve_cup_safe_plan(
                     step_m=z_step_m,
                     final_label="LIFT_VERTICAL",
                     mid_prefix="LIFT_VERTICAL_STEP",
-                    total_duration_s=0.65,
-                ) or [Waypoint("LIFT_VERTICAL", lift_clear, duration_s=0.65)]
+                    total_duration_s=0.55,
+                ) or [Waypoint("LIFT_VERTICAL", lift_clear, duration_s=0.55)]
                 pick_stage = [
                     Waypoint("PRE_GRASP", pre_grasp),
                     *descend_wps,
@@ -1065,7 +1065,7 @@ def resolve_cup_safe_plan(
                     step_m=z_step_m,
                     final_label="LIFT_VERTICAL",
                     mid_prefix="LIFT_VERTICAL_STEP",
-                    total_duration_s=0.65,
+                    total_duration_s=0.55,
                 )
                 if upright_scale is not None and upright_open is not None and lv_wps is not None:
                     pick_stage = [
@@ -1618,7 +1618,7 @@ def build_bowl_probe_lift_waypoints(
             min_wrist_z_m=min_wrist_z,
             final_label="LIFT_VERTICAL",
             mid_prefix="LIFT_VERTICAL_STEP",
-            total_duration_s=0.65,
+            total_duration_s=0.55,
         )
         if vert_wps:
             return [*vert_wps, *tail_clear]
@@ -1680,7 +1680,7 @@ def build_bowl_probe_reenter_waypoints(
         min_wrist_z_m=min_wrist_z,
         final_label="DESCEND_TO_ITEM",
         mid_prefix="DESCEND_STEP",
-        total_duration_s=0.70,
+        total_duration_s=0.60,
     )
     if not descend_wps:
         return None

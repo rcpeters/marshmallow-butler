@@ -699,3 +699,150 @@ def test_xyz_telemetry_prints_orig_curr_and_delta(capsys) -> None:
     assert "Delta  : dx=+5.0mm dy=+2.0mm dz=+0.0mm (dr=+5.0mm)" in out
     assert "CmdComp: (0.3066, 0.0020, 0.0171) m" in out
     assert "comp=ON" in out
+
+
+def test_continuous_vertical_trajectory_streaming_and_sync_write(monkeypatch) -> None:
+    """Vertical DESCEND_STEP/LIFT_VERTICAL_STEP chains stream in one S-curve via GroupSyncWrite."""
+    from unittest.mock import MagicMock
+
+    from src.hardware.arm import GripResult, SafeSO101Arm
+    from src.hardware.feetech_bus import ArmCalibration, FeetechArmBus, JointCalibration
+    from src.skills.ik_controller import ARM_JOINTS, Waypoint
+
+    # 1) FeetechArmBus.write_positions encodes little-endian [lo, hi] and clamps to [0, 4095]
+    class _FakeSyncWrite:
+        def __init__(self) -> None:
+            self.cleared = 0
+            self.params: list[tuple[int, list[int]]] = []
+            self.tx_calls = 0
+
+        def clearParam(self) -> None:
+            self.cleared += 1
+            self.params.clear()
+
+        def addParam(self, mid: int, data: list[int]) -> bool:
+            self.params.append((mid, list(data)))
+            return True
+
+        def txPacket(self) -> int:
+            self.tx_calls += 1
+            self.last_tx = list(self.params)
+            return 0
+
+    bus = FeetechArmBus(port="/dev/null")
+    fake_sw = _FakeSyncWrite()
+    bus._sync_write_pos = fake_sw
+    bus._comm_success = 0
+    bus.write_positions({1: 2048, 2: -5, 3: 5000})
+    assert fake_sw.tx_calls == 1
+    assert fake_sw.cleared == 2
+    assert fake_sw.last_tx == [
+        (1, [2048 & 0xFF, (2048 >> 8) & 0xFF]),
+        (2, [0, 0]),
+        (3, [4095 & 0xFF, (4095 >> 8) & 0xFF]),
+    ]
+
+    # 2) execute_waypoints streams DESCEND_STEP_* -> DESCEND_TO_ITEM & LIFT_VERTICAL_STEP_* -> LIFT_VERTICAL
+    monkeypatch.setattr("src.hardware.arm.time.sleep", lambda _s: None)
+    t_now = [0.0]
+
+    def _fake_mono() -> float:
+        t_now[0] += 0.005
+        return t_now[0]
+
+    monkeypatch.setattr("src.hardware.arm.time.monotonic", _fake_mono)
+
+    cal = ArmCalibration(
+        robot_id="test",
+        joints={
+            name: JointCalibration(motor_id=i + 1, zero_tick=2048, min_tick=0, max_tick=4095)
+            for i, name in enumerate(ARM_JOINTS)
+        },
+    )
+    arm = SafeSO101Arm(
+        {
+            "port": "/dev/null",
+            "id": "test",
+            "control_hz": 50,
+            "move_duration_s": 0.4,
+            "home_pose_deg": {j: 0.0 for j in ARM_JOINTS},
+            "joint_limits_deg": {
+                "shoulder_pan": [-110.0, 110.0],
+                "shoulder_lift": [-95.0, 95.0],
+                "elbow_flex": [-100.0, 181.0],
+                "wrist_flex": [-100.0, 110.0],
+                "wrist_roll": [-150.0, 150.0],
+                "gripper": [0.0, 100.0],
+            },
+        },
+        dry_run=False,
+    )
+    arm._calibration = cal
+    arm._torque_enabled = True
+
+    read_calls = {"n": 0}
+    pose_ticks = {j: 2048 for j in ARM_JOINTS}
+    written_batches: list[dict[int, int]] = []
+
+    live_bus = MagicMock(spec=FeetechArmBus)
+    live_bus._sync_write_pos = fake_sw
+
+    def _read_all(mids):
+        read_calls["n"] += 1
+        return {name: pose_ticks[name] for name in mids}
+
+    def _write_positions(motor_ticks: dict[int, int]) -> None:
+        written_batches.append(dict(motor_ticks))
+        for j in ARM_JOINTS:
+            pose_ticks[j] = motor_ticks[cal.joints[j].motor_id]
+
+    live_bus.read_all_positions.side_effect = _read_all
+    live_bus.write_positions.side_effect = _write_positions
+    arm._bus = live_bus
+
+    def _pose(**ov: float) -> dict[str, float]:
+        p = {j: 0.0 for j in ARM_JOINTS}
+        p.update(ov)
+        return p
+
+    held = GripResult(contact_detected=True, final_pct=15.0, peak_load=305, peak_current_ma=60.0)
+
+    def _fake_close(**_kw):
+        pose_ticks["gripper"] = cal.joints["gripper"].pct_to_tick(15.0)
+        return held
+
+    monkeypatch.setattr(arm, "close_gripper_until_contact", _fake_close)
+
+    wps = [
+        Waypoint("PRE_GRASP", _pose(shoulder_lift=0.0, gripper=60.0), duration_s=0.2),
+        Waypoint("DESCEND_STEP_1", _pose(shoulder_lift=-10.0, gripper=60.0), duration_s=0.15),
+        Waypoint("DESCEND_STEP_2", _pose(shoulder_lift=-20.0, gripper=60.0), duration_s=0.15),
+        Waypoint("DESCEND_STEP_3", _pose(shoulder_lift=-30.0, gripper=60.0), duration_s=0.15),
+        Waypoint("DESCEND_TO_ITEM", _pose(shoulder_lift=-40.0, gripper=60.0), duration_s=0.15),
+        Waypoint("GRASP_MARSHMALLOW", _pose(shoulder_lift=-40.0, gripper=0.0), duration_s=0.6),
+        Waypoint("LIFT_VERTICAL_STEP_1", _pose(shoulder_lift=-25.0, gripper=0.0), duration_s=0.15),
+        Waypoint("LIFT_VERTICAL_STEP_2", _pose(shoulder_lift=-12.0, gripper=0.0), duration_s=0.15),
+        Waypoint("LIFT_VERTICAL", _pose(shoulder_lift=0.0, gripper=0.0), duration_s=0.15),
+        Waypoint("LIFT_CLEAR", _pose(shoulder_lift=5.0, gripper=0.0), duration_s=0.2),
+    ]
+    res = arm.execute_waypoints(
+        wps,
+        contact_cfg={"enabled": True, "recheck_after_lift": False},
+    )
+    assert res == held
+    # Only 4 pose readbacks (PRE_GRASP, whole DESCEND chain, whole LIFT chain, LIFT_CLEAR) instead of 9!
+    assert read_calls["n"] == 4
+
+    # Check DESCEND trajectory batches (after first 10 PRE_GRASP ticks = 0.2s * 50Hz)
+    descend_batches = written_batches[10 : 10 + 30]  # 0.60s * 50Hz = 30 ticks
+    sl_ticks = [b[2] for b in descend_batches]
+    diffs = [sl_ticks[i] - sl_ticks[i + 1] for i in range(len(sl_ticks) - 1)]
+    assert all(d >= 0 for d in diffs)  # Monotonic continuous descent
+    # Single outer S-curve keeps midpoint velocity strictly positive (no stop-and-go dips to 0 in middle third)
+    assert all(d > 5 for d in diffs[8:22])
+    assert cal.joints["shoulder_lift"].tick_to_deg(sl_ticks[-1]) == pytest.approx(-40.0, abs=0.2)
+
+    # Check LIFT_VERTICAL batches locked gripper to final_pct=15.0%
+    lift_batches = written_batches[40 : 40 + 22]  # round(0.45s * 50Hz) = 22 ticks
+    expected_grip_tick = cal.joints["gripper"].pct_to_tick(15.0)
+    assert all(abs(b[6] - expected_grip_tick) <= 1 for b in lift_batches)

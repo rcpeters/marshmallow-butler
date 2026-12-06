@@ -167,6 +167,35 @@ class SafeSO101Arm:
         raw_ticks = self._bus.read_all_positions(motor_map)
         return ticks_to_joints(raw_ticks, self._calibration)
 
+    def _write_pose_ticks(self, ticks: dict[str, int]) -> None:
+        assert self._bus is not None and self._calibration is not None
+        if isinstance(self._bus, FeetechArmBus) and self._bus._sync_write_pos is not None:
+            motor_ticks = {self._calibration.joints[j].motor_id: ticks[j] for j in ARM_JOINTS}
+            self._bus.write_positions(motor_ticks)
+            return
+        for j in ARM_JOINTS:
+            self._bus.write_position(self._calibration.joints[j].motor_id, ticks[j])
+
+    def _stream_interpolated_trajectory(self, knots: list[dict[str, float]], duration_s: float) -> None:
+        """Stream a global cosine S-curve through sequential pose knots with monotonic deadline pacing."""
+        assert self._calibration is not None
+        n_seg = len(knots) - 1
+        steps = max(1, int(round(duration_s * self.control_hz)))
+        dt = duration_s / steps
+        t_start = time.monotonic()
+        for step in range(1, steps + 1):
+            t = step / steps
+            alpha = 0.5 * (1.0 - math.cos(math.pi * t))
+            s = alpha * n_seg
+            seg = n_seg - 1 if step == steps else min(n_seg - 1, int(s))
+            u = 1.0 if step == steps else (s - seg)
+            q0, q1 = knots[seg], knots[seg + 1]
+            interp = {j: q0[j] + (q1[j] - q0[j]) * u for j in ARM_JOINTS}
+            self._write_pose_ticks(joints_to_ticks(interp, self._calibration))
+            rem = (t_start + step * dt) - time.monotonic()
+            if rem > 0.0:
+                time.sleep(rem)
+
     def move_to_joints(self, target_deg: dict[str, float], duration_s: float | None = None) -> None:
         """Smoothly interpolate from current pose to target_deg at control_hz."""
         self.ensure_torque_enabled()
@@ -180,19 +209,33 @@ class SafeSO101Arm:
 
         assert self._bus is not None and self._calibration is not None
         start = self.get_current_pose_deg()
-        steps = max(1, int(dur * self.control_hz))
-        dt = dur / steps
-        for step in range(1, steps + 1):
-            t = step / steps
-            alpha = 0.5 * (1.0 - math.cos(math.pi * t))
-            interp = {
-                j: start[j] + (goal[j] - start[j]) * alpha
-                for j in ARM_JOINTS
-            }
-            ticks = joints_to_ticks(interp, self._calibration)
-            for j in ARM_JOINTS:
-                self._bus.write_position(self._calibration.joints[j].motor_id, ticks[j])
-            time.sleep(dt)
+        self._stream_interpolated_trajectory([start, goal], dur)
+
+    def move_through_waypoints(self, targets_deg: list[dict[str, float]], duration_s: float) -> None:
+        """Stream through intermediate joint knots under one continuous cosine S-curve without stopping."""
+        if not targets_deg:
+            return
+        if len(targets_deg) == 1:
+            self.move_to_joints(targets_deg[0], duration_s=duration_s)
+            return
+
+        self.ensure_torque_enabled()
+        goals = [self.clamp_joints(p) for p in targets_deg]
+        dur = max(0.10, float(duration_s))
+
+        if self.dry_run:
+            logger.info(
+                "[DRY-RUN] Stream %d knots (%.2fs) -> %s",
+                len(goals),
+                dur,
+                {k: round(v, 1) for k, v in goals[-1].items()},
+            )
+            self._virtual_pose = goals[-1]
+            return
+
+        assert self._bus is not None and self._calibration is not None
+        start = self.get_current_pose_deg()
+        self._stream_interpolated_trajectory([start, *goals], dur)
 
     def read_arm_loads(self, joints: tuple[str, ...] = ARM_GUARD_JOINTS) -> dict[str, int]:
         """Read signed STS3215 Present Load (-1000..1000) for selected arm joints."""
@@ -300,6 +343,7 @@ class SafeSO101Arm:
             )
 
         final_ticks = joints_to_ticks(goal, self._calibration)
+        t_start = time.monotonic()
         for step in range(1, steps + 1):
             t = step / steps
             alpha = 0.5 * (1.0 - math.cos(math.pi * t))
@@ -308,9 +352,10 @@ class SafeSO101Arm:
                 for j in ARM_JOINTS
             }
             ticks = joints_to_ticks(interp, self._calibration)
-            for j in ARM_JOINTS:
-                self._bus.write_position(self._calibration.joints[j].motor_id, ticks[j])
-            time.sleep(dt)
+            self._write_pose_ticks(ticks)
+            rem = (t_start + step * dt) - time.monotonic()
+            if rem > 0.0:
+                time.sleep(rem)
 
             if step % poll_every != 0 and step != steps:
                 continue
@@ -614,7 +659,41 @@ class SafeSO101Arm:
                 "torque_limit": int(contact_cfg.get("torque_limit", 450)),
             }
 
-        for wp in waypoints:
+        idx = 0
+        n_wps = len(waypoints)
+        while idx < n_wps:
+            wp = waypoints[idx]
+            if wp.label.startswith("DESCEND_STEP_") or wp.label.startswith("LIFT_VERTICAL_STEP_"):
+                is_descend = wp.label.startswith("DESCEND_STEP_")
+                step_prefix = "DESCEND_STEP_" if is_descend else "LIFT_VERTICAL_STEP_"
+                final_label = "DESCEND_TO_ITEM" if is_descend else "LIFT_VERTICAL"
+                chain: list[Waypoint] = []
+                while idx < n_wps and waypoints[idx].label.startswith(step_prefix):
+                    chain.append(waypoints[idx])
+                    idx += 1
+                if idx < n_wps and waypoints[idx].label == final_label:
+                    chain.append(waypoints[idx])
+                    idx += 1
+                chain_poses: list[dict[str, float]] = []
+                for cw in chain:
+                    cpose = dict(cw.joints_deg)
+                    if not is_descend and locked_grip_pct is not None:
+                        cpose["gripper"] = locked_grip_pct
+                    chain_poses.append(cpose)
+                chain_dur = sum(
+                    float(cw.duration_s) if cw.duration_s is not None else self.default_duration_s
+                    for cw in chain
+                )
+                logger.info(
+                    "Executing continuous trajectory: %s -> %s (%d knots, %.2fs)",
+                    chain[0].label,
+                    chain[-1].label,
+                    len(chain),
+                    chain_dur,
+                )
+                self.move_through_waypoints(chain_poses, duration_s=chain_dur)
+                continue
+
             logger.info("Executing waypoint: %s", wp.label)
             joints = dict(wp.joints_deg)
             if use_contact and wp.label.startswith("GRASP_"):
@@ -624,6 +703,7 @@ class SafeSO101Arm:
                     squeeze_extra_pct=float(contact_cfg.get("squeeze_extra_pct", 3.0)),
                 )
                 locked_grip_pct = grip_result.final_pct
+                idx += 1
                 continue
 
             if locked_grip_pct is not None and (
@@ -647,6 +727,7 @@ class SafeSO101Arm:
                     **tactile_kwargs,
                 )
                 locked_grip_pct = grip_result.final_pct
+            idx += 1
         return grip_result
 
     def move_home(self) -> None:

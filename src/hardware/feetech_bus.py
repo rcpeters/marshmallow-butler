@@ -134,6 +134,7 @@ class FeetechArmBus:
         self._port_handler: Any = None
         self._packet_handler: Any = None
         self._comm_success: int = 0
+        self._sync_write_pos: Any = None
 
     def open(self) -> None:
         import scservo_sdk as scs
@@ -147,8 +148,15 @@ class FeetechArmBus:
         if not self._port_handler.setBaudRate(self.baudrate):
             self._port_handler.closePort()
             raise RuntimeError(f"Failed to set baudrate {self.baudrate} on {self.port}")
+        gsw_cls = getattr(scs, "GroupSyncWrite", None)
+        self._sync_write_pos = (
+            gsw_cls(self._port_handler, self._packet_handler, STS_REG_GOAL_POSITION_L, 2)
+            if gsw_cls is not None
+            else None
+        )
 
     def close(self) -> None:
+        self._sync_write_pos = None
         if self._port_handler is not None:
             self._port_handler.closePort()
             self._port_handler = None
@@ -199,6 +207,21 @@ class FeetechArmBus:
         )
         if comm != self._comm_success or err != 0:
             raise RuntimeError(f"Failed writing motor ID {motor_id}: comm={comm}, err={err}")
+
+    def write_positions(self, motor_ticks: dict[int, int]) -> None:
+        """Write goal ticks for multiple motors in a single GroupSyncWrite packet when available."""
+        if self._sync_write_pos is not None:
+            self._sync_write_pos.clearParam()
+            for mid, tick in motor_ticks.items():
+                clamped = max(0, min(STS_STEPS_PER_REV - 1, int(tick)))
+                self._sync_write_pos.addParam(mid, [clamped & 0xFF, (clamped >> 8) & 0xFF])
+            comm = self._sync_write_pos.txPacket()
+            self._sync_write_pos.clearParam()
+            if comm != self._comm_success:
+                raise RuntimeError(f"Failed sync-writing motor positions: comm={comm}")
+            return
+        for mid, tick in motor_ticks.items():
+            self.write_position(mid, tick)
 
     def read_load(self, motor_id: int) -> int:
         """Read signed STS3215 Present Load (-1000..1000, i.e. tenths of percent)."""
