@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import logging
 import math
+import queue
 import re
 import threading
 import time
@@ -510,6 +511,7 @@ class DrinkAssistantOrchestrator:
         frame: Any,
         *,
         allow_cup: bool = True,
+        announce: bool = True,
     ) -> bool:
         """Slide wrist camera to angled side views for new/moved/swapped cup and/or bowl in one trip.
 
@@ -694,16 +696,17 @@ class DrinkAssistantOrchestrator:
             measure_msg = "One moment, I'm measuring the bowl."
 
         speak_thread: threading.Thread | None = None
-        if self.gatekeeper is not None:
-            speak_thread = threading.Thread(
-                target=self._speak,
-                args=(measure_msg,),
-                daemon=True,
-                name="MeasureAnnounce",
-            )
-            speak_thread.start()
-        else:
-            self._speak(measure_msg)
+        if announce:
+            if self.gatekeeper is not None:
+                speak_thread = threading.Thread(
+                    target=self._speak,
+                    args=(measure_msg,),
+                    daemon=True,
+                    name="MeasureAnnounce",
+                )
+                speak_thread.start()
+            else:
+                self._speak(measure_msg)
 
         debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
         overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
@@ -834,6 +837,69 @@ class DrinkAssistantOrchestrator:
                 pool.shutdown(wait=True)
             if speak_thread is not None:
                 speak_thread.join(timeout=15.0)
+
+    def premeasure_scene(self, *, announce: bool = False) -> bool:
+        """Silently detect and side-measure any visible cup/bowl at startup before requests arrive."""
+        if self.brain is None or getattr(self.arm, "dry_run", False) is True:
+            return False
+        ws = self.cfg.get("workspace") or {}
+        bcfg = ws.get("bowl_picking") or {}
+        if not bool(ws.get("cup_side_measure_enabled", False)) and not bool(
+            bcfg.get("side_measure_enabled", True)
+        ):
+            return False
+
+        t0 = time.monotonic()
+        try:
+            frame = self.cameras.capture_overhead()
+            self._assert_frame_uncovered(frame, "overhead")
+            overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
+            plan = self._call_plan_task(
+                overhead_jpeg,
+                "locate 1 marshmallow and the cup so I can measure the cup and bowl",
+            )
+        except Exception as exc:
+            logger.warning("Startup cup/bowl pre-measure planning failed (%s); continuing.", exc)
+            return False
+
+        if not isinstance(plan, PlanResponse) or not plan.actions:
+            logger.info("Startup pre-measure found no tabletop target actions; skipping.")
+            return False
+
+        prescan_plan = plan
+        obs_box, obs_rim = self._extract_plan_obstacle_bowl(plan)
+        if obs_box is not None and not any(
+            a.bowl_box is not None or a.bowl_rim_height_mm is not None for a in plan.actions
+        ):
+            first_with_bowl = plan.actions[0].model_copy(
+                update={
+                    "bowl_box": list(obs_box),
+                    "bowl_rim_height_mm": obs_rim if obs_rim is not None else plan.actions[0].bowl_rim_height_mm,
+                }
+            )
+            prescan_plan = plan.model_copy(update={"actions": [first_with_bowl, *plan.actions[1:]]})
+
+        measured = False
+        try:
+            bowl_fresh = self._maybe_measure_cup_and_bowl(
+                prescan_plan,
+                frame,
+                allow_cup=True,
+                announce=announce,
+            )
+            measured = bowl_fresh or self._measured_cup is not None or self._measured_bowl is not None
+        finally:
+            try:
+                self.arm.relax_at_home()
+            except Exception as exc:
+                logger.warning("Failed to relax arm after startup pre-measure: %s", exc)
+        logger.info(
+            "Startup scene pre-measure finished in %.2fs (cup=%s, bowl=%s).",
+            time.monotonic() - t0,
+            "cached" if self._measured_cup is not None else "none",
+            "cached" if self._measured_bowl is not None else "none",
+        )
+        return measured
 
     def _speak(self, message: str) -> None:
         if not message:
@@ -2684,11 +2750,29 @@ def run_voice_loop(
 ) -> None:
     """Listen via live Whisper ASR (or stdin), gate with local Gemma, and dispatch."""
     voice_cfg = orchestrator.cfg["voice"]
-    gatekeeper.warmup_tts()
-    gatekeeper.warmup_llm()
-    ready_greeting = "At your service. Mr. S More here, ready to help."
-    print(f"[ROBOT] {ready_greeting}")
-    gatekeeper.speak(ready_greeting)
+    ws_cfg = orchestrator.cfg.get("workspace") or {}
+    asr: WhisperASRClient | None = None
+    asr_queue: queue.Queue[str] | None = None
+    asr_thread: threading.Thread | None = None
+    stop_event = threading.Event()
+
+    with gatekeeper.suppress_listening():
+        if not use_stdin:
+            asr = WhisperASRClient(voice_cfg)
+            asr_queue, asr_thread, stop_event = asr.start_background(
+                lambda: gatekeeper.is_muted,
+                stop_event=stop_event,
+            )
+        gatekeeper.warmup_tts()
+        gatekeeper.warmup_llm()
+        if bool(ws_cfg.get("startup_premeasure", False)):
+            try:
+                orchestrator.premeasure_scene(announce=False)
+            except Exception as exc:
+                logger.warning("Startup scene pre-measure failed (%s); continuing.", exc)
+        ready_greeting = "At your service. Mr. S More here, ready to help."
+        print(f"[ROBOT] {ready_greeting}")
+        gatekeeper.speak(ready_greeting)
 
     if use_stdin:
         print("Voice gatekeeper active (stdin mode). Waiting for transcripts...")
@@ -2704,15 +2788,20 @@ def run_voice_loop(
         f"Voice gatekeeper active (mic={voice_cfg.get('capture_device', 'default')}, "
         f"speaker={voice_cfg.get('playback_device', 'default')}). Listening..."
     )
-    asr = WhisperASRClient(voice_cfg)
-    stop_event = threading.Event()
+    assert asr_queue is not None
     try:
-        for transcript in asr.iter_utterances(lambda: gatekeeper.is_muted, stop_event=stop_event):
+        while not stop_event.is_set():
+            try:
+                transcript = asr_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
             handle_voice_transcript(orchestrator, gatekeeper, transcript)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
+        if asr_thread is not None:
+            asr_thread.join(timeout=3.0)
 
 
 def check_startup_lens_covers(
@@ -2810,6 +2899,11 @@ def main() -> None:
         action="store_true",
         help="Skip startup and per-pick camera lens-cover checks.",
     )
+    parser.add_argument(
+        "--no-premeasure",
+        action="store_true",
+        help="Skip startup silent cup/bowl pre-measurement in voice mode.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -2817,6 +2911,8 @@ def main() -> None:
     cfg = load_hardware_config(args.config)
     if args.skip_camera_check:
         cfg.setdefault("cameras", {}).setdefault("lens_cover_check", {})["enabled"] = False
+    if args.no_premeasure:
+        cfg.setdefault("workspace", {})["startup_premeasure"] = False
     if args.no_wrist_servo:
         cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["enabled"] = False
     if args.grip_check_logic is not None:

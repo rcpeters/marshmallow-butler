@@ -87,6 +87,7 @@ workspace:
     marshmallow: 0.012
   use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
   cup_side_measure_enabled: true # Slide wrist cam to angled side view for new/moved/swapped cups
+  startup_premeasure: true # Pre-measure stationary cup/bowl at voice startup before listening
   cup_remeasure_distance_m: 0.045 # Re-measure if cup center moves > 4.5cm from cached position
   cup_visual_change_threshold: 0.35 # Re-measure if outer-ring LAB hist distance > threshold (mug swap)
   cup_inspect_min_height_m: 0.145 # Conservative tall-cup clearance height before side measurement

@@ -57,7 +57,7 @@ Request: `"Bye Marshmallows please."` (5/5 bowl drops succeeded; cold cache for 
   - **Where:** `fast_match_transcript` ([src/voice/prompts.py](src/voice/prompts.py))
   - **Change:** Instantly match common plural/counted marshmallow triggers (and Whisper mishears like `"bye marshmallows please"` -> `"put 5 marshmallows in the cup"`) in Python (`0 ms`) instead of calling Gemma (`1.7 s`).
 
-- [ ] **#5 — Overlap startup greeting + ASR init & optional idle cup/bowl pre-scan** *(est. `~4–6 s` faster ready-to-listen, or `~6.3 s` saved on first request)*
+- [x] **#5 — Overlap startup greeting + ASR init & optional idle cup/bowl pre-scan** *(est. `~4–6 s` faster ready-to-listen, or `~6.3 s` saved on first request)*
   - **Where:** `run_voice_loop` & `DrinkAssistantOrchestrator` ([src/main.py](src/main.py))
   - **Change:** Open the Whisper ASR session concurrently while Kokoro/Gemma warm up and speak the startup greeting; optionally pre-measure any visible cup/bowl during idle startup so the first voice command hits a warm cache (`0 s` inspection).
 

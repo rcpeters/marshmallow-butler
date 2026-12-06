@@ -457,12 +457,12 @@ class WhisperASRClient:
             reader_thread.join(timeout=2.0)
             await asyncio.to_thread(self._close_session, session_id)
 
-    def iter_utterances(
+    def start_background(
         self,
         is_muted: Callable[[], bool],
         stop_event: threading.Event | None = None,
-    ) -> Iterator[str]:
-        """Continuously yield completed ASR utterances, reconnecting cleanly on timeout."""
+    ) -> tuple[queue.Queue[str], threading.Thread, threading.Event]:
+        """Start the Whisper ASR background session immediately and return its queue, thread, and stop event."""
         stop = stop_event or threading.Event()
         out_queue: queue.Queue[str] = queue.Queue()
 
@@ -477,6 +477,15 @@ class WhisperASRClient:
 
         thread = threading.Thread(target=_runner, daemon=True, name="WhisperASRRunner")
         thread.start()
+        return out_queue, thread, stop
+
+    def iter_utterances(
+        self,
+        is_muted: Callable[[], bool],
+        stop_event: threading.Event | None = None,
+    ) -> Iterator[str]:
+        """Continuously yield completed ASR utterances, reconnecting cleanly on timeout."""
+        out_queue, thread, stop = self.start_background(is_muted, stop_event=stop_event)
         try:
             while not stop.is_set():
                 try:

@@ -1390,3 +1390,192 @@ def test_fast_match_transcript_handles_counted_plural_and_asr_homophones() -> No
     assert handle_voice_transcript(orch, gk, "Bye Marshmallows please.") is True
     gk.evaluate_transcript.assert_not_called()
     orch.handle_request.assert_called_once_with("put 5 marshmallows in the cup", pre_speak="Right away!")
+
+
+def test_startup_overlaps_asr_init_and_premeasures_cup_and_bowl(tmp_path, monkeypatch) -> None:
+    """Speedup #5: ASR starts in background while warming up, greeting, and silently pre-measuring cup/bowl."""
+    from contextlib import contextmanager
+    import queue
+    import threading
+    import cv2
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction
+    from src.hardware.arm import GripResult
+    from src.main import load_hardware_config, run_voice_loop
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    assert cfg["workspace"].get("startup_premeasure") is True
+    cfg["workspace"]["wrist_servo"]["enabled"] = False
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cfg["brain"]["max_retries"] = 0
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    # In cal: x = 0.35 - 0.001*v, y = 0.25 - 0.001*u -> cup at (0.14, -0.11), bowl at (0.14, 0.12), mat pick at (0.20, 0.0)
+    cup_box = [165, 315, 255, 405]
+    bowl_box = [160, 80, 260, 180]
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    cv2.rectangle(frame, (315, 165), (405, 255), (190, 90, 20), -1)
+    cv2.circle(frame, (360, 210), 20, (20, 20, 20), -1)
+    cv2.rectangle(frame, (80, 160), (180, 260), (40, 40, 40), -1)
+
+    prescan_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[150, 250],
+        pick_box=[142, 242, 158, 258],
+        grasp_p1=[150, 242],
+        grasp_p2=[150, 258],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=cup_box,
+        cup_height_mm=78,
+    )
+    prescan_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="",
+        actions=[prescan_act],
+        obstacle_bowl_box=bowl_box,
+        obstacle_bowl_rim_height_mm=80,
+    )
+    pick_act = prescan_act.model_copy(update={"bowl_box": bowl_box, "bowl_rim_height_mm": 60})
+    pick_plan = PlanResponse(feasible=True, spoken_reply="Done!", actions=[pick_act])
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = frame
+    cams.encode_jpeg.return_value = b"jpg"
+    cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+
+    brain = MagicMock()
+    brain.plan_task.side_effect = [prescan_plan, pick_plan]
+    brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=102, cup_diameter_mm=82, reason="mug")
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=60, bowl_diameter_mm=145, item_center_z_mm=20, fill_level="low", reason="bowl"
+    )
+
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    arm = MagicMock(dry_run=False, home_pose_deg=home)
+    arm.execute_waypoints.return_value = GripResult(
+        contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0
+    )
+
+    timeline: list[tuple[str, bool]] = []
+    spoken: list[str] = []
+
+    class FakeGatekeeper:
+        def __init__(self) -> None:
+            self.is_muted = False
+
+        @contextmanager
+        def suppress_listening(self):
+            self.is_muted = True
+            timeline.append(("suppress_enter", self.is_muted))
+            try:
+                yield
+            finally:
+                self.is_muted = False
+                timeline.append(("suppress_exit", self.is_muted))
+
+        def warmup_tts(self) -> None:
+            timeline.append(("warmup_tts", self.is_muted))
+
+        def warmup_llm(self) -> None:
+            timeline.append(("warmup_llm", self.is_muted))
+
+        def speak(self, text: str) -> None:
+            timeline.append(("speak", self.is_muted))
+            spoken.append(text)
+
+        def generate_item_joke(self, *_args, **_kwargs) -> str:
+            return "Sweet!"
+
+        def evaluate_transcript(self, *_args, **_kwargs):  # pragma: no cover - fast-match should bypass Gemma
+            raise AssertionError("fast_match should bypass Gemma")
+
+    gk = FakeGatekeeper()
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg,
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    def _wrap_measure_cup(*args, **kwargs):
+        timeline.append(("measure_cup", gk.is_muted))
+        return CupMeasureResponse(cup_height_mm=102, cup_diameter_mm=82, reason="mug")
+
+    brain.measure_cup.side_effect = _wrap_measure_cup
+
+    asr_stop_ref: list[threading.Event] = []
+    asr_queue: queue.Queue[str] = queue.Queue()
+
+    class FakeASR:
+        def __init__(self, _cfg) -> None:
+            pass
+
+        def start_background(self, is_muted, stop_event=None):
+            timeline.append(("asr_start_background", bool(is_muted())))
+            stop = stop_event or threading.Event()
+            asr_stop_ref.append(stop)
+            asr_queue.put("Bye Marshmallows please.")
+            thread = threading.Thread(target=lambda: None, daemon=True)
+            thread.start()
+            return asr_queue, thread, stop
+
+    monkeypatch.setattr("src.main.WhisperASRClient", FakeASR)
+
+    orig_handle_request = orch.handle_request
+    handled_requests: list[str] = []
+
+    def _handle_and_stop(req: str, *, pre_speak: str | None = None) -> bool:
+        handled_requests.append(req)
+        ok = orig_handle_request(req, pre_speak=pre_speak)
+        if asr_stop_ref:
+            asr_stop_ref[0].set()
+        return ok
+
+    orch.handle_request = _handle_and_stop  # type: ignore[method-assign]
+
+    run_voice_loop(orch, gk, use_stdin=False)
+
+    # 1) ASR background session started inside muted window BEFORE warmup, premeasure, and ready greeting
+    suppress_exit_idx = timeline.index(("suppress_exit", False))
+    startup_events = timeline[:suppress_exit_idx]
+    startup_names = [name for name, _muted in startup_events]
+    assert startup_names == [
+        "suppress_enter",
+        "asr_start_background",
+        "warmup_tts",
+        "warmup_llm",
+        "measure_cup",
+        "speak",
+    ]
+    for event_name, muted in startup_events:
+        assert muted is True, f"Expected mic muted during {event_name}"
+
+    # 2) Pre-measure populated BOTH cup and bowl caches silently, relaxed arm at home, and 1st request hit warm caches
+    assert brain.measure_cup.call_count == 1
+    assert brain.measure_bowl.call_count == 1
+    assert arm.relax_at_home.call_count >= 1
+    assert orch._measured_cup is not None and orch._measured_cup.height_mm == 102
+    assert orch._measured_bowl is not None and orch._measured_bowl.rim_height_mm == 60
+    assert handled_requests == ["put 5 marshmallows in the cup"]
+    assert not any("measuring the" in msg.lower() for msg in spoken)
+    assert any("ready to help" in msg.lower() for msg in spoken)
+    assert asr_stop_ref and asr_stop_ref[0].is_set()
