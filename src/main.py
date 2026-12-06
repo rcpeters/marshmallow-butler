@@ -967,22 +967,34 @@ class DrinkAssistantOrchestrator:
             as_obstacle=not t.is_bowl_pick,
         )
         if spec is None and bowl_spec is None:
-            return core_transit
-        joint_limits = parse_joint_limits(self.cfg.get("arm"))
-        try:
-            fres = enforce_cup_fence(
-                self.kinematics,
-                core_transit,
-                start_pose_deg,
-                spec,
-                joint_limits,
-                bowl_spec=bowl_spec,
-                allow_bowl_pick_mouth=t.is_bowl_pick,
-            )
-            return fres.waypoints
-        except CupFenceViolation as exc:
-            logger.debug("Cup transit reroute from POCKET_CHECK failed (%s); keeping planned transit.", exc)
-            return transit_wps
+            out = core_transit
+        else:
+            joint_limits = parse_joint_limits(self.cfg.get("arm"))
+            try:
+                fres = enforce_cup_fence(
+                    self.kinematics,
+                    core_transit,
+                    start_pose_deg,
+                    spec,
+                    joint_limits,
+                    bowl_spec=bowl_spec,
+                    allow_bowl_pick_mouth=t.is_bowl_pick,
+                )
+                out = fres.waypoints
+            except CupFenceViolation as exc:
+                logger.debug("Cup transit reroute from POCKET_CHECK failed (%s); keeping planned transit.", exc)
+                return transit_wps
+
+        if out and out[0].label == "TRANSIT_OVER_CUP":
+            try:
+                sx, sy, _ = self.kinematics.solve_fk(start_pose_deg)
+                dist_to_cup = math.hypot(t.cup_xyz[0] - sx, t.cup_xyz[1] - sy)
+                cur_dur = float(out[0].duration_s) if out[0].duration_s is not None else 1.1
+                scaled_dur = round(max(0.55, min(cur_dur, 0.45 + 2.5 * dist_to_cup)), 2)
+                out = [Waypoint(out[0].label, dict(out[0].joints_deg), duration_s=scaled_dur), *out[1:]]
+            except Exception:
+                pass
+        return out
 
     def _wrist_nudge_pick_xy(
         self,
@@ -1354,6 +1366,24 @@ class DrinkAssistantOrchestrator:
             )
         return held, chk.fill_ratio
 
+    def _resolve_exec_contact_cfg(
+        self,
+        contact_cfg: dict[str, Any] | None,
+        item_type: str,
+        *,
+        use_wrist_pocket: bool,
+    ) -> dict[str, Any] | None:
+        """Resolve tactile grip config, skipping redundant LIFT_CLEAR torque re-check for marshmallows when pocket vision verifies."""
+        action_contact = resolve_action_contact_cfg(contact_cfg, item_type, self.mode)
+        if (
+            action_contact is not None
+            and use_wrist_pocket
+            and item_type == "marshmallow"
+            and "recheck_after_lift" not in action_contact
+        ):
+            return {**action_contact, "recheck_after_lift": False}
+        return action_contact
+
     def _execute_action_with_wrist(
         self,
         action: PickDropAction,
@@ -1372,8 +1402,10 @@ class DrinkAssistantOrchestrator:
         ws = self.cfg["workspace"]
         scfg = ws.get("wrist_servo") or {}
         wrist_enabled = bool(scfg.get("enabled", False))
-        action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
         use_wrist_pocket = wrist_enabled and bool(scfg.get("verify_pocket", True))
+        action_contact = self._resolve_exec_contact_cfg(
+            contact_cfg, action.item_type, use_wrist_pocket=use_wrist_pocket
+        )
         use_tactile = bool(action_contact and action_contact.get("enabled", False))
 
         to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
@@ -1472,7 +1504,9 @@ class DrinkAssistantOrchestrator:
                                 return False, None
                             reacquired = True
                             action, t_cur, rebuilt = resolved_new
-                            action_contact = resolve_action_contact_cfg(contact_cfg, action.item_type, self.mode)
+                            action_contact = self._resolve_exec_contact_cfg(
+                                contact_cfg, action.item_type, use_wrist_pocket=use_wrist_pocket
+                            )
                             use_tactile = bool(action_contact and action_contact.get("enabled", False))
                             p20 = scfg.get("pitched_20")
                             has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))

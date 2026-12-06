@@ -694,28 +694,13 @@ def _solve_cup_waypoints(
             top_rel = _try_solve_ik_within_limits(ik, (cx, cy, cup_drop_z), open_pct, wrist_roll_deg, -90.0, limits)
             top_ret = _try_solve_ik_within_limits(ik, (cx, cy, tz_try), open_pct, 0.0, -90.0, limits)
             if top_transit is not None and top_drop is not None and top_rel is not None and top_ret is not None:
-                drop_wps = _build_vertical_z_steps(
-                    ik,
-                    cx,
-                    cy,
-                    tz_try,
-                    cup_drop_z,
-                    close_pct,
-                    wrist_roll_deg,
-                    -90.0,
-                    limits,
-                    step_m=z_step_m,
-                    final_label="DESCEND_TO_CUP_DROP",
-                    mid_prefix="DESCEND_TO_CUP_STEP",
-                    total_duration_s=0.8,
-                ) or [Waypoint("DESCEND_TO_CUP_DROP", top_drop, duration_s=0.8)]
                 return (
                     -90.0,
                     [
-                        Waypoint("TRANSIT_OVER_CUP", top_transit),
-                        *drop_wps,
-                        Waypoint("RELEASE_IN_CUP", top_rel, duration_s=0.6),
-                        Waypoint("RETRACT_ABOVE_CUP", top_ret, duration_s=0.8),
+                        Waypoint("TRANSIT_OVER_CUP", top_transit, duration_s=1.1),
+                        Waypoint("DESCEND_TO_CUP_DROP", top_drop, duration_s=0.35),
+                        Waypoint("RELEASE_IN_CUP", top_rel, duration_s=0.30),
+                        Waypoint("RETRACT_ABOVE_CUP", top_ret, duration_s=0.40),
                     ],
                 )
 
@@ -734,29 +719,13 @@ def _solve_cup_waypoints(
             )
             if t_cup is None or d_cup is None or r_cup is None or ret_cup is None:
                 return None
-            drop_wps = _build_vertical_z_steps(
-                ik,
-                cx,
-                cy,
-                transit_z_cand,
-                drop_z_cand,
-                close_pct,
-                0.0,
-                p_deg,
-                limits,
-                step_m=z_step_m,
-                min_wrist_z_m=min_wz,
-                final_label="DESCEND_TO_CUP_DROP",
-                mid_prefix="DESCEND_TO_CUP_STEP",
-                total_duration_s=0.8,
-            ) or [Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.8)]
             return (
                 round(p_deg, 1),
                 [
-                    Waypoint("TRANSIT_OVER_CUP", t_cup),
-                    *drop_wps,
-                    Waypoint("RELEASE_IN_CUP", r_cup, duration_s=0.6),
-                    Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.8),
+                    Waypoint("TRANSIT_OVER_CUP", t_cup, duration_s=1.1),
+                    Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.35),
+                    Waypoint("RELEASE_IN_CUP", r_cup, duration_s=0.30),
+                    Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.40),
                 ],
             )
 
@@ -793,10 +762,10 @@ def _solve_cup_waypoints(
         return (
             -90.0,
             [
-                Waypoint("TRANSIT_OVER_CUP", top_transit),
-                Waypoint("DESCEND_TO_CUP_DROP", top_drop, duration_s=0.8),
-                Waypoint("RELEASE_IN_CUP", top_rel, duration_s=0.6),
-                Waypoint("RETRACT_ABOVE_CUP", top_ret, duration_s=0.8),
+                Waypoint("TRANSIT_OVER_CUP", top_transit, duration_s=1.1),
+                Waypoint("DESCEND_TO_CUP_DROP", top_drop, duration_s=0.35),
+                Waypoint("RELEASE_IN_CUP", top_rel, duration_s=0.30),
+                Waypoint("RETRACT_ABOVE_CUP", top_ret, duration_s=0.40),
             ],
         )
 
@@ -809,10 +778,10 @@ def _solve_cup_waypoints(
         return (
             -90.0,
             [
-                Waypoint("TRANSIT_OVER_CUP", transit_cup),
-                Waypoint("DESCEND_TO_CUP_DROP", descend_drop, duration_s=0.8),
-                Waypoint("RELEASE_IN_CUP", release, duration_s=0.6),
-                Waypoint("RETRACT_ABOVE_CUP", retract_cup, duration_s=0.8),
+                Waypoint("TRANSIT_OVER_CUP", transit_cup, duration_s=1.1),
+                Waypoint("DESCEND_TO_CUP_DROP", descend_drop, duration_s=0.35),
+                Waypoint("RELEASE_IN_CUP", release, duration_s=0.30),
+                Waypoint("RETRACT_ABOVE_CUP", retract_cup, duration_s=0.40),
             ],
         )
 
@@ -840,10 +809,10 @@ def _solve_cup_waypoints(
             return (
                 round(cand_pitch, 1),
                 [
-                    Waypoint("TRANSIT_OVER_CUP", t_cup),
-                    Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.8),
-                    Waypoint("RELEASE_IN_CUP", r_cup, duration_s=0.6),
-                    Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.8),
+                    Waypoint("TRANSIT_OVER_CUP", t_cup, duration_s=1.1),
+                    Waypoint("DESCEND_TO_CUP_DROP", d_cup, duration_s=0.35),
+                    Waypoint("RELEASE_IN_CUP", r_cup, duration_s=0.30),
+                    Waypoint("RETRACT_ABOVE_CUP", ret_cup, duration_s=0.40),
                 ],
             )
         cand_pitch += 2.5
@@ -1560,13 +1529,19 @@ def solve_bowl_pocket_check_waypoints(
     )
 
     pitch_cands: list[float] = []
-    for p in (-90.0, preferred_pitch_deg, -85.0, -80.0, -70.0, -60.0):
+    seed_pitches = (
+        (preferred_pitch_deg, -90.0, -85.0, -80.0, -70.0, -60.0)
+        if preferred_pitch_deg <= -55.0
+        else (-90.0, preferred_pitch_deg, -85.0, -80.0, -70.0, -60.0)
+    )
+    for p in seed_pitches:
         rp = round(float(p), 1)
         if rp not in pitch_cands:
             pitch_cands.append(rp)
     z_cands = (float(z_check_m), float(z_check_m) + 0.015)
 
     for cand_group in (between_cands, far_cands):
+        best_detour_wps: list[Waypoint] | None = None
         for x_c, y_c in cand_group:
             r_xy = math.hypot(x_c, y_c)
             if r_xy < ik.r_min - 1e-6 or r_xy > ik.r_max + 1e-6:
@@ -1585,16 +1560,22 @@ def solve_bowl_pocket_check_waypoints(
                     )
                     if q_chk is None:
                         continue
-                    wps = [Waypoint("POCKET_CHECK", q_chk, duration_s=0.7)]
+                    wps = [Waypoint("POCKET_CHECK", q_chk, duration_s=0.45)]
                     if cup_spec is not None or bowl_spec is not None:
                         try:
                             fres = enforce_cup_fence(
                                 ik, wps, from_joints_deg, cup_spec, limits, bowl_spec=bowl_spec
                             )
-                            return fres.waypoints
+                            if len(fres.waypoints) == 1:
+                                return fres.waypoints
+                            if best_detour_wps is None:
+                                best_detour_wps = fres.waypoints
                         except CupFenceViolation:
                             continue
-                    return wps
+                    else:
+                        return wps
+        if best_detour_wps is not None:
+            return best_detour_wps
     return None
 
 

@@ -1701,3 +1701,111 @@ def test_mat_pick_avoids_obstacle_bowl_as_solid_fence_and_keeps_mat_reach() -> N
             is_bowl_pick=False,
         )
     assert exc_info.value.item_too_close is True
+
+
+def test_streamlined_cup_drop_and_pocket_check_durations() -> None:
+    """Speedup #6: cup drops omit multi-step descent & tighten durations; POCKET_CHECK prefers direct arc & steep pitch."""
+    from src.skills.ik_controller import (
+        DEFAULT_JOINT_LIMITS_DEG,
+        SO101Kinematics,
+        resolve_cup_safe_plan,
+        solve_bowl_pocket_check_waypoints,
+    )
+
+    kin_cfg = {
+        "base_height_m": 0.1072,
+        "shoulder_offset_x_m": 0.0264,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ik = SO101Kinematics(kin_cfg)
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.4,
+        "gripper": 19.9,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"marshmallow": 0.001},
+        "cup_rim_z_m": 0.098,
+        "transit_z_m": 0.133,
+        "cup_drop_z_m": 0.112,
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.020,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 10.0}},
+        "cup_fencing": {
+            "enabled": True,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "pocket_check_clear_margin_m": 0.030,
+            "rim_transit_clearance_m": 0.035,
+        },
+    }
+
+    for cup_xyz in ((0.180, -0.110, 0.098), (0.280, 0.000, 0.098)):
+        res = resolve_cup_safe_plan(
+            ik=ik,
+            pick_xyz=(0.200, 0.000, 0.001),
+            cup_xyz=cup_xyz,
+            item_type="marshmallow",
+            workspace_cfg=ws,
+            home_pose_deg=home,
+            joint_limits_deg=DEFAULT_JOINT_LIMITS_DEG,
+            enforce_fence=False,
+        )
+        labels = [w.label for w in res.waypoints]
+        assert not any(lbl.startswith("DESCEND_TO_CUP_STEP_") for lbl in labels)
+        t_over = next(w for w in res.waypoints if w.label == "TRANSIT_OVER_CUP")
+        d_cup = next(w for w in res.waypoints if w.label == "DESCEND_TO_CUP_DROP")
+        r_cup = next(w for w in res.waypoints if w.label == "RELEASE_IN_CUP")
+        ret_cup = next(w for w in res.waypoints if w.label == "RETRACT_ABOVE_CUP")
+        assert t_over.duration_s <= 1.15
+        assert d_cup.duration_s <= 0.40
+        assert r_cup.duration_s <= 0.35
+        assert ret_cup.duration_s <= 0.45
+
+    bowl_xy = (0.14, 0.12)
+    cup_xy = (0.17, -0.10)
+    from_q = ik.solve_ik(bowl_xy[0], bowl_xy[1], 0.115, gripper_pct=15.0, pitch_deg=-85.0)
+    chk_wps = solve_bowl_pocket_check_waypoints(
+        ik,
+        bowl_xy=bowl_xy,
+        bowl_radius_m=0.065,
+        cup_xy=cup_xy,
+        cup_radius_m=0.050,
+        z_check_m=0.115,
+        gripper_pct=15.0,
+        from_joints_deg=from_q,
+        workspace_cfg=ws,
+        bowl_rim_z_m=0.080,
+        cup_rim_z_m=0.078,
+        preferred_pitch_deg=-85.0,
+    )
+    assert chk_wps is not None
+    assert len(chk_wps) == 1
+    assert chk_wps[0].label == "POCKET_CHECK"
+    assert chk_wps[0].duration_s is not None and chk_wps[0].duration_s <= 0.50
+    pitch_deg = 90.0 - (
+        chk_wps[0].joints_deg["shoulder_lift"]
+        + chk_wps[0].joints_deg["elbow_flex"]
+        + chk_wps[0].joints_deg["wrist_flex"]
+    )
+    assert pitch_deg == pytest.approx(-85.0, abs=1.0)

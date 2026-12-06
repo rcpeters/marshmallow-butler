@@ -2193,3 +2193,100 @@ def test_dual_camera_rig_persistent_handles_reuse_flush_reopen_and_close(monkeyp
         assert np.array_equal(f3, good3)
 
     assert created_caps[1].release_calls == 1
+
+
+def test_marshmallow_skips_post_lift_torque_recheck_when_verify_pocket_enabled(monkeypatch) -> None:
+    """Speedup #5: marshmallows with visual pocket verify skip redundant LIFT_CLEAR torque recheck."""
+    from src.hardware.arm import GripResult, SafeSO101Arm
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.ik_controller import Waypoint
+
+    contact_cfg = {
+        "enabled": True,
+        "item_types": ["rigid_object", "sugar_cube"],
+        "load_threshold": 350,
+        "load_delta": 90,
+        "torque_limit": 650,
+        "toy_soft_profile": {"enabled": True, "load_threshold": 298, "load_delta": 30, "torque_limit": 550},
+    }
+    orch = DrinkAssistantOrchestrator(
+        cfg={
+            "kinematics": {
+                "base_height_m": 0.115,
+                "shoulder_offset_x_m": 0.030,
+                "upper_arm_m": 0.116,
+                "forearm_m": 0.135,
+                "wrist_to_tip_m": 0.095,
+                "workspace_radius_min_m": 0.12,
+                "workspace_radius_max_m": 0.32,
+                "min_z_m": 0.008,
+            },
+            "workspace": {"wrist_servo": {"enabled": True, "verify_pocket": True}},
+            "brain": {},
+        },
+        calibration=MagicMock(),
+        brain=MagicMock(),
+        cameras=MagicMock(),
+        arm=MagicMock(),
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    m_pocket_on = orch._resolve_exec_contact_cfg(contact_cfg, "marshmallow", use_wrist_pocket=True)
+    assert m_pocket_on is not None and m_pocket_on["recheck_after_lift"] is False
+
+    m_pocket_off = orch._resolve_exec_contact_cfg(contact_cfg, "marshmallow", use_wrist_pocket=False)
+    assert m_pocket_off is not None and "recheck_after_lift" not in m_pocket_off
+
+    rigid_pocket_on = orch._resolve_exec_contact_cfg(contact_cfg, "rigid_object", use_wrist_pocket=True)
+    assert rigid_pocket_on is not None and "recheck_after_lift" not in rigid_pocket_on
+
+    explicit_cfg = {**contact_cfg, "recheck_after_lift": True}
+    m_explicit = orch._resolve_exec_contact_cfg(explicit_cfg, "marshmallow", use_wrist_pocket=True)
+    assert m_explicit is not None and m_explicit["recheck_after_lift"] is True
+
+    # End-to-end SafeSO101Arm.execute_waypoints honors recheck_after_lift=False vs True
+    arm = SafeSO101Arm(
+        {
+            "port": "/dev/null",
+            "id": "dry",
+            "control_hz": 30,
+            "move_duration_s": 0.1,
+            "home_pose_deg": {
+                "shoulder_pan": 0.0,
+                "shoulder_lift": -90.0,
+                "elbow_flex": 180.0,
+                "wrist_flex": -90.0,
+                "wrist_roll": 0.0,
+                "gripper": 20.0,
+            },
+            "joint_limits_deg": {
+                "shoulder_pan": [-110.0, 110.0],
+                "shoulder_lift": [-95.0, 95.0],
+                "elbow_flex": [-100.0, 181.0],
+                "wrist_flex": [-100.0, 110.0],
+                "wrist_roll": [-150.0, 150.0],
+                "gripper": [0.0, 100.0],
+            },
+        },
+        dry_run=True,
+    )
+    pose = dict(arm.home_pose_deg)
+    wps = [
+        Waypoint("GRASP_MARSHMALLOW", pose, duration_s=0.1),
+        Waypoint("LIFT_CLEAR", pose, duration_s=0.1),
+    ]
+    held = GripResult(contact_detected=True, final_pct=12.0, peak_load=305, peak_current_ma=60.0)
+    monkeypatch.setattr(arm, "close_gripper_until_contact", lambda **_kw: held)
+    recheck_calls = {"n": 0}
+
+    def _spy_hold(**_kw):
+        recheck_calls["n"] += 1
+        return held
+
+    monkeypatch.setattr(arm, "verify_gripper_hold", _spy_hold)
+    arm.execute_waypoints(wps, contact_cfg=m_pocket_on)
+    assert recheck_calls["n"] == 0
+    arm.execute_waypoints(wps, contact_cfg=m_explicit)
+    assert recheck_calls["n"] == 1
