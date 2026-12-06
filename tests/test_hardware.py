@@ -621,9 +621,17 @@ def test_bowl_probe_debug_script_dry_run_catch_and_rock_bottom() -> None:
     assert s_catch.post_lift_held is True
     assert s_catch.final_z_m == pytest.approx(s_catch.start_z_m - 0.012, abs=1e-4)
     assert s_catch.peak_clean_load_deltas["shoulder_lift"] == 35
-    # Verify bowl debug script defaults to 3.0cm (~20.8%) jaw opening, not 75%
+    # Verify bowl debug script defaults to configured bowl open_jaw_width_m (~3.0cm), not 75%
+    ws = cfg["workspace"]
+    profiles = ws["gripper_profiles"]
+    expected_open_pct = round(
+        ((float(ws["bowl_picking"]["open_jaw_width_m"]) - float(profiles["min_jaw_width_m"]))
+         / (float(profiles["max_jaw_width_m"]) - float(profiles["min_jaw_width_m"]))) * 100.0,
+        1,
+    )
     pre_call_pose = arm_catch.move_to_joints.call_args_list[1].args[0]
-    assert 19.0 <= pre_call_pose["gripper"] <= 23.0
+    assert pre_call_pose["gripper"] == pytest.approx(expected_open_pct, abs=0.2)
+    assert pre_call_pose["gripper"] < 40.0
     arm_catch.move_home.assert_called()
 
     # 3) Mocked arm: trips rock-bottom guard on probe step 1 -> aborts cleanly
@@ -660,3 +668,34 @@ def test_bowl_probe_debug_script_dry_run_catch_and_rock_bottom() -> None:
     assert s_rb.rock_bottom_guard is not None
     assert s_rb.rock_bottom_guard.triggered is True
     arm_rb.move_home.assert_called()
+
+
+def test_xyz_telemetry_prints_orig_curr_and_delta(capsys) -> None:
+    from unittest.mock import MagicMock
+
+    from scripts.check_joints import _print_xyz_telemetry
+    from src.skills.ik_controller import SO101Kinematics
+
+    ik = SO101Kinematics(_sample_kin_cfg())
+    cmd_joints = ik.solve_ik(0.305, 0.002, 0.017, gripper_pct=0.0, wrist_roll_deg=0.0, pitch_deg=-20.0)
+    arm = MagicMock()
+    arm.get_current_pose_deg.return_value = dict(cmd_joints)
+
+    _print_xyz_telemetry(
+        ik,
+        arm,
+        None,
+        (0.305, 0.002, 0.011),
+        (0.3066, 0.002, 0.0171),
+        (0.300, 0.000, 0.011),
+        cmd_joints,
+        -20.0,
+        0.001,
+        use_comp=True,
+    )
+    out = capsys.readouterr().out
+    assert "OrigXYZ: (0.3000, 0.0000, 0.0110) m" in out
+    assert "CurrXYZ: (0.3050, 0.0020, 0.0110) m" in out
+    assert "Delta  : dx=+5.0mm dy=+2.0mm dz=+0.0mm (dr=+5.0mm)" in out
+    assert "CmdComp: (0.3066, 0.0020, 0.0171) m" in out
+    assert "comp=ON" in out

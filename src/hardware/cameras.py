@@ -81,6 +81,30 @@ def detect_lens_cover(
     )
 
 
+def is_frame_blank_or_washed_out(frame_bgr: np.ndarray | None) -> tuple[bool, str]:
+    """Return `(True, reason)` if a captured frame is empty, flat, too dark, or blown-out white."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return True, "empty"
+    h, w = frame_bgr.shape[:2]
+    crop = (
+        frame_bgr[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+        if (h >= 40 and w >= 40)
+        else frame_bgr
+    )
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    mean_luma = float(np.mean(gray))
+    std_luma = float(np.std(gray))
+    p05, p95 = np.percentile(gray, [5.0, 95.0])
+    dyn_range = float(p95 - p05)
+    if mean_luma < 15.0 and dyn_range < 25.0:
+        return True, "too_dark"
+    if mean_luma > 242.0 and dyn_range < 25.0:
+        return True, "overexposed"
+    if std_luma < 4.0 and dyn_range < 12.0:
+        return True, "flat_blank"
+    return False, "ok"
+
+
 @dataclass(frozen=True)
 class CameraSpec:
     """Configuration for one V4L2 USB webcam."""
@@ -138,14 +162,15 @@ class DualCameraRig:
                 if ok and candidate is not None:
                     frame = candidate
 
-            # Some UVC webcams (e.g. Innomaker) need brief spin-up on cold open
-            if frame is None:
+            # Retry until auto-exposure settles or UVC webcam finishes cold-open spin-up
+            if frame is None or is_frame_blank_or_washed_out(frame)[0]:
                 deadline = time.monotonic() + 1.5
                 while time.monotonic() < deadline:
                     ok, candidate = cap.read()
                     if ok and candidate is not None:
                         frame = candidate
-                        break
+                        if not is_frame_blank_or_washed_out(candidate)[0]:
+                            break
                     time.sleep(0.03)
 
             if frame is None:

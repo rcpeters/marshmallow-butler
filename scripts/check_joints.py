@@ -620,28 +620,37 @@ def _print_xyz_telemetry(
     cmd_joints: dict[str, float],
     pitch_deg: float,
     step_m: float,
+    *,
+    use_comp: bool = True,
 ) -> None:
     rx, ry, rz = req_xyz
     cx, cy, cz = cmd_xyz
+    sx, sy, sz = start_xyz
     live_deg = arm.get_current_pose_deg()
     fk_x, fk_y, fk_z = ik.solve_fk(live_deg)
     live_ticks = joints_to_ticks(live_deg, cal) if cal is not None else {j: 0 for j in ARM_JOINTS}
-    dx_mm = (rx - start_xyz[0]) * 1000.0
-    dy_mm = (ry - start_xyz[1]) * 1000.0
-    dz_mm = (rz - start_xyz[2]) * 1000.0
+    dx_mm = (rx - sx) * 1000.0
+    dy_mm = (ry - sy) * 1000.0
+    dz_mm = (rz - sz) * 1000.0
+    sr_m = math.hypot(sx, sy)
+    sang_deg = math.degrees(math.atan2(sy, sx)) if sr_m > 1e-6 else 0.0
     r_m = math.hypot(rx, ry)
     ang_deg = math.degrees(math.atan2(ry, rx)) if r_m > 1e-6 else 0.0
+    dr_mm = (r_m - sr_m) * 1000.0
 
+    comp_str = "ON" if use_comp else "OFF(--raw)"
     print(
-        f"\nReq XYZ: ({rx:.4f}, {ry:.4f}, {rz:.4f}) m | r={r_m:.4f}m ang={ang_deg:+.1f}deg "
-        f"| pitch={pitch_deg:.1f}deg | step={step_m:.3f}m ({step_m * 1000:.0f}mm)"
+        f"\nOrigXYZ: ({sx:.4f}, {sy:.4f}, {sz:.4f}) m | r={sr_m:.4f}m ang={sang_deg:+.1f}deg "
+        f"| pitch={pitch_deg:.1f}deg | comp={comp_str}"
     )
+    print(
+        f"CurrXYZ: ({rx:.4f}, {ry:.4f}, {rz:.4f}) m | r={r_m:.4f}m ang={ang_deg:+.1f}deg "
+        f"| step={step_m:.3f}m ({step_m * 1000:.0f}mm)"
+    )
+    print(f"Delta  : dx={dx_mm:+.1f}mm dy={dy_mm:+.1f}mm dz={dz_mm:+.1f}mm (dr={dr_mm:+.1f}mm)")
     if abs(cx - rx) > 1e-5 or abs(cy - ry) > 1e-5 or abs(cz - rz) > 1e-5:
         print(f"CmdComp: ({cx:.4f}, {cy:.4f}, {cz:.4f}) m (runtime radial sag + reach comp)")
-    print(
-        f"Enc FK : ({fk_x:.4f}, {fk_y:.4f}, {fk_z:.4f}) m | "
-        f"Adj from start: dx={dx_mm:+.1f}mm dy={dy_mm:+.1f}mm dz={dz_mm:+.1f}mm"
-    )
+    print(f"Enc FK : ({fk_x:.4f}, {fk_y:.4f}, {fk_z:.4f}) m")
     for joint in ARM_JOINTS:
         unit = "%" if joint == "gripper" else "deg"
         print(
@@ -731,7 +740,9 @@ def _run_xyz_jog(
         cmd_joints = _move_xyz_safely(
             arm, ik, cx, cy, cz, pitch_deg=active_pitch, gripper_pct=cur_grip, limits=limits, lift_first=True
         )
-        _print_xyz_telemetry(ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step)
+        _print_xyz_telemetry(
+            ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step, use_comp=use_comp
+        )
         print(
             "\nCommands (instant keypress, no Enter needed): "
             "w/s (+/-X) a/d (+/-Y) u/n (+/-Z) | "
@@ -785,6 +796,8 @@ def _run_xyz_jog(
                     continue
 
                 rx, ry, rz = nx, ny, nz
+                if action == "goto":
+                    start_xyz = (rx, ry, rz)
                 active_pitch = new_pitch
                 pitch_mode = next_mode
                 cur_grip = next_grip
@@ -800,7 +813,9 @@ def _run_xyz_jog(
                     limits=limits,
                     lift_first=lift_jump,
                 )
-                _print_xyz_telemetry(ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step)
+                _print_xyz_telemetry(
+                    ik, arm, cal, (rx, ry, rz), (cx, cy, cz), start_xyz, cmd_joints, active_pitch, cur_step, use_comp=use_comp
+                )
         finally:
             try:
                 safe_z = max(cz + 0.05, 0.085)

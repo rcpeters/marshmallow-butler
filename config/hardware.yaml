@@ -34,8 +34,8 @@ arm:
 kinematics:
   # Effective link lengths (meters) for the pure-NumPy SO-101 fallback solver
   # Calibrated against physical SO-101 hand-hover measurements
-  base_height_m: 0.1127       # Shifted -5mm to match measured wrist_to_tip_m=0.165 (verify via measure_base_height.py)
-  shoulder_offset_x_m: 0.0345 # Adjusted -6mm (from 0.0405) from -90 deg (0.200, 0, 0.020) dx=+6mm check
+  base_height_m: 0.1072       # Adjusted -5.5mm (from 0.1127) from -90 deg (0.200, 0, 0.011) CmdComp z=0.0165 check
+  shoulder_offset_x_m: 0.0264 # Adjusted -8.1mm (from 0.0345) from -90 deg (0.200, 0, 0.011) CmdComp r=0.2081 check
   upper_arm_m: 0.116
   forearm_m: 0.135
   wrist_to_tip_m: 0.165       # Measured from Motor 4 (wrist_flex) center screw to closed TPU jaw tips
@@ -43,9 +43,9 @@ kinematics:
   workspace_radius_min_m: 0.12
   workspace_radius_max_m: 0.42  # Extended outer reach via pitched auto-fallback (top-down pick <= ~0.285m)
   min_z_m: -0.009
-  radial_sag_inner_m_per_m: 0.075 # -6.0mm Z at 0.12m (backward shoulder lean/base flex for r < sag_ref_r_m)
-  radial_sag_m_per_m: 0.058       # +5.8mm Z at 0.30m, +11.6mm at 0.40m (fit to +5mm@0.30m, +12mm@0.40m)
-  radial_reach_comp_m_per_m: 0.015 # +1.5mm R at 0.30m, +3.0mm at 0.40m (fit to +2mm@0.30m, +3mm@0.40m)
+  radial_sag_inner_m_per_m: 0.053 # -4.0mm Z at 0.125m (fit to CmdComp z=0.0070 vs 0.0110)
+  radial_sag_m_per_m: 0.085       # +8.5mm Z at 0.30m, +17.0mm at 0.40m (splits +6.1mm@0.30m & +19.5mm@0.40m within +-2.5mm)
+  radial_reach_comp_m_per_m: 0.025 # +2.5mm R at 0.30m, +5.0mm at 0.40m (splits +6.6mm@0.30m & +1.0mm@0.40m within +-4mm)
   sag_ref_r_m: 0.20               # Reference reach (meters) where base_height_m was calibrated
   # Verified via scripts/check_joints.py --check-signs
   joint_signs:
@@ -55,9 +55,9 @@ kinematics:
     wrist_flex: 1.0
     wrist_roll: -1.0
     gripper: 1.0
-  # Trim neutral pan offset (-1.05 deg splits -90 dy=+1mm [-0.99] and -20 dy=+2mm [-1.08] after new mat)
+  # Trim neutral pan offset (-0.85 deg splits 0.125..0.400m pan readings [-0.02..-1.22 deg] within <=2.6mm)
   joint_offsets_deg:
-    shoulder_pan: -1.05
+    shoulder_pan: -0.85
 
 workspace:
   # Strictly two-angle reach policy (-90 deg inner, -20 deg outer) with pure -Z final descent
@@ -69,19 +69,19 @@ workspace:
     z_step_m: 0.008               # 8mm Cartesian -Z/+Z step interpolation (eliminates XY arc push)
     min_wrist_z_m: 0.055          # Minimum wrist axle Z height above tabletop mat (meters)
     approach_up_m: 0.050          # Vertical hover height above pick_z before pure -Z descent (meters)
-    grip_pocket_inset_m: 0.012    # TPU jaw pocket sits ~12mm behind closed tips -> extend -20 deg tips to far edge
-    max_grip_pocket_inset_m: 0.018 # Cap radial pocket extension for extra-wide items
+    grip_pocket_inset_m: 0.0152   # TPU jaw pocket inset (+3.0mm along +R at -20 deg: 15.2*cos(20)=14.3mm vs 11.3mm)
+    max_grip_pocket_inset_m: 0.021 # Cap radial pocket extension for extra-wide items (+3mm headroom)
     fixed_jaw_clearance_m: 0.012  # Shift -20 deg picks +12mm CCW (+Y_grip) so non-moving left jaw clears item
     max_fixed_jaw_clearance_m: 0.016
-    pick_z_offset_m: 0.006        # Raise -20 deg picks +6mm so lower TPU jaw clears the mat instead of dragging
+    pick_z_offset_m: 0.008        # Raise -20 deg picks +8mm (keeps -20 Z at 9mm after -2mm item_pick_z_m) so lower TPU jaw clears mat
     open_clearance_m: 0.016       # Tighter jaw opening clearance at -20 deg (vs 24mm top-down) to limit downward jaw swing
 
   # Height targets in SO-101 base frame (meters, z=0 is tabletop mat surface)
   pre_grasp_offset_m: 0.052   # 0.003 + 0.052 = 0.055m hover matching calibrate_wrist -90 deg
   item_pick_z_m:
-    sugar_cube: 0.005         # 5mm above mat grabs body cleanly now that base_height_m & sag are calibrated
-    marshmallow: 0.003        # 3mm above mat grabs 2mm deeper on marshmallow body (safe clearance above min_z=-0.003)
-    rigid_object: 0.006       # For testing with Legos, wooden blocks, etc.
+    sugar_cube: 0.003         # 3mm above mat (-2mm lower for -90 picks; -20 picks keep 11mm via pick_z_offset_m)
+    marshmallow: 0.001        # 1mm above mat (-2mm lower for -90 picks; -20 picks keep 9mm via pick_z_offset_m)
+    rigid_object: 0.004       # 4mm above mat for testing with Legos, wooden blocks, etc.
   # Visual point height on the item for camera parallax (keeps overhead centering on ~12mm item middle/top)
   item_point_z_m:
     marshmallow: 0.012
@@ -161,8 +161,8 @@ workspace:
   # Item-specific gripper targets (0 = closed, 100 = fully open)
   gripper_profiles:
     open_pct: 75.0
-    max_jaw_width_m: 0.1416    # Calibrated via scripts/check_joints.py --calibrate-gripper (gap at 100%)
-    min_jaw_width_m: 0.0007    # Calibrated gap at 0% closed
+    max_jaw_width_m: 0.1982    # Calibrated via scripts/check_joints.py --calibrate-gripper (gap at 100%)
+    min_jaw_width_m: -0.0067    # Calibrated gap at 0% closed
     open_clearance_m: 0.024   # Extra jaw opening clearance above estimated item width (when use_width_estimate=true)
     squeeze_margin_m: 0.006   # Default squeeze margin for compliant TPU jaws
     use_width_estimate: true  # Estimate width from Gemini pick_box/grasp_p1..p2 to adapt open_pct & close_pct
@@ -177,8 +177,8 @@ workspace:
       squeeze_extra_pct: 7.0  # Press ~5-6mm deeper into compliant TPU after contact triggers
       toy_soft_profile:       # Gentler tactile stop for marshmallows & soft plush items
         enabled: true
-        load_threshold: 240     # Above ~144-152 subdivided 21% free-closing load, gentle enough for marshmallows
-        load_delta: 45
+        load_threshold: 298     # Above 271-286 free-closing PWM load, catches ~307 marshmallow pinch
+        load_delta: 30
         torque_limit: 550
         squeeze_extra_pct: 4.0
     sugar_cube:
@@ -199,14 +199,15 @@ workspace:
     bite_fraction: 0.75       # Aim tips 3/4 down from top (1/4 above mat) for items < 6cm tall
     tall_object_threshold_m: 0.060
     max_jaw_depth_m: 0.045    # Max jaw pocket depth for >= 6cm items so gripper palm clears top
-    tip_grab_offset_m: 0.002  # Extra 2mm deep margin for compliant TPU pad flex
+    tip_grab_offset_m: 0.004  # Extra 4mm deep margin (-2mm lower for -90 mat picks; -20 keeps height via pick_z_offset_m=0.008)
+    min_pick_z_m: -0.002      # Allow small treats (e.g. 14mm) to drop the full -2mm below 0.0m (guarded by min_z_m=-0.009)
     max_pick_z_m: 0.035
 
   # Local OpenCV wrist-camera visual centering & closed-jaw grip check
   wrist_servo:
     enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` at (0.200, 0) (dot=-0.05)
-    pinch_uv: [311, 155]      # Closed-tip [266,155] shifted +45px (~12mm) toward moving jaw so fixed jaw clears
-    pocket_uv: [262, 338]     # Centered inside the compliant TPU jaw pocket arch (clear of dark tips above)
+    pinch_uv: [352, 141]      # Closed-tip [~297,155] shifted +55px (~14.5mm) toward moving jaw & -14px (-4mm X) back
+    pocket_uv: [293, 322]     # Centered inside the new TPU jaw pocket arch (+31px right, -16px up; fill=0.78 on held treat)
     pocket_half_size_px: [28, 28]
     roi_radius_px: [110, 95]
     mm_per_px: 0.2648         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`
@@ -220,17 +221,16 @@ workspace:
     grip_check_logic: "or"    # Combined wrist-pocket + post-lift torque check when both enabled: "or" (default) or "and"
     max_regrab_attempts: 1
     debug_dir: "data"
-    # -20 deg wrist servo disabled: low -20 camera sees jaw shadow (L~133) + Coral Red seam at v~450,
-    # while undistorted 6-marker overhead homography (k1=-0.24) already lands within ~1-2mm.
+    # -20 deg wrist servo calibrated via `calibrate_mat.py --calibrate-wrist --pitch -20` (dot=+0.07)
     pitched_20:
-      enabled: false
+      enabled: true
       ignore_dark_jaws: true
       lab_contrast_min: 11.5
-      pinch_uv: [322, 398]    # Closed-tip [282,398] shifted +40px (~11mm) toward moving jaw so fixed jaw clears
+      pinch_uv: [328, 411]    # TPU pocket (+3.8mm behind tips v=396; -10px / -2.6mm back along -R from 421) +44px +Y_grip
       roi_radius_px: [135, 95]
-      mm_per_px: 0.2712
-      u_axis_to_grip: [-0.122, -0.985]
-      v_axis_to_grip: [-1.007, -0.041]
+      mm_per_px: 0.2659
+      u_axis_to_grip: [0.072, -1.026]
+      v_axis_to_grip: [-0.961, -0.14]
 
 cameras:
   overhead:
@@ -239,7 +239,7 @@ cameras:
     height: 720
     fps: 30
     fourcc: "MJPG"
-    warmup_frames: 5
+    warmup_frames: 12
   wrist:
     device: "${CAM_WRIST_DEVICE:-/dev/video2}"
     width: 640

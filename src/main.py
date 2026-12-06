@@ -1146,6 +1146,7 @@ class DrinkAssistantOrchestrator:
         if not isinstance(new_plan, PlanResponse):
             return None
         if not new_plan.feasible or not new_plan.actions:
+            self._save_infeasible_plan_debug(frame, new_plan, "retry_relocate")
             return new_plan, None
 
         picked = next(
@@ -1663,6 +1664,8 @@ class DrinkAssistantOrchestrator:
             logger.warning("Fresh overhead recapture planning failed (%s)", exc)
             return None
         if not isinstance(new_plan, PlanResponse) or not new_plan.feasible or not new_plan.actions:
+            if isinstance(new_plan, PlanResponse):
+                self._save_infeasible_plan_debug(frame, new_plan, "replan_remaining")
             return None
 
         self._maybe_measure_cup_and_bowl(new_plan, frame)
@@ -2115,6 +2118,47 @@ class DrinkAssistantOrchestrator:
             w = brain_cfg.get("plan_image_max_width", 800)
         return self.cameras.encode_jpeg(frame, quality=q, max_width=int(w) if w else None)
 
+    def _save_infeasible_plan_debug(self, frame: Any, plan: PlanResponse, context: str) -> None:
+        """Save the exact overhead frame to last_plan_debug.png when Gemini returns no usable actions."""
+        if frame is None or not hasattr(frame, "copy") or getattr(frame, "size", 0) == 0:
+            return
+        vis = frame.copy()
+        gray = cv2.cvtColor(vis, cv2.COLOR_BGR2GRAY) if getattr(vis, "ndim", 0) == 3 else vis
+        mean_arr, std_arr = cv2.meanStdDev(gray)
+        mean_luma = float(mean_arr[0][0])
+        std_luma = float(std_arr[0][0])
+        reply_snippet = (plan.spoken_reply or "").strip().replace("\n", " ")[:90]
+        logger.warning(
+            "Infeasible/empty Gemini plan (%s): feasible=%s actions=%d luma=(mean=%.1f, std=%.1f) reply=%r",
+            context,
+            plan.feasible,
+            len(plan.actions),
+            mean_luma,
+            std_luma,
+            plan.spoken_reply,
+        )
+        w = vis.shape[1] if len(vis.shape) >= 2 else 640
+        cv2.rectangle(vis, (0, 0), (w, 56), (16, 16, 16), -1)
+        cv2.putText(
+            vis,
+            f"NO PLAN ({context}): {reply_snippet}",
+            (10, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 255),
+            2,
+        )
+        cv2.putText(
+            vis,
+            f"luma mean={mean_luma:.1f} std={std_luma:.1f} feasible={plan.feasible} actions={len(plan.actions)}",
+            (10, 46),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (220, 220, 220),
+            1,
+        )
+        save_debug_overlay(vis)
+
     def handle_request(self, request_text: str, pre_speak: str = "") -> bool:
         """Run one complete on-demand plan -> execute -> verify cycle for a request."""
         try:
@@ -2187,6 +2231,7 @@ class DrinkAssistantOrchestrator:
                 return False
 
         if not plan.feasible or not plan.actions:
+            self._save_infeasible_plan_debug(frame, plan, "initial_plan")
             if _is_marshmallow_request(clean_req, plan.actions) and not _is_cup_missing_reply(plan.spoken_reply):
                 self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
             else:
@@ -2277,8 +2322,10 @@ class DrinkAssistantOrchestrator:
                         )
                         iter_target_m = shortfall_m
                         replan_success = True
-                    elif isinstance(replan, PlanResponse) and replan.spoken_reply:
-                        replan_spoken_error = replan.spoken_reply
+                    elif isinstance(replan, PlanResponse):
+                        self._save_infeasible_plan_debug(frame, replan, "shortfall_replan")
+                        if replan.spoken_reply:
+                            replan_spoken_error = replan.spoken_reply
                 except _LensCoverBlockedError:
                     raise
                 except Exception as exc:

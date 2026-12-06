@@ -204,11 +204,12 @@ def resolve_toy_pick_heights(
     tall_thresh = float(toy_cfg.get("tall_object_threshold_m", 0.060))
     max_jaw_depth = float(toy_cfg.get("max_jaw_depth_m", 0.045))
     max_pick_z = float(toy_cfg.get("max_pick_z_m", 0.035))
+    min_pick_z = float(toy_cfg.get("min_pick_z_m", 0.0))
 
     if h_m < tall_thresh:
-        raw_pick = max(0.0, h_m * (1.0 - bite_fraction) - tip_offset)
+        raw_pick = max(min_pick_z, h_m * (1.0 - bite_fraction) - tip_offset)
     else:
-        raw_pick = max(0.0, h_m - max_jaw_depth)
+        raw_pick = max(min_pick_z, h_m - max_jaw_depth)
     z_pick = max(float(min_z_m), min(max_pick_z, raw_pick))
     return round(z_visual, 4), round(z_pick, 4)
 

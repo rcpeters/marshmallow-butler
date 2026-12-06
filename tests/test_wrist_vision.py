@@ -1811,3 +1811,119 @@ def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -
     assert any("measuring the cup and bowl" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
     executed_labels_2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "CUP_INSPECT" in executed_labels_2 and "BOWL_INSPECT" in executed_labels_2
+
+
+def test_capture_spec_retries_blank_and_overexposed_frames_and_returns_good_frame(monkeypatch) -> None:
+    import cv2
+
+    from src.hardware.cameras import CameraSpec, DualCameraRig, is_frame_blank_or_washed_out
+
+    dark = np.full((120, 160, 3), 5, dtype=np.uint8)
+    white = np.full((120, 160, 3), 252, dtype=np.uint8)
+    flat = np.full((120, 160, 3), 120, dtype=np.uint8)
+    good = np.full((120, 160, 3), (25, 38, 22), dtype=np.uint8)
+    good[25:85, 35:125] = (235, 235, 235)
+
+    assert is_frame_blank_or_washed_out(dark) == (True, "too_dark")
+    assert is_frame_blank_or_washed_out(white) == (True, "overexposed")
+    assert is_frame_blank_or_washed_out(flat) == (True, "flat_blank")
+    assert is_frame_blank_or_washed_out(good) == (False, "ok")
+
+    spec = CameraSpec(name="overhead", device="/dev/video0", width=160, height=120, fps=30, warmup_frames=2)
+
+    class _FakeCap:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = list(frames)
+            self._idx = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, *_args: object) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, np.ndarray]:
+            idx = min(self._idx, len(self._frames) - 1)
+            self._idx += 1
+            return True, self._frames[idx].copy()
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_a, **_kw: _FakeCap([dark, white, good]))
+    captured = DualCameraRig._capture_spec(spec)
+    assert not is_frame_blank_or_washed_out(captured)[0]
+
+    # When every frame stays dark (e.g. physical lens cap on), _capture_spec still returns it after timeout
+    t_now = [0.0]
+
+    def _fake_monotonic() -> float:
+        t_now[0] += 0.6
+        return t_now[0]
+
+    monkeypatch.setattr("src.hardware.cameras.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("src.hardware.cameras.time.sleep", lambda _s: None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_a, **_kw: _FakeCap([dark]))
+    cap_dark = DualCameraRig._capture_spec(spec)
+    assert is_frame_blank_or_washed_out(cap_dark) == (True, "too_dark")
+
+
+def test_handle_request_saves_debug_overlay_on_infeasible_plan(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from src.brain.gemini_hydrogen import PlanResponse
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.calibration import MatCalibration
+
+    saved: list[np.ndarray] = []
+    monkeypatch.setattr("src.main.save_debug_overlay", lambda img, path="data/last_plan_debug.png": saved.append(img.copy()))
+
+    raw_frame = np.full((240, 320, 3), (30, 40, 28), dtype=np.uint8)
+    raw_frame[60:140, 100:220] = (230, 230, 230)
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = raw_frame
+    cams.encode_jpeg.return_value = b"jpg"
+    brain = MagicMock()
+    brain.plan_task.return_value = PlanResponse(
+        feasible=False, spoken_reply="No cup visible.", actions=[]
+    )
+    gk = MagicMock()
+    arm = MagicMock(home_pose_deg={j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")})
+
+    cal = MatCalibration(
+        homography=np.eye(3, dtype=float),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=320,
+        image_height=240,
+        reprojection_error_m=0.0,
+    )
+    kin = {
+        "base_height_m": 0.11,
+        "shoulder_offset_x_m": 0.03,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "item_pick_z_m": {"marshmallow": 0.001},
+        "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 0.0}},
+        "wrist_servo": {"enabled": False},
+    }
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}, "cameras": {"lens_cover_check": {"enabled": False}}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    assert orch.handle_request("put a marshmallow in the cup") is False
+    assert len(saved) == 1
+    assert saved[0].shape == raw_frame.shape
