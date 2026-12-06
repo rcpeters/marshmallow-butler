@@ -1978,14 +1978,28 @@ def test_measure_cup_and_bowl_overlaps_gemini_calls_with_arm_motion(tmp_path) ->
             "approach_up_m": 0.050,
         },
         "wrist_servo": {"enabled": False, "debug_dir": str(tmp_path)},
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.050,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+            "drop_rim_clearance_m": 0.005,
+            "cam_rim_clearance_m": 0.015,
+        },
         "bowl_picking": {
             "fence_enabled": True,
             "side_measure_enabled": True,
             "default_bowl_rim_z_m": 0.080,
             "default_bowl_radius_m": 0.065,
+            "wall_thickness_m": 0.004,
+            "bowl_margin_xy_m": 0.002,
+            "bowl_margin_z_m": 0.004,
+            "rim_clearance_m": 0.003,
+            "cam_rim_clearance_m": 0.006,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
             "min_pitch_deg": -55.0,
         },
-        "cup_fencing": {"enabled": True, "default_cup_radius_m": 0.050},
     }
     cal = MatCalibration(
         homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
@@ -2290,3 +2304,162 @@ def test_marshmallow_skips_post_lift_torque_recheck_when_verify_pocket_enabled(m
     assert recheck_calls["n"] == 0
     arm.execute_waypoints(wps, contact_cfg=m_explicit)
     assert recheck_calls["n"] == 1
+
+
+def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) -> None:
+    """Speedup #2: 'One moment, I'm measuring...' speaks concurrently while CUP_INSPECT moves."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction, PlanResponse
+    from src.hardware.arm import GripResult
+    from src.main import DrinkAssistantOrchestrator
+    from src.skills.calibration import MatCalibration
+
+    kin = {
+        "base_height_m": 0.1127,
+        "shoulder_offset_x_m": 0.0345,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.009,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.052,
+        "item_pick_z_m": {"marshmallow": 0.003},
+        "item_point_z_m": {"marshmallow": 0.012},
+        "use_estimated_cup_height": True,
+        "cup_side_measure_enabled": True,
+        "cup_inspect_min_height_m": 0.145,
+        "cup_rim_z_m": 0.078,
+        "transit_z_m": 0.115,
+        "cup_drop_z_m": 0.092,
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "marshmallow": {"close_pct": 10.0},
+            "contact_detection": {"enabled": False},
+        },
+        "pitched_reach": {
+            "enabled": True,
+            "fallback_pitch_deg": -20.0,
+            "cup_fallback_pitch_deg": -20.0,
+            "pure_z_descent": True,
+            "z_step_m": 0.010,
+            "min_wrist_z_m": 0.055,
+            "approach_up_m": 0.050,
+        },
+        "wrist_servo": {"enabled": False, "debug_dir": str(tmp_path)},
+        "cup_fencing": {
+            "enabled": True,
+            "default_cup_radius_m": 0.050,
+            "cup_margin_xy_m": 0.012,
+            "cup_margin_z_m": 0.015,
+            "drop_rim_clearance_m": 0.005,
+            "cam_rim_clearance_m": 0.015,
+        },
+        "bowl_picking": {
+            "fence_enabled": True,
+            "side_measure_enabled": True,
+            "default_bowl_rim_z_m": 0.080,
+            "default_bowl_radius_m": 0.065,
+            "wall_thickness_m": 0.004,
+            "bowl_margin_xy_m": 0.002,
+            "bowl_margin_z_m": 0.004,
+            "rim_clearance_m": 0.003,
+            "cam_rim_clearance_m": 0.006,
+            "rim_hover_clearance_m": 0.025,
+            "rim_transit_clearance_m": 0.035,
+            "min_pitch_deg": -55.0,
+        },
+    }
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    bowl_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=[165, 315, 255, 405],
+        cup_height_mm=78,
+        bowl_box=[160, 80, 260, 180],
+        bowl_rim_height_mm=80,
+        item_center_z_mm=20,
+    )
+
+    overhead = np.full((1000, 1000, 3), 40, dtype=np.uint8)
+    cv2.rectangle(overhead, (315, 165), (405, 255), (190, 90, 20), -1)
+    wrist_img = np.full((480, 640, 3), 120, dtype=np.uint8)
+    wrist_img[80:200, 100:260] = (230, 230, 230)
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = overhead
+    cams.capture_wrist.return_value = wrist_img
+    cams.encode_jpeg.return_value = b"jpg"
+
+    speak_started = threading.Event()
+    cup_inspect_started = threading.Event()
+    speak_finished = threading.Event()
+    gk = MagicMock()
+
+    def _speak(msg: str) -> None:
+        if "measuring the cup and bowl" in msg.lower():
+            speak_started.set()
+            assert cup_inspect_started.wait(timeout=2.0), "CUP_INSPECT did not start while TTS spoke"
+            speak_finished.set()
+
+    def _joke(*_a, **_kw) -> str:
+        assert speak_finished.is_set(), "ItemJoke started before measurement announcement finished"
+        return "Toasty!"
+
+    gk.speak.side_effect = _speak
+    gk.generate_item_joke.side_effect = _joke
+
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 181.0,
+        "wrist_flex": -100.0,
+        "wrist_roll": 0.0,
+        "gripper": 20.0,
+    }
+    arm = MagicMock(home_pose_deg=home)
+
+    def _exec_wps(wps, **_kw):
+        if any(w.label == "CUP_INSPECT" for w in wps):
+            assert speak_started.wait(timeout=2.0), "Measurement announcement did not start before CUP_INSPECT"
+            cup_inspect_started.set()
+        return GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+
+    arm.execute_waypoints.side_effect = _exec_wps
+    brain = MagicMock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[bowl_act])
+    brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=102, cup_diameter_mm=82, reason="mug")
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=56, bowl_diameter_mm=148, item_center_z_mm=19, fill_level="low", reason="bowl"
+    )
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}, "cameras": {"lens_cover_check": {"enabled": False}}},
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk,
+        verify_drops=False,
+        mode="toy",
+    )
+    assert orch.handle_request("put marshmallow in cup") is True
+    assert speak_started.is_set()
+    assert cup_inspect_started.is_set()
+    assert speak_finished.is_set()

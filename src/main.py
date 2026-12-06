@@ -685,13 +685,25 @@ class DrinkAssistantOrchestrator:
         if not need_cup and not need_bowl:
             return False
 
-        # 4. Announce once, overlap Gemini measure_cup / measure_bowl with arm motion, and return home cleanly
+        # 4. Announce concurrently with arm inspection + Gemini measure_cup / measure_bowl, then return home cleanly
         if need_cup and need_bowl:
-            self._speak("One moment, I'm measuring the cup and bowl.")
+            measure_msg = "One moment, I'm measuring the cup and bowl."
         elif need_cup:
-            self._speak("One moment, I'm measuring the cup.")
+            measure_msg = "One moment, I'm measuring the cup."
         else:
-            self._speak("One moment, I'm measuring the bowl.")
+            measure_msg = "One moment, I'm measuring the bowl."
+
+        speak_thread: threading.Thread | None = None
+        if self.gatekeeper is not None:
+            speak_thread = threading.Thread(
+                target=self._speak,
+                args=(measure_msg,),
+                daemon=True,
+                name="MeasureAnnounce",
+            )
+            speak_thread.start()
+        else:
+            self._speak(measure_msg)
 
         debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
         overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
@@ -820,6 +832,8 @@ class DrinkAssistantOrchestrator:
                 pool.shutdown(wait=False, cancel_futures=True)
             else:
                 pool.shutdown(wait=True)
+            if speak_thread is not None:
+                speak_thread.join(timeout=15.0)
 
     def _speak(self, message: str) -> None:
         if not message:
