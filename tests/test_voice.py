@@ -1351,3 +1351,42 @@ def test_speech_end_flush_tracker_waits_for_silence_and_ignores_muted_or_noise()
     # 7) max_speech_s safety cap flushes continuous loud audio
     flushed = any(tracker.observe_chunk(loud) for _ in range(32))
     assert flushed is True
+
+
+def test_fast_match_transcript_handles_counted_plural_and_asr_homophones() -> None:
+    """Speedup #4: singular, plural, counted, and ASR-misheard marshmallow phrases bypass Gemma cleanly."""
+    cases = [
+        ("Bye Marshmallows please.", "put 5 marshmallows in the cup"),
+        ("Five marshmallows please", "put 5 marshmallows in the cup"),
+        ("Put four marshmallows in the cup", "put 4 marshmallows in the cup"),
+        ("Mr. S More, put 3 marshmallows from the bowl in my cup please", "put 3 marshmallows from the bowl in the cup"),
+        ("Can you drop two more marshmallows in the cup?", "put 2 marshmallows in the cup"),
+        ("Put all the marshmallows in the cup", "put all the marshmallows in the cup"),
+        ("Some marshmallows please", "put marshmallows in the cup"),
+        ("Mr. More marshmallow, please!", "put a marshmallow in the cup"),
+        ("Mr S More put nine marshmallows in the cup", "put 9 marshmallows in the cup"),
+    ]
+    for phrase, expected_req in cases:
+        dec = fast_match_transcript(phrase)
+        assert dec is not None, f"Expected fast match for {phrase!r}"
+        assert dec.dispatch is True
+        assert dec.reply == "Right away!"
+        assert dec.request_text == expected_req
+
+    non_picks = [
+        "Hey Mr. S More, tell me a marshmallow joke",
+        "No marshmallows please",
+        "Don't put marshmallows in the cup",
+        "Put a marshmallow and a sugar cube in the cup",
+        "Put the red lego in the cup",
+        "Do you like marshmallows?",
+    ]
+    for phrase in non_picks:
+        assert fast_match_transcript(phrase) is None, f"Unexpected fast match for {phrase!r}"
+
+    orch = MagicMock()
+    gk = MagicMock()
+    gk.is_muted = False
+    assert handle_voice_transcript(orch, gk, "Bye Marshmallows please.") is True
+    gk.evaluate_transcript.assert_not_called()
+    orch.handle_request.assert_called_once_with("put 5 marshmallows in the cup", pre_speak="Right away!")

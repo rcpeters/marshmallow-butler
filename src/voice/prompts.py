@@ -45,10 +45,8 @@ _JOKE_FILLER_RE = re.compile(
 
 _MARSHMALLOW_FAST_TRIGGERS = {
     "marshmallow",
-    "marshmallows",
     "marshmallow please",
     "more marshmallow",
-    "more marshmallows",
     "more marshmallow please",
     "another marshmallow",
     "one marshmallow",
@@ -71,6 +69,97 @@ _MARSHMALLOW_FAST_TRIGGERS = {
     "s more marshmallow",
     "s more marshmallow please",
 }
+
+_FAST_MATCH_BLOCK_WORDS = frozenset({
+    "joke",
+    "jokes",
+    "funny",
+    "pun",
+    "story",
+    "tell",
+    "say",
+    "how",
+    "what",
+    "why",
+    "who",
+    "where",
+    "when",
+    "no",
+    "not",
+    "dont",
+    "don",
+    "stop",
+    "never",
+    "without",
+    "hate",
+    "dislike",
+    "like",
+    "love",
+    "favorite",
+    "think",
+    "about",
+    "mean",
+    "are",
+    "is",
+    "was",
+    "were",
+    "did",
+})
+
+_FAST_COUNT_WORDS: dict[str, int] = {
+    "one": 1,
+    "a": 1,
+    "an": 1,
+    "another": 1,
+    "single": 1,
+    "two": 2,
+    "to": 2,
+    "too": 2,
+    "couple": 2,
+    "three": 3,
+    "free": 3,
+    "four": 4,
+    "for": 4,
+    "five": 5,
+    "bye": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "dozen": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+_FAST_MANY_QUANTIFIERS = frozenset({"all", "every", "lots", "bunch"})
+
+_COUNT_WORDS_ALT = "|".join(sorted(_FAST_COUNT_WORDS, key=len, reverse=True))
+_MARSHMALLOW_FAST_RE = re.compile(
+    rf"^(?:(?:hey|hi|hello|ok|okay)\s+)?"
+    rf"(?:(?:mr|mister)\s+(?:s\s+)?m+o+r+e*\s+|(?:mr|mister)\s+s\s*more\s+|s\s+more\s+|smore\s+)?"
+    rf"(?:(?:please|kindly)\s+)?"
+    rf"(?:(?:can|could|would)\s+you\s+)?"
+    rf"(?:(?:please|kindly)\s+)?"
+    rf"(?:(?:i\s+want|i\s+would\s+like|id\s+like)(?:\s+to)?\s+)?"
+    rf"(?:(?:put|place|drop|give|get|fetch|grab|add|serve|pass|bring)(?:\s+me)?\s+)?"
+    rf"(?:(?P<qty>\d+|{_COUNT_WORDS_ALT}|all(?:\s+the)?|every|lots(?:\s+of)?|(?:a\s+)?bunch(?:\s+of)?|(?:a\s+)?few|some|more)\s+)?"
+    rf"(?:of\s+)?(?:the\s+)?(?:more\s+)?(?:(?:white|mini|small|little)\s+)*"
+    rf"(?P<noun>marshmallows?)"
+    rf"(?P<src_pre>\s+from\s+(?:the\s+)?(?:bowl|mat|table))?"
+    rf"(?:\s+(?:in|into)\s+(?:(?:the|my|this|that)\s+)?(?:cup|mug))?"
+    rf"(?P<src_post>\s+from\s+(?:the\s+)?(?:bowl|mat|table))?"
+    rf"(?:\s+for\s+me)?"
+    rf"(?:\s+(?:please|thanks|thank\s+you))?$"
+)
 
 _MR_SMORE_RE = re.compile(
     r"\b(?:mr|mister)\s+(?:s\s+)?m+o+r+e*\b|\b(?:mr|mister)\s+s\s*more\b|\bs\s+more\b|\bsmore\b"
@@ -141,18 +230,61 @@ def fast_match_transcript(
     transcript: str,
     mode: str = "toy",
 ) -> GatekeeperDecision | None:
-    """Zero-latency fast path for unambiguous marshmallow pick phrases."""
+    """Zero-latency fast path for unambiguous marshmallow pick phrases (singular, plural, counted, ASR homophones)."""
     del mode
     norm = _normalize_transcript(transcript)
     if not norm:
         return None
+    words = norm.split()
+    if any(w in _FAST_MATCH_BLOCK_WORDS for w in words):
+        if not re.match(r"^(?:would|could|can)\s+you\b", norm) or any(
+            w in _FAST_MATCH_BLOCK_WORDS for w in words[2:]
+        ):
+            return None
     if norm in _MARSHMALLOW_FAST_TRIGGERS:
         return GatekeeperDecision(
             dispatch=True,
             reply="Right away!",
             request_text="put a marshmallow in the cup",
         )
-    return None
+    match = _MARSHMALLOW_FAST_RE.match(norm)
+    if match is None:
+        return None
+
+    qty_raw = (match.group("qty") or "").strip()
+    noun = match.group("noun")
+    src_raw = (match.group("src_pre") or match.group("src_post") or "").strip()
+    src_clause = f" from the {src_raw.split()[-1]}" if src_raw else ""
+
+    count: int | None = None
+    many = False
+    if qty_raw:
+        if qty_raw.isdigit():
+            count = int(qty_raw)
+        elif qty_raw in _FAST_COUNT_WORDS:
+            count = _FAST_COUNT_WORDS[qty_raw]
+        elif qty_raw.split()[0] in _FAST_MANY_QUANTIFIERS or (
+            qty_raw.startswith("a ") and qty_raw.split()[1] in _FAST_MANY_QUANTIFIERS
+        ):
+            many = True
+
+    if count is not None:
+        if count <= 1:
+            req = f"put a marshmallow{src_clause} in the cup"
+        else:
+            req = f"put {count} marshmallows{src_clause} in the cup"
+    elif many:
+        req = f"put all the marshmallows{src_clause} in the cup"
+    elif noun == "marshmallows":
+        req = f"put marshmallows{src_clause} in the cup"
+    else:
+        req = f"put a marshmallow{src_clause} in the cup"
+
+    return GatekeeperDecision(
+        dispatch=True,
+        reply="Right away!",
+        request_text=req,
+    )
 
 
 def extract_joke_subject(request_text: str, item_type: str = "marshmallow") -> str:

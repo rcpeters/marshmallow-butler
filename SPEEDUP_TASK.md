@@ -53,7 +53,7 @@ Request: `"Bye Marshmallows please."` (5/5 bowl drops succeeded; cold cache for 
   - **Where:** `brain` section ([config/hardware.yaml](config/hardware.yaml)) and `GeminiHydrogenBrain` ([src/brain/gemini_hydrogen.py](src/brain/gemini_hydrogen.py))
   - **Change:** Test `brain.thinking_level: "minimal"`, lower `plan_image_max_width` (`800 -> 640`), trim `marshmallow_backup_candidates` (`3 -> 2` for fewer output tokens), and use `minimal` thinking for `measure_cup` / `measure_bowl`.
 
-- [ ] **#4 — Expand `fast_match_transcript()` for plural/counted marshmallow phrases** *(est. `~1.7 s` saved)*
+- [x] **#4 — Expand `fast_match_transcript()` for plural/counted marshmallow phrases** *(est. `~1.7 s` saved)*
   - **Where:** `fast_match_transcript` ([src/voice/prompts.py](src/voice/prompts.py))
   - **Change:** Instantly match common plural/counted marshmallow triggers (and Whisper mishears like `"bye marshmallows please"` -> `"put 5 marshmallows in the cup"`) in Python (`0 ms`) instead of calling Gemma (`1.7 s`).
 
