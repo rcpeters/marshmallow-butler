@@ -33,6 +33,7 @@ services:
         condition: service_healthy
     networks:
       - ventuno-net
+      - mr-smores-ventuno-backend_default
     restart: unless-stopped
 
   llamacpp-models-runner:
@@ -193,9 +194,12 @@ services:
       - ./tests:/app/tests
     networks:
       - ventuno-net
+      - mr-smores-ventuno-backend_default
     stdin_open: true
     tty: true
 
 networks:
   ventuno-net:
     driver: bridge
+  mr-smores-ventuno-backend_default:
+    external: true
