@@ -1701,3 +1701,93 @@ def test_startup_overlaps_asr_init_and_premeasures_cup_and_bowl(tmp_path, monkey
     assert not any("measuring the" in msg.lower() for msg in spoken)
     assert any("ready to help" in msg.lower() for msg in spoken)
     assert asr_stop_ref and asr_stop_ref[0].is_set()
+
+
+def test_handle_request_emits_stage_timing_summary_once(tmp_path, caplog) -> None:
+    """Speedup #6: emit one [TIMING] summary log at Action 1 descent/grasp and clear _active_timing afterward."""
+    import logging
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction
+    from src.hardware.arm import GripResult
+    from src.main import load_hardware_config
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["enabled"] = False
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cfg["brain"]["max_retries"] = 0
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    act1 = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=[165, 315, 255, 405],
+        cup_height_mm=78,
+        bowl_box=[160, 80, 260, 180],
+        bowl_rim_height_mm=60,
+        item_center_z_mm=20,
+    )
+    act2 = act1.model_copy(
+        update={
+            "pick_point": [205, 135],
+            "pick_box": [197, 127, 213, 143],
+            "grasp_p1": [205, 127],
+            "grasp_p2": [205, 143],
+        }
+    )
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = frame
+    cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpg"
+    brain = MagicMock()
+    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[act1, act2])
+    brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=95, cup_diameter_mm=85, reason="mug")
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=60, bowl_diameter_mm=145, item_center_z_mm=20, fill_level="low", reason="bowl"
+    )
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    arm = MagicMock(dry_run=False, home_pose_deg=home)
+    arm.execute_waypoints.return_value = GripResult(
+        contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0
+    )
+
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg,
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert orch.handle_request("put 2 marshmallows in the cup") is True
+
+    timing_logs = [rec.message for rec in caplog.records if "[TIMING] total=" in rec.message]
+    assert len(timing_logs) == 1
+    msg = timing_logs[0]
+    for field in ("capture=", "plan=", "measure_move=", "measure_wait=", "ik=", "move="):
+        assert field in msg, f"Missing {field} in timing log: {msg}"
+    assert orch._active_timing is None

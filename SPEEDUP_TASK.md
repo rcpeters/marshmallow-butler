@@ -49,7 +49,7 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
   - **Where:** `_execute_plan` ([src/main.py](src/main.py)) and waypoint durations ([src/skills/ik_controller.py](src/skills/ik_controller.py), [src/hardware/arm.py](src/hardware/arm.py))
   - **Change:** Solve full cup/bowl-fenced IK for Action 1 only before starting motion (saving `~0.17 s` vs solving Actions 1–4 upfront; solve Actions 2..N lazily or in a background thread while Action 1 moves), and scale `PRE_GRASP` (`1.40 s` fixed) and `CUP_INSPECT` (`1.10 s` fixed) durations proportionally to max joint delta (`clamp(max_delta_deg / max_deg_per_s, 0.55, 1.35)`).
 
-- [ ] **#6 — Add per-stage timing breakdown log (`capture`, `plan`, `measure_wait`, `ik`, `move`)** *(est. `0 s` direct, high visibility)*
+- [x] **#6 — Add per-stage timing breakdown log (`capture`, `plan`, `measure_wait`, `ik`, `move`)** *(est. `0 s` direct, high visibility)*
   - **Where:** `_handle_request_flow` / `_execute_plan` ([src/main.py](src/main.py))
   - **Change:** Emit one structured `[TIMING]` summary line right when `GRASP_MARSHMALLOW` begins so each optimization's real millisecond impact is immediately visible on the robot.
 

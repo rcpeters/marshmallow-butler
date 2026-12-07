@@ -293,6 +293,20 @@ class _PendingCupMeasure:
     speak_thread: threading.Thread | None = None
 
 
+@dataclass
+class _RequestTiming:
+    """Per-stage monotonic durations (s) from request start to first pick descent/grasp."""
+
+    t_start: float
+    capture_s: float = 0.0
+    plan_s: float = 0.0
+    measure_move_s: float = 0.0
+    measure_wait_s: float = 0.0
+    ik_s: float = 0.0
+    pre_move_s: float = 0.0
+    emitted: bool = False
+
+
 class _LensCoverBlockedError(RuntimeError):
     """Raised to abort the active pick immediately when an already-captured frame shows a lens cover."""
 
@@ -330,6 +344,7 @@ class DrinkAssistantOrchestrator:
         self._measured_cup: MeasuredCup | None = None
         self._last_inspect_end_pose: dict[str, float] | None = None
         self._pending_cup_measure: _PendingCupMeasure | None = None
+        self._active_timing: _RequestTiming | None = None
         self._active_obstacle_bowl: tuple[list[int] | None, int | None] = (None, None)
         self.marshmallow_drops_total: int = 0
         self.last_request_marshmallow_drops: int = 0
@@ -563,7 +578,9 @@ class DrinkAssistantOrchestrator:
         if pending is None:
             return False
         try:
+            t_join0 = time.monotonic()
             cup_meas = pending.future.result()
+            logger.info("[TIMING] cup_measure_join_wait=%.2fs", time.monotonic() - t_join0)
             return self._store_measured_cup(
                 cup_meas,
                 cup_xy=pending.cup_xy,
@@ -863,6 +880,7 @@ class DrinkAssistantOrchestrator:
             )
 
         try:
+            t_mm0 = time.monotonic()
             try:
                 if need_cup and cup_view_res is not None:
                     self._measured_cup = None
@@ -909,10 +927,13 @@ class DrinkAssistantOrchestrator:
                             "Holding at %s pose for direct transition to Action 1 (skipping home fold).",
                             last_inspect_label or "INSPECT",
                         )
+                if self._active_timing is not None:
+                    self._active_timing.measure_move_s += time.monotonic() - t_mm0
 
             bowl_fresh = False
             if bowl_future is not None:
                 assert bowl_xy is not None
+                t_mw0 = time.monotonic()
                 try:
                     meas = bowl_future.result()
                     if isinstance(meas, BowlMeasureResponse):
@@ -937,6 +958,9 @@ class DrinkAssistantOrchestrator:
                         )
                 except Exception as exc:
                     logger.warning("Gemini bowl measurement failed (%s); using overhead estimate.", exc)
+                finally:
+                    if self._active_timing is not None:
+                        self._active_timing.measure_wait_s += time.monotonic() - t_mw0
 
             if cup_future is not None:
                 if defer_cup_result and lens_blocked_exc is None and not cup_future.done():
@@ -951,6 +975,7 @@ class DrinkAssistantOrchestrator:
                     deferred_cup = True
                     logger.info("Pipelining Gemini measure_cup in background behind Action 1 pick.")
                 else:
+                    t_mw0 = time.monotonic()
                     try:
                         cup_meas = cup_future.result()
                         self._store_measured_cup(
@@ -961,6 +986,9 @@ class DrinkAssistantOrchestrator:
                         )
                     except Exception as exc:
                         logger.warning("Gemini cup measurement failed (%s); using overhead estimate.", exc)
+                    finally:
+                        if self._active_timing is not None:
+                            self._active_timing.measure_wait_s += time.monotonic() - t_mw0
             return bowl_fresh
         finally:
             if not deferred_cup:
@@ -1653,6 +1681,7 @@ class DrinkAssistantOrchestrator:
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
             return True, None
 
+        t_pre0 = time.monotonic()
         exec_to_pre = to_pre
         if start_pose_deg is not None:
             rerouted = self._reroute_to_pre_from_pose(to_pre, t, start_pose_deg)
@@ -1679,6 +1708,19 @@ class DrinkAssistantOrchestrator:
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
         max_regrabs = int(scfg.get("max_regrab_attempts", 1))
         _, pick_lift, transit_home = self._split_action_waypoints(rebuilt)
+        if self._active_timing is not None and not self._active_timing.emitted:
+            self._active_timing.pre_move_s = time.monotonic() - t_pre0
+            self._active_timing.emitted = True
+            logger.info(
+                "[TIMING] total=%.2fs | capture=%.2fs plan=%.2fs measure_move=%.2fs measure_wait=%.2fs ik=%.2fs move=%.2fs",
+                time.monotonic() - self._active_timing.t_start,
+                self._active_timing.capture_s,
+                self._active_timing.plan_s,
+                self._active_timing.measure_move_s,
+                self._active_timing.measure_wait_s,
+                self._active_timing.ik_s,
+                self._active_timing.pre_move_s,
+            )
         grip_res = self.arm.execute_waypoints(pick_lift, contact_cfg=action_contact)
         check_pose: dict[str, float] | None = None
         if use_wrist_pocket and t_cur.is_bowl_pick:
@@ -2222,6 +2264,7 @@ class DrinkAssistantOrchestrator:
         joke_thread: threading.Thread | None = None
         obs_bowl_box, obs_bowl_rim_mm = self._extract_plan_obstacle_bowl(plan)
         self._active_obstacle_bowl = (obs_bowl_box, obs_bowl_rim_mm)
+        t_ik0 = time.monotonic()
 
         try:
             def _try_resolve_candidate(
@@ -2470,6 +2513,9 @@ class DrinkAssistantOrchestrator:
                     )
                 return False
 
+            if self._active_timing is not None and not self._active_timing.emitted:
+                self._active_timing.ik_s += time.monotonic() - t_ik0
+
             if _tell_joke and self.gatekeeper is not None and planned_trajectories:
                 gk = self.gatekeeper
                 first_type = planned_trajectories[0][0].item_type
@@ -2703,8 +2749,23 @@ class DrinkAssistantOrchestrator:
         try:
             return self._handle_request_inner(request_text, pre_speak=pre_speak)
         finally:
+            self._active_timing = None
             if hasattr(self.arm, "relax_at_home"):
                 self.arm.relax_at_home()
+
+    def _capture_overhead_and_plan(self, plan_req: str) -> tuple[Any, PlanResponse]:
+        """Capture and validate one overhead frame, encode it, and request a task plan."""
+        t_cap0 = time.monotonic()
+        frame = self.cameras.capture_overhead()
+        self._assert_frame_uncovered(frame, "overhead")
+        overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
+        t_cap1 = time.monotonic()
+        plan = self._call_plan_task(overhead_jpeg, plan_req)
+        t_plan1 = time.monotonic()
+        if self._active_timing is not None:
+            self._active_timing.capture_s += t_cap1 - t_cap0
+            self._active_timing.plan_s += t_plan1 - t_cap1
+        return frame, plan
 
     def _handle_request_inner(self, request_text: str, pre_speak: str = "") -> bool:
         try:
@@ -2714,6 +2775,7 @@ class DrinkAssistantOrchestrator:
             return False
 
     def _handle_request_flow(self, request_text: str, pre_speak: str = "") -> bool:
+        self._active_timing = _RequestTiming(t_start=time.monotonic())
         self.last_request_marshmallow_drops = 0
         ws = self.cfg.get("workspace") or {}
         max_m = max(1, int(ws.get("max_marshmallows_per_request", _MAX_MARSHMALLOWS_PER_RUN)))
@@ -2741,10 +2803,7 @@ class DrinkAssistantOrchestrator:
                 pre_thread = threading.Thread(target=_speak_ack, daemon=True, name="PreSpeakAck")
                 pre_thread.start()
                 try:
-                    frame = self.cameras.capture_overhead()
-                    self._assert_frame_uncovered(frame, "overhead")
-                    overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                    plan = self._call_plan_task(overhead_jpeg, plan_req)
+                    frame, plan = self._capture_overhead_and_plan(plan_req)
                 except _LensCoverBlockedError:
                     pre_thread.join(timeout=15.0)
                     raise
@@ -2758,10 +2817,7 @@ class DrinkAssistantOrchestrator:
             if effective_pre_speak:
                 self._speak(effective_pre_speak)
             try:
-                frame = self.cameras.capture_overhead()
-                self._assert_frame_uncovered(frame, "overhead")
-                overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
-                plan = self._call_plan_task(overhead_jpeg, plan_req)
+                frame, plan = self._capture_overhead_and_plan(plan_req)
             except _LensCoverBlockedError:
                 raise
             except Exception as exc:
