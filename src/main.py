@@ -657,6 +657,11 @@ class DrinkAssistantOrchestrator:
                 frame, first_act.cup_box, self.calibration.image_width, self.calibration.image_height
             )
             if self._measured_cup is None:
+                logger.info(
+                    "Cup cache miss (no prior measurement); measuring cup at (%.3f, %.3f).",
+                    cup_xy[0],
+                    cup_xy[1],
+                )
                 need_cup = True
             else:
                 cup_thresh = float(ws.get("cup_remeasure_distance_m", 0.045))
@@ -666,9 +671,19 @@ class DrinkAssistantOrchestrator:
                 )
                 hist_thresh = float(ws.get("cup_visual_change_threshold", 0.35))
                 if cup_dist > cup_thresh:
+                    logger.info(
+                        "Cup cache miss (shift=%.1fmm > %.0fmm); re-measuring cup at (%.3f, %.3f).",
+                        cup_dist * 1000.0,
+                        cup_thresh * 1000.0,
+                        cup_xy[0],
+                        cup_xy[1],
+                    )
                     need_cup = True
                 elif cup_visual_changed(self._measured_cup.visual_sig, cur_cup_sig, hist_thresh=hist_thresh):
-                    logger.info("Cup visual signature changed in same spot; re-measuring cup.")
+                    logger.info(
+                        "Cup cache miss (visual signature changed at same spot, shift=%.1fmm); re-measuring cup.",
+                        cup_dist * 1000.0,
+                    )
                     need_cup = True
                 else:
                     logger.info(
@@ -807,7 +822,7 @@ class DrinkAssistantOrchestrator:
                 self._speak(measure_msg)
 
         debug_dir = Path(str((ws.get("wrist_servo") or {}).get("debug_dir", "data")))
-        overhead_jpeg = self._encode_brain_jpeg(frame, "plan")
+        overhead_jpeg = self._encode_brain_jpeg(frame, "verify")
         pool = ThreadPoolExecutor(max_workers=2)
         cup_future: Future[CupMeasureResponse] | None = None
         bowl_future: Future[BowlMeasureResponse] | None = None
@@ -858,7 +873,7 @@ class DrinkAssistantOrchestrator:
                     last_inspect_label = cup_wps[-1].label
                     cup_side_frame = self.cameras.capture_wrist()
                     self._assert_frame_uncovered(cup_side_frame, "wrist")
-                    cup_side_jpeg = self._encode_brain_jpeg(cup_side_frame, "plan")
+                    cup_side_jpeg = self._encode_brain_jpeg(cup_side_frame, "verify")
                     cup_future = pool.submit(_run_cup_measure, cup_side_frame, cup_side_jpeg, cup_cam_z_m)
                 if need_bowl and bowl_view_res is not None and first_bowl is not None:
                     bowl_wps, bowl_cam_z_m = bowl_view_res
@@ -873,7 +888,7 @@ class DrinkAssistantOrchestrator:
                     last_inspect_label = bowl_wps[-1].label
                     bowl_side_frame = self.cameras.capture_wrist()
                     self._assert_frame_uncovered(bowl_side_frame, "wrist")
-                    bowl_side_jpeg = self._encode_brain_jpeg(bowl_side_frame, "plan")
+                    bowl_side_jpeg = self._encode_brain_jpeg(bowl_side_frame, "verify")
                     bowl_future = pool.submit(
                         _run_bowl_measure, bowl_side_frame, bowl_side_jpeg, bowl_cam_z_m, first_bowl.item_type
                     )

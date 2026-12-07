@@ -299,6 +299,126 @@ def test_gemini_minimal_thinking_media_resolution_and_jpeg_downscale(monkeypatch
     assert decoded.shape[:2] == (360, 640)
 
 
+def test_measure_cup_and_bowl_use_low_media_res_compact_prompts_and_verify_jpeg(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Speedup #4: measure_cup/bowl use verify resolution/JPEGs, <=8-word reason prompt, and explicit cache-miss logs."""
+    import logging
+    from google.genai import types
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction
+    from src.main import load_hardware_config
+
+    captured_calls: list[dict] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured_calls.append({"model": model, "contents": contents, "config": config})
+            schema = config.response_schema
+            if schema is CupMeasureResponse:
+                parsed = CupMeasureResponse(cup_height_mm=95, cup_diameter_mm=85, reason="white mug")
+            else:
+                parsed = BowlMeasureResponse(
+                    bowl_rim_height_mm=60,
+                    bowl_diameter_mm=150,
+                    item_center_z_mm=22,
+                    fill_level="low",
+                    reason="shallow bowl",
+                )
+            return MagicMock(parsed=parsed)
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = FakeModels()
+
+    monkeypatch.setattr("src.brain.gemini_hydrogen.genai.Client", FakeClient)
+    brain = GeminiHydrogenBrain(
+        thinking_level="low",
+        verify_thinking_level="low",
+        media_resolution="medium",
+        verify_media_resolution="low",
+        api_key="test-key",
+    )
+    brain.measure_cup(b"oh", b"side", camera_z_mm=150)
+    brain.measure_bowl(b"oh", b"side", camera_z_mm=140, item_type="marshmallow")
+
+    assert len(captured_calls) == 2
+    cup_cfg = captured_calls[0]["config"]
+    bowl_cfg = captured_calls[1]["config"]
+    assert cup_cfg.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_LOW
+    assert bowl_cfg.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_LOW
+    assert cup_cfg.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert bowl_cfg.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert "<= 8 words" in cup_cfg.system_instruction
+    assert "<= 8 words" in bowl_cfg.system_instruction
+    assert captured_calls[0]["contents"][-1] == "Measure cup. Wrist cam ~150mm high."
+    assert captured_calls[1]["contents"][-1] == "Measure marshmallow bowl. Wrist cam ~140mm high."
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    cams = MagicMock()
+    cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpg"
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    arm = MagicMock(dry_run=False, home_pose_deg=home)
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg,
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+    act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=[165, 315, 255, 405],
+        cup_height_mm=78,
+        bowl_box=[160, 80, 260, 180],
+        bowl_rim_height_mm=60,
+        item_center_z_mm=20,
+    )
+    plan = PlanResponse(feasible=True, spoken_reply="Done!", actions=[act])
+
+    with caplog.at_level(logging.INFO):
+        orch._maybe_measure_cup_and_bowl(plan, frame)
+    assert any("Cup cache miss (no prior measurement)" in rec.message for rec in caplog.records)
+    # Overhead + cup wrist + bowl wrist all use verify JPEG size/quality (640, q=72)
+    assert len(cams.encode_jpeg.call_args_list) == 3
+    for call in cams.encode_jpeg.call_args_list:
+        assert call.kwargs["quality"] == cfg["brain"]["verify_jpeg_quality"]
+        assert call.kwargs["max_width"] == cfg["brain"]["verify_image_max_width"]
+
+    caplog.clear()
+    moved_act = act.model_copy(update={"cup_point": [210, 460], "cup_box": [165, 415, 255, 505]})
+    with caplog.at_level(logging.INFO):
+        orch._maybe_measure_cup_and_bowl(PlanResponse(feasible=True, spoken_reply="Done!", actions=[moved_act]), frame)
+    assert any("Cup cache miss (shift=" in rec.message for rec in caplog.records)
+
+
 def test_orchestrator_skips_cup_verification_when_brain_verify_drops_false() -> None:
     cal = MatCalibration(
         homography=np.diag([0.001, 0.001, 1.0]),
@@ -1404,6 +1524,8 @@ def test_startup_overlaps_asr_init_and_premeasures_cup_and_bowl(tmp_path, monkey
     from src.main import load_hardware_config, run_voice_loop
 
     cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
     assert cfg["workspace"].get("startup_premeasure") is True
     cfg["workspace"]["wrist_servo"]["enabled"] = False
     cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)

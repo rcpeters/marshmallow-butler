@@ -41,7 +41,7 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
   - **Where:** `DrinkAssistantOrchestrator` ([src/main.py](src/main.py)) & `DualCameraRig` ([src/hardware/cameras.py](src/hardware/cameras.py))
   - **Change:** When idle at home (after startup pre-measure or once the mat settles for `~1.5 s` after a human moves a cup/bowl), run a silent background `plan_task` and store `(mat_roi_thumb, cached_plan)`. On a voice command, grab a fresh overhead frame (`~0.1 s`); if the mat ROI hasn't changed beyond a strict pixel/edge diff threshold and the cached plan covers the requested item/count, reuse it immediately (`0 s` Gemini wait) and fall back to live `plan_task` whenever anything moved.
 
-- [ ] **#4 — Speed up `measure_cup` / `measure_bowl` & log exact cup cache-miss reason** *(est. `~1.5–2.0 s` saved on cold-cup/bowl calls)*
+- [x] **#4 — Speed up `measure_cup` / `measure_bowl` & log exact cup cache-miss reason** *(est. `~1.5–2.0 s` saved on cold-cup/bowl calls)*
   - **Where:** `GeminiHydrogenBrain.measure_cup` / `measure_bowl` ([src/brain/gemini_hydrogen.py](src/brain/gemini_hydrogen.py)) & `_maybe_measure_cup_and_bowl` ([src/main.py](src/main.py))
   - **Change:** Send `640px` `verify`-quality JPEGs with `media_resolution="low"` (instead of two `800px` `medium`-res images), remove or cap `reason` to `<= 8 words` (eliminating the ~45-token explanation paragraph), and log why cup cache missed (`none` vs `shift=Xmm > 45mm` vs visual histogram score) so false cache misses can be fixed immediately.
 

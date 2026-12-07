@@ -205,7 +205,7 @@ class CupMeasureResponse(BaseModel):
         le=180,
         description="Estimated outer diameter of the cup's top rim in millimeters (excluding any handle).",
     )
-    reason: str = Field(default="", description="Brief visual summary of how cup dimensions were judged.")
+    reason: str = Field(default="", description="Ultra-brief visual note (<= 8 words).")
 
 
 class BowlMeasureResponse(BaseModel):
@@ -232,7 +232,7 @@ class BowlMeasureResponse(BaseModel):
         default="half",
         description="Coarse fill level of treats inside the bowl.",
     )
-    reason: str = Field(default="", description="Brief visual rationale for the height and fill estimate.")
+    reason: str = Field(default="", description="Ultra-brief visual note (<= 8 words).")
 
 
 _LOCATE_SYSTEM_PROMPT = """You are a precision overhead vision locator for a tabletop robot arm.
@@ -274,23 +274,17 @@ If the item is no longer sitting outside on the mat/tray (and did not spill besi
 If the item clearly missed and is visible next to the cup or still at the pickup spot, set success=false.
 In spoken_reply, never claim a specific item count or quantity (the robot tracks actual completed drops)."""
 
-_MEASURE_BOWL_SYSTEM_PROMPT = """You are a 3D metric vision estimator for a tabletop robot arm (SO-101).
-You are given TWO images of the same workspace:
-- Image 1: Overhead top-down view of the printed workspace mat (each ArUco black square is 45 mm wide; mini marshmallows are ~15 mm wide).
-- Image 2: Angled side view from the robot's wrist camera looking across the supply bowl's rim and into the bowl.
-Use both views together to estimate:
-1. bowl_rim_height_mm: physical height of the supply bowl's open top rim above the tabletop mat in millimeters.
-2. bowl_diameter_mm: outer diameter of the bowl's top rim in millimeters.
-3. item_center_z_mm: physical height of the 3D CENTER of the top-layer treats/marshmallows inside the bowl above the tabletop mat in millimeters (typically <= bowl_rim_height_mm unless treats mound above the rim). Ground this carefully in layer count: a typical bowl base is only ~3-5 mm thick, so 1 sparse/single layer of ~15 mm mini marshmallows on the bottom has item_center_z_mm ~ 11-14 mm, and 2 stacked layers ~ 20-25 mm; only estimate 30+ mm if treats are piled 3+ layers high near/above the rim. Do not overestimate shallow 1-2 layer bowls when looking steeply down from the wrist camera.
-4. fill_level: 'full' (near rim), 'half' (mid-bowl), 'low' (near bottom), or 'empty'."""
+_MEASURE_BOWL_SYSTEM_PROMPT = """Estimate supply bowl dimensions (mm) from Image 1 (overhead mat; ArUco squares=45mm, mini marshmallows~15mm) and Image 2 (angled wrist view):
+- bowl_rim_height_mm: mat to open top rim.
+- bowl_diameter_mm: outer top rim diameter.
+- item_center_z_mm: 3D center height of top-layer treats above mat (bowl base ~3-5mm: 1 sparse/single layer ~11-14mm, 2 stacked layers ~20-25mm, 3+ layers >=30mm; do not overestimate shallow bowls).
+- fill_level: 'full', 'half', 'low', or 'empty'.
+- reason: <= 8 words (e.g. "60mm bowl, 1-2 layers near bottom")."""
 
-_MEASURE_CUP_SYSTEM_PROMPT = """You are a 3D metric vision estimator for a tabletop robot arm (SO-101).
-You are given TWO images of the same workspace:
-- Image 1: Overhead top-down view of the printed workspace mat (each ArUco black square is 45 mm wide; mini marshmallows are ~15 mm wide).
-- Image 2: Angled side view from the robot's wrist camera looking across the target cup or mug from the side.
-Use both views together to estimate:
-1. cup_height_mm: physical height of the target cup's open top rim above the tabletop mat in millimeters (do not measure to a handle below the rim or to marshmallows inside).
-2. cup_diameter_mm: outer diameter of the cup's top rim in millimeters (excluding any side handle)."""
+_MEASURE_CUP_SYSTEM_PROMPT = """Estimate target cup/mug dimensions (mm) from Image 1 (overhead mat; ArUco squares=45mm, mini marshmallows~15mm) and Image 2 (angled wrist side view):
+- cup_height_mm: mat to open top rim (ignore handle/contents).
+- cup_diameter_mm: outer top rim diameter (excluding handle).
+- reason: <= 8 words (e.g. "white ceramic mug, standard height")."""
 
 
 def norm_yx_to_pixel(point_yx: list[int], width: int, height: int) -> tuple[float, float]:
@@ -436,21 +430,15 @@ class GeminiHydrogenBrain:
         camera_z_mm: int | None = None,
     ) -> CupMeasureResponse:
         """Estimate cup rim height and outer rim diameter from overhead + angled wrist views."""
-        cam_note = (
-            f" The angled wrist camera was positioned approximately {camera_z_mm} mm above the mat."
-            if camera_z_mm is not None
-            else ""
-        )
-        prompt = (
-            f"Measure the target cup/mug using Image 1 (overhead) and Image 2 (angled wrist view).{cam_note}"
-        )
+        cam_note = f" Wrist cam ~{camera_z_mm}mm high." if camera_z_mm is not None else ""
+        prompt = f"Measure cup.{cam_note}"
         return self._generate_structured(
             overhead_jpeg=overhead_jpeg,
             user_prompt=prompt,
             system_prompt=_MEASURE_CUP_SYSTEM_PROMPT,
             response_schema=CupMeasureResponse,
-            thinking_level=self.thinking_level,
-            media_resolution=self.media_resolution,
+            thinking_level=self.verify_thinking_level,
+            media_resolution=self.verify_media_resolution,
             extra_jpegs=[wrist_side_jpeg],
         )
 
@@ -463,21 +451,15 @@ class GeminiHydrogenBrain:
         item_type: str = "marshmallow",
     ) -> BowlMeasureResponse:
         """Estimate bowl rim height, diameter, and treat surface height from overhead + angled wrist views."""
-        cam_note = (
-            f" The angled wrist camera was positioned approximately {camera_z_mm} mm above the mat."
-            if camera_z_mm is not None
-            else ""
-        )
-        prompt = (
-            f"Measure the supply bowl holding the {item_type}(s) using Image 1 (overhead) and Image 2 (angled wrist view).{cam_note}"
-        )
+        cam_note = f" Wrist cam ~{camera_z_mm}mm high." if camera_z_mm is not None else ""
+        prompt = f"Measure {item_type} bowl.{cam_note}"
         return self._generate_structured(
             overhead_jpeg=overhead_jpeg,
             user_prompt=prompt,
             system_prompt=_MEASURE_BOWL_SYSTEM_PROMPT,
             response_schema=BowlMeasureResponse,
-            thinking_level=self.thinking_level,
-            media_resolution=self.media_resolution,
+            thinking_level=self.verify_thinking_level,
+            media_resolution=self.verify_media_resolution,
             extra_jpegs=[wrist_side_jpeg],
         )
 
