@@ -183,7 +183,7 @@ class VoiceGatekeeper:
             "model": self.gemma_model,
             "messages": build_gatekeeper_messages(text),
             "temperature": 0.25,
-            "max_tokens": 70,
+            "max_tokens": 110,
             "response_format": {"type": "json_object"},
         }
         with httpx.Client(timeout=timeout_s) as client:
