@@ -1791,3 +1791,115 @@ def test_handle_request_emits_stage_timing_summary_once(tmp_path, caplog) -> Non
     for field in ("capture=", "plan=", "measure_move=", "measure_wait=", "ik=", "move="):
         assert field in msg, f"Missing {field} in timing log: {msg}"
     assert orch._active_timing is None
+
+
+def test_pre_speak_tells_item_joke_concurrently_during_plan_task(tmp_path) -> None:
+    """Item joke plays right after pre_speak ('Right away!') while plan_task runs in parallel."""
+    from contextlib import contextmanager
+    import threading
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction
+    from src.hardware.arm import GripResult
+    from src.main import MeasuredBowl, MeasuredCup, load_hardware_config
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["enabled"] = False
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cfg["brain"]["max_retries"] = 0
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=[165, 315, 255, 405],
+        cup_height_mm=78,
+        bowl_box=[160, 80, 260, 180],
+        bowl_rim_height_mm=60,
+        item_center_z_mm=20,
+    )
+
+    events: list[str] = []
+    spoken: list[str] = []
+    joke_spoken = threading.Event()
+
+    class _FakeGatekeeper:
+        @contextmanager
+        def suppress_listening(self):
+            yield
+
+        def generate_item_joke(self, *_args, **_kwargs) -> str:
+            return "Why did the marshmallow cross the road?"
+
+        def speak(self, text: str) -> None:
+            spoken.append(text)
+            if text == "Right away!":
+                events.append("ack_spoken")
+            elif text == "Why did the marshmallow cross the road?":
+                events.append("joke_spoken")
+                joke_spoken.set()
+
+    gk = _FakeGatekeeper()
+    gk_spy = MagicMock(wraps=gk)
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = frame
+    cams.encode_jpeg.return_value = b"jpg"
+    brain = MagicMock()
+
+    def _plan_after_joke(*_args, **_kwargs):
+        assert joke_spoken.wait(timeout=3.0), "Joke did not speak while plan_task was running"
+        events.append("plan_task_end")
+        return PlanResponse(feasible=True, spoken_reply="Done!", actions=[act])
+
+    brain.plan_task.side_effect = _plan_after_joke
+    brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=95, cup_diameter_mm=85, reason="mug")
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=60, bowl_diameter_mm=145, item_center_z_mm=20, fill_level="low", reason="bowl"
+    )
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    arm = MagicMock(dry_run=False, home_pose_deg=home)
+    arm.execute_waypoints.return_value = GripResult(
+        contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0
+    )
+
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg,
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=gk_spy,
+        verify_drops=False,
+        mode="toy",
+    )
+    from src.main import MeasuredBowl, MeasuredCup
+
+    orch._measured_cup = MeasuredCup(center_xy=(0.14, -0.11), height_mm=95, diameter_mm=85, radius_m=0.045)
+    orch._measured_bowl = MeasuredBowl(
+        center_xy=(0.14, 0.12), rim_height_mm=60, diameter_mm=145, radius_m=0.0725, item_center_z_mm=20
+    )
+
+    assert orch.handle_request("put 4 marshmallows in the cup", pre_speak="Right away!") is True
+    assert gk_spy.generate_item_joke.call_count == 1
+    assert spoken[:2] == ["Right away!", "Why did the marshmallow cross the road?"]
+    assert events.index("ack_spoken") < events.index("joke_spoken") < events.index("plan_task_end")

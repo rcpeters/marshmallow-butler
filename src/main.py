@@ -345,6 +345,7 @@ class DrinkAssistantOrchestrator:
         self._last_inspect_end_pose: dict[str, float] | None = None
         self._pending_cup_measure: _PendingCupMeasure | None = None
         self._active_timing: _RequestTiming | None = None
+        self._pre_speak_thread: threading.Thread | None = None
         self._active_obstacle_bowl: tuple[list[int] | None, int | None] = (None, None)
         self.marshmallow_drops_total: int = 0
         self.last_request_marshmallow_drops: int = 0
@@ -1062,9 +1063,18 @@ class DrinkAssistantOrchestrator:
         )
         return measured
 
+    def _join_pre_speak_thread(self, timeout_s: float = 15.0) -> None:
+        """Wait for any concurrent acknowledgement/joke speech thread before speaking again or returning."""
+        thread = self._pre_speak_thread
+        if thread is not None and threading.current_thread() is not thread:
+            thread.join(timeout=timeout_s)
+            if not thread.is_alive():
+                self._pre_speak_thread = None
+
     def _speak(self, message: str) -> None:
         if not message:
             return
+        self._join_pre_speak_thread()
         print(f"[ROBOT] {message}")
         if self.gatekeeper is not None:
             self.gatekeeper.speak(message)
@@ -2749,6 +2759,7 @@ class DrinkAssistantOrchestrator:
         try:
             return self._handle_request_inner(request_text, pre_speak=pre_speak)
         finally:
+            self._join_pre_speak_thread()
             self._active_timing = None
             if hasattr(self.arm, "relax_at_home"):
                 self.arm.relax_at_home()
@@ -2791,28 +2802,51 @@ class DrinkAssistantOrchestrator:
             logger.info("Request capped at %d marshmallows: '%s' -> '%s'", max_m, request_text, clean_req)
 
         pre_thread: threading.Thread | None = None
+        joke_told_early = False
         if effective_pre_speak and self.gatekeeper is not None:
             gk = self.gatekeeper
+            inferred_type = (
+                "marshmallow"
+                if _is_marshmallow_request(clean_req)
+                else ("sugar_cube" if "sugar" in clean_req.lower() else "rigid_object")
+            )
+            joke_query = clean_req or inferred_type
 
-            def _speak_ack() -> None:
+            def _speak_ack_and_joke() -> None:
+                joke_box: list[str] = []
+
+                def _gen_joke() -> None:
+                    try:
+                        joke_box.append(gk.generate_item_joke(joke_query, item_type=inferred_type))
+                    except Exception as exc:
+                        logger.debug("Item joke generation failed (%s)", exc)
+
+                joke_gen_thread = threading.Thread(target=_gen_joke, daemon=True, name="ItemJokeGen")
+                joke_gen_thread.start()
                 print(f"[ROBOT] {effective_pre_speak}")
                 gk.speak(effective_pre_speak)
+                joke_gen_thread.join(timeout=10.0)
+                joke = joke_box[0].strip() if joke_box else ""
+                if joke:
+                    print(f"[ROBOT] {joke}")
+                    gk.speak(joke)
 
-            # Speak confirmation concurrently while capturing the overhead frame and planning
+            # Speak confirmation + item joke concurrently while capturing overhead frame and planning
             with self.gatekeeper.suppress_listening():
-                pre_thread = threading.Thread(target=_speak_ack, daemon=True, name="PreSpeakAck")
+                pre_thread = threading.Thread(target=_speak_ack_and_joke, daemon=True, name="PreSpeakAck")
+                self._pre_speak_thread = pre_thread
+                joke_told_early = True
                 pre_thread.start()
                 try:
                     frame, plan = self._capture_overhead_and_plan(plan_req)
                 except _LensCoverBlockedError:
-                    pre_thread.join(timeout=15.0)
+                    self._join_pre_speak_thread()
                     raise
                 except Exception as exc:
-                    pre_thread.join(timeout=15.0)
+                    self._join_pre_speak_thread()
                     logger.warning("Failed to capture or plan request '%s': %s", plan_req, exc)
                     self._speak("Beg pardon, I had trouble checking the tabletop camera just now.")
                     return False
-                pre_thread.join(timeout=15.0)
         else:
             if effective_pre_speak:
                 self._speak(effective_pre_speak)
@@ -2860,7 +2894,7 @@ class DrinkAssistantOrchestrator:
                         target_marshmallow_drops=iter_target_m,
                         _reset_request_count=False,
                         _announce_cap=not announced_cap,
-                        _tell_joke=(attempt == 0),
+                        _tell_joke=(not joke_told_early) and (attempt == 0),
                         _speak_on_zero_drop_failure=is_final_attempt,
                     )
             else:
@@ -2871,7 +2905,7 @@ class DrinkAssistantOrchestrator:
                     target_marshmallow_drops=iter_target_m,
                     _reset_request_count=False,
                     _announce_cap=not announced_cap,
-                    _tell_joke=(attempt == 0),
+                    _tell_joke=(not joke_told_early) and (attempt == 0),
                     _speak_on_zero_drop_failure=is_final_attempt,
                 )
 
