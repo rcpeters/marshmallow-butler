@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 _BUTLER_ADDRESSING_NOTE = (
     'Your butler name is "Mr. S More" (speech-to-text may also transcribe it as '
-    '"Mr. S\'more", "Mr. Smore", "Mr. More", "Mr. S. Moore", or "Mister S More").'
+    '"Mr. S\'more", "Mr. S\'mores", "Mr. Smore", "Mr. Smores", "Mr. More", "Mr. S. Moore", or "Mister S More").'
 )
 
 _GEMMA_SYSTEM_PROMPT = f"""You are Mr. S More, a warm, witty British butler voice gatekeeper for a tabletop SO-101 robot arm.
@@ -145,7 +145,7 @@ _FAST_MANY_QUANTIFIERS = frozenset({"all", "every", "lots", "bunch"})
 _COUNT_WORDS_ALT = "|".join(sorted(_FAST_COUNT_WORDS, key=len, reverse=True))
 _MARSHMALLOW_FAST_RE = re.compile(
     rf"^(?:(?:hey|hi|hello|ok|okay)\s+)?"
-    rf"(?:(?:mr|mister)\s+(?:s\s+)?m+o+r+e*\s+|(?:mr|mister)\s+s\s*more\s+|s\s+more\s+|smore\s+)?"
+    rf"(?:(?:mr|mister)\s+(?:s\s+)?m+o+r+e*s?\s+|(?:mr|mister)\s+s\s*mores?\s+|s\s+mores?\s+|smores?\s+)?"
     rf"(?:(?:please|kindly)\s+)?"
     rf"(?:(?:can|could|would)\s+you\s+)?"
     rf"(?:(?:please|kindly)\s+)?"
@@ -162,7 +162,7 @@ _MARSHMALLOW_FAST_RE = re.compile(
 )
 
 _MR_SMORE_RE = re.compile(
-    r"\b(?:mr|mister)\s+(?:s\s+)?m+o+r+e*\b|\b(?:mr|mister)\s+s\s*more\b|\bs\s+more\b|\bsmore\b"
+    r"\b(?:mr|mister)\s+(?:s\s+)?m+o+r+e*s?\b|\b(?:mr|mister)\s+s\s*mores?\b|\bs\s+mores?\b|\bsmores?\b"
 )
 _WAKE_KEYWORDS = (
     "marshmallow",

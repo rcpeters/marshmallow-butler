@@ -1903,3 +1903,14 @@ def test_pre_speak_tells_item_joke_concurrently_during_plan_task(tmp_path) -> No
     assert gk_spy.generate_item_joke.call_count == 1
     assert spoken[:2] == ["Right away!", "Why did the marshmallow cross the road?"]
     assert events.index("ack_spoken") < events.index("joke_spoken") < events.index("plan_task_end")
+
+
+def test_addresses_mr_smore_handles_smores_plural_variant() -> None:
+    """Whisper plural/possessive transcripts ('Mr. S'mores', 'Mr. Smores') must trigger Gemma and fast-match."""
+    assert addresses_mr_smore("Mr. S'mores, tell me a joke.") is True
+    assert addresses_mr_smore("Mr. Smores, what is 2 plus 2?") is True
+    assert should_evaluate_transcript("Mr. S'mores, tell me a joke.") is True
+    assert fast_match_transcript("Mr. S'mores, tell me a joke.") is None
+    dec = fast_match_transcript("Mr. S'mores, four marshmallows please.")
+    assert dec is not None and dec.request_text == "put 4 marshmallows in the cup"
+    assert addresses_mr_smore("So I went to the store") is False
