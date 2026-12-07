@@ -281,6 +281,18 @@ class MeasuredCup:
     visual_sig: CupVisualSignature | None = None
 
 
+@dataclass
+class _PendingCupMeasure:
+    """In-flight background Gemini cup measurement pipelined behind Action 1's pick."""
+
+    future: Future[CupMeasureResponse]
+    pool: ThreadPoolExecutor
+    cup_xy: tuple[float, float]
+    est_cup_r: float
+    cur_cup_sig: CupVisualSignature | None
+    speak_thread: threading.Thread | None = None
+
+
 class _LensCoverBlockedError(RuntimeError):
     """Raised to abort the active pick immediately when an already-captured frame shows a lens cover."""
 
@@ -317,6 +329,7 @@ class DrinkAssistantOrchestrator:
         self._measured_bowl: MeasuredBowl | None = None
         self._measured_cup: MeasuredCup | None = None
         self._last_inspect_end_pose: dict[str, float] | None = None
+        self._pending_cup_measure: _PendingCupMeasure | None = None
         self._active_obstacle_bowl: tuple[list[int] | None, int | None] = (None, None)
         self.marshmallow_drops_total: int = 0
         self.last_request_marshmallow_drops: int = 0
@@ -506,6 +519,86 @@ class DrinkAssistantOrchestrator:
             allow_cup=False,
         )
 
+    def _cup_fence_rim_z_m(self, t: ResolvedActionTargets) -> float:
+        """Use conservative tall-cup clearance while background cup measurement is still in flight."""
+        if self._pending_cup_measure is not None:
+            min_h = float((self.cfg.get("workspace") or {}).get("cup_inspect_min_height_m", 0.145))
+            return max(float(t.cup_xyz[2]), min_h)
+        return float(t.cup_xyz[2])
+
+    def _store_measured_cup(
+        self,
+        cup_meas: Any,
+        *,
+        cup_xy: tuple[float, float],
+        est_cup_r: float,
+        cur_cup_sig: CupVisualSignature | None,
+    ) -> bool:
+        if not isinstance(cup_meas, CupMeasureResponse):
+            return False
+        diam_r = (cup_meas.cup_diameter_mm / 2000.0) if cup_meas.cup_diameter_mm else est_cup_r
+        safe_r = max(est_cup_r, diam_r)  # Keep handle-safe radius from cup_box
+        self._measured_cup = MeasuredCup(
+            center_xy=cup_xy,
+            height_mm=cup_meas.cup_height_mm,
+            diameter_mm=cup_meas.cup_diameter_mm,
+            radius_m=safe_r,
+            visual_sig=cur_cup_sig,
+        )
+        logger.info(
+            "Measured cup at (%.3f, %.3f): height=%dmm, diam=%smm, safe_r=%.0fmm (%s)",
+            cup_xy[0],
+            cup_xy[1],
+            cup_meas.cup_height_mm,
+            cup_meas.cup_diameter_mm if cup_meas.cup_diameter_mm is not None else "n/a",
+            safe_r * 1000.0,
+            cup_meas.reason,
+        )
+        return True
+
+    def _finalize_pending_cup_measure(self) -> bool:
+        """Await any background cup measurement, populate `_measured_cup`, and clean up its pool/speech."""
+        pending = self._pending_cup_measure
+        self._pending_cup_measure = None
+        if pending is None:
+            return False
+        try:
+            cup_meas = pending.future.result()
+            return self._store_measured_cup(
+                cup_meas,
+                cup_xy=pending.cup_xy,
+                est_cup_r=pending.est_cup_r,
+                cur_cup_sig=pending.cur_cup_sig,
+            )
+        except Exception as exc:
+            logger.warning("Gemini cup measurement failed (%s); using overhead estimate.", exc)
+            return False
+        finally:
+            pending.pool.shutdown(wait=True)
+            if pending.speak_thread is not None:
+                pending.speak_thread.join(timeout=15.0)
+
+    def _refresh_primary_queue_for_measured_cup(
+        self,
+        primary_queue: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]],
+        ws: dict[str, Any],
+        joint_limits: Any,
+    ) -> list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]]:
+        """Re-resolve remaining queued actions once background cup measurement completes."""
+        refreshed: list[tuple[PickDropAction, ResolvedActionTargets, list[Waypoint]]] = []
+        obs_box, obs_rim = self._active_obstacle_bowl
+        for act, _old_t, _old_wps in primary_queue:
+            resolved = self._resolve_backup_candidate(
+                act,
+                ws,
+                joint_limits,
+                obstacle_bowl_box=obs_box,
+                obstacle_bowl_rim_height_mm=obs_rim,
+            )
+            if resolved is not None:
+                refreshed.append(resolved)
+        return refreshed
+
     def _maybe_measure_cup_and_bowl(
         self,
         plan: PlanResponse,
@@ -514,11 +607,13 @@ class DrinkAssistantOrchestrator:
         allow_cup: bool = True,
         announce: bool = True,
         return_home: bool = True,
+        defer_cup_result: bool = False,
     ) -> bool:
         """Slide wrist camera to angled side views for new/moved/swapped cup and/or bowl in one trip.
 
         Returns True if a fresh bowl measurement was performed on this call.
         """
+        self._finalize_pending_cup_measure()
         self._last_inspect_end_pose = None
         actions = list(plan.actions)
         if frame is None or self.brain is None or not actions:
@@ -721,6 +816,7 @@ class DrinkAssistantOrchestrator:
         last_inspect_label = ""
         capture_failed = False
         lens_blocked_exc: _LensCoverBlockedError | None = None
+        deferred_cup = False
 
         def _run_cup_measure(
             side_frame: Any, side_jpeg: bytes, cam_z_m: float
@@ -754,6 +850,7 @@ class DrinkAssistantOrchestrator:
         try:
             try:
                 if need_cup and cup_view_res is not None:
+                    self._measured_cup = None
                     cup_wps, cup_cam_z_m = cup_view_res
                     self.arm.execute_waypoints(cup_wps)
                     moved_from_home = True
@@ -798,31 +895,6 @@ class DrinkAssistantOrchestrator:
                             last_inspect_label or "INSPECT",
                         )
 
-            if cup_future is not None:
-                try:
-                    cup_meas = cup_future.result()
-                    if isinstance(cup_meas, CupMeasureResponse):
-                        diam_r = (cup_meas.cup_diameter_mm / 2000.0) if cup_meas.cup_diameter_mm else est_cup_r
-                        safe_r = max(est_cup_r, diam_r)  # Keep handle-safe radius from cup_box
-                        self._measured_cup = MeasuredCup(
-                            center_xy=cup_xy,
-                            height_mm=cup_meas.cup_height_mm,
-                            diameter_mm=cup_meas.cup_diameter_mm,
-                            radius_m=safe_r,
-                            visual_sig=cur_cup_sig,
-                        )
-                        logger.info(
-                            "Measured cup at (%.3f, %.3f): height=%dmm, diam=%smm, safe_r=%.0fmm (%s)",
-                            cup_xy[0],
-                            cup_xy[1],
-                            cup_meas.cup_height_mm,
-                            cup_meas.cup_diameter_mm if cup_meas.cup_diameter_mm is not None else "n/a",
-                            safe_r * 1000.0,
-                            cup_meas.reason,
-                        )
-                except Exception as exc:
-                    logger.warning("Gemini cup measurement failed (%s); using overhead estimate.", exc)
-
             bowl_fresh = False
             if bowl_future is not None:
                 assert bowl_xy is not None
@@ -850,14 +922,39 @@ class DrinkAssistantOrchestrator:
                         )
                 except Exception as exc:
                     logger.warning("Gemini bowl measurement failed (%s); using overhead estimate.", exc)
+
+            if cup_future is not None:
+                if defer_cup_result and lens_blocked_exc is None and not cup_future.done():
+                    self._pending_cup_measure = _PendingCupMeasure(
+                        future=cup_future,
+                        pool=pool,
+                        cup_xy=cup_xy,
+                        est_cup_r=est_cup_r,
+                        cur_cup_sig=cur_cup_sig,
+                        speak_thread=speak_thread,
+                    )
+                    deferred_cup = True
+                    logger.info("Pipelining Gemini measure_cup in background behind Action 1 pick.")
+                else:
+                    try:
+                        cup_meas = cup_future.result()
+                        self._store_measured_cup(
+                            cup_meas,
+                            cup_xy=cup_xy,
+                            est_cup_r=est_cup_r,
+                            cur_cup_sig=cur_cup_sig,
+                        )
+                    except Exception as exc:
+                        logger.warning("Gemini cup measurement failed (%s); using overhead estimate.", exc)
             return bowl_fresh
         finally:
-            if lens_blocked_exc is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
-            else:
-                pool.shutdown(wait=True)
-            if speak_thread is not None:
-                speak_thread.join(timeout=15.0)
+            if not deferred_cup:
+                if lens_blocked_exc is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
+                if speak_thread is not None:
+                    speak_thread.join(timeout=15.0)
 
     def premeasure_scene(self, *, announce: bool = False) -> bool:
         """Silently detect and side-measure any visible cup/bowl at startup before requests arrive."""
@@ -948,15 +1045,16 @@ class DrinkAssistantOrchestrator:
         if not core_pre:
             return to_pre
         ws = self.cfg["workspace"]
+        cup_rim_z = self._cup_fence_rim_z_m(t)
         effective_ws = {
             **ws,
-            "cup_rim_z_m": t.cup_xyz[2],
-            "cup_drop_z_m": t.cup_drop_z_m,
-            "transit_z_m": t.transit_z_m,
+            "cup_rim_z_m": cup_rim_z,
+            "cup_drop_z_m": max(t.cup_drop_z_m, cup_rim_z + float(ws.get("cup_drop_clearance_m", 0.014))),
+            "transit_z_m": max(t.transit_z_m, cup_rim_z + float(ws.get("cup_transit_clearance_m", 0.035))),
         }
         spec = resolve_cup_fence_spec(
             t.cup_fence_xy,
-            t.cup_xyz[2],
+            cup_rim_z,
             effective_ws,
             cup_radius_m=t.cup_radius_m,
         )
@@ -1015,12 +1113,13 @@ class DrinkAssistantOrchestrator:
         bowl_r = float(t_cur.bowl_radius_m or bcfg.get("default_bowl_radius_m", 0.065))
         cup_xy = t_cur.cup_fence_xy or (t_cur.cup_xyz[0], t_cur.cup_xyz[1])
         cup_r = float(t_cur.cup_radius_m)
+        cup_rim_z = self._cup_fence_rim_z_m(t_cur)
         z_check = max(
             float(t_cur.transit_z_m),
             (float(t_cur.bowl_rim_z_m) + float(bcfg.get("rim_transit_clearance_m", 0.035)))
             if t_cur.bowl_rim_z_m is not None
             else 0.0,
-            float(t_cur.cup_xyz[2]) + 0.035,
+            cup_rim_z + 0.035,
         )
         raw_pct = getattr(grip_res, "final_pct", None)
         grip_pct = (
@@ -1042,7 +1141,7 @@ class DrinkAssistantOrchestrator:
             from_joints_deg=from_pose,
             workspace_cfg=ws,
             bowl_rim_z_m=t_cur.bowl_rim_z_m,
-            cup_rim_z_m=t_cur.cup_xyz[2],
+            cup_rim_z_m=cup_rim_z,
             joint_limits_deg=joint_limits,
             preferred_pitch_deg=t_cur.pick_pitch_deg,
         )
@@ -1057,8 +1156,10 @@ class DrinkAssistantOrchestrator:
         transit_wps: list[Waypoint],
         t: ResolvedActionTargets,
         start_pose_deg: dict[str, float],
-    ) -> list[Waypoint]:
-        """Re-verify/detour cup transit when starting from a POCKET_CHECK pose instead of LIFT_CLEAR."""
+        *,
+        strict: bool = False,
+    ) -> list[Waypoint] | None:
+        """Re-verify/detour cup transit when starting from a POCKET_CHECK or LIFT_CLEAR pose."""
         core_transit = [w for w in transit_wps if not w.label.startswith("CUP_DETOUR")]
         if not core_transit:
             return transit_wps
@@ -1098,6 +1199,9 @@ class DrinkAssistantOrchestrator:
                 )
                 out = fres.waypoints
             except CupFenceViolation as exc:
+                if strict:
+                    logger.warning("Measured cup transit reroute blocked by safety fence (%s).", exc)
+                    return None
                 logger.debug("Cup transit reroute from POCKET_CHECK failed (%s); keeping planned transit.", exc)
                 return transit_wps
 
@@ -1226,9 +1330,10 @@ class DrinkAssistantOrchestrator:
 
             cur_pre = next((w for w in rebuilt if w.label == "PRE_GRASP"), None)
             nudge_wp = next((w for w in next_rebuilt if w.label == "PRE_GRASP"), None)
+            cup_rim_z = self._cup_fence_rim_z_m(t_cur)
             fspec = resolve_cup_fence_spec(
                 t_cur.cup_fence_xy,
-                t_cur.cup_xyz[2],
+                cup_rim_z,
                 effective_ws,
                 cup_radius_m=t_cur.cup_radius_m,
             )
@@ -1526,6 +1631,8 @@ class DrinkAssistantOrchestrator:
 
         to_pre, pick_lift, transit_home = self._split_action_waypoints(waypoints)
         if not pick_lift or not transit_home:
+            if self._pending_cup_measure is not None:
+                self._finalize_pending_cup_measure()
             if start_pose_deg is not None:
                 self.arm.move_home()
             self.arm.execute_waypoints(waypoints, contact_cfg=action_contact)
@@ -1681,6 +1788,44 @@ class DrinkAssistantOrchestrator:
                         )
                     return False, None
 
+        cup_just_measured = False
+        if self._pending_cup_measure is not None:
+            cup_just_measured = self._finalize_pending_cup_measure()
+            measured_action = self._apply_measured_cup(action)
+            obs_box, obs_rim = self._active_obstacle_bowl
+            t_measured = compute_action_targets(
+                self.cfg,
+                self.calibration,
+                measured_action,
+                mode=self.mode,
+                obstacle_bowl_box=obs_box,
+                obstacle_bowl_rim_height_mm=obs_rim,
+                measured_cup_radius_m=self._measured_cup.radius_m if self._measured_cup is not None else None,
+            )
+            t_measured = replace(t_measured, pick_xyz=t_cur.pick_xyz)
+            try:
+                t_rebuilt, wps_rebuilt = self._resolve_action_plan(
+                    measured_action,
+                    t_measured,
+                    ws,
+                    parse_joint_limits(self.cfg.get("arm")),
+                )
+            except (CupFenceViolation, ValueError) as exc:
+                logger.warning(
+                    "Measured cup dimensions block/exceed safe drop for pick (%s); aborting cup drop and returning home.",
+                    exc,
+                )
+                self.arm.move_home()
+                if prior_drops == 0 and speak_on_failure:
+                    self._speak(
+                        f"Sorry, once I measured the cup, that {action.item_type} path was too close to the cup safety fence."
+                    )
+                return False, None
+            _, _, rebuilt_transit = self._split_action_waypoints(wps_rebuilt)
+            if rebuilt_transit:
+                transit_home = rebuilt_transit
+            t_cur = t_rebuilt
+
         exec_transit = (
             transit_home
             if return_home_on_drop
@@ -1688,8 +1833,26 @@ class DrinkAssistantOrchestrator:
         )
         if not exec_transit:
             exec_transit = transit_home
-        if check_pose is not None:
-            exec_transit = self._reroute_transit_from_pose(exec_transit, t_cur, check_pose)
+        transit_start_pose = (
+            check_pose
+            if check_pose is not None
+            else (lift_end_pose if cup_just_measured else None)
+        )
+        if transit_start_pose is not None:
+            rerouted_transit = self._reroute_transit_from_pose(
+                exec_transit,
+                t_cur,
+                transit_start_pose,
+                strict=cup_just_measured,
+            )
+            if rerouted_transit is None:
+                self.arm.move_home()
+                if prior_drops == 0 and speak_on_failure:
+                    self._speak(
+                        f"Sorry, once I measured the cup, that {action.item_type} path was blocked by the cup safety fence."
+                    )
+                return False, None
+            exec_transit = rerouted_transit
 
         final_pct = getattr(grip_res, "final_pct", None)
         if isinstance(final_pct, (int, float)):
@@ -2033,7 +2196,12 @@ class DrinkAssistantOrchestrator:
         backup_actions: list[PickDropAction] = []
         planned_m_slots = 0
         last_speak_error = ""
-        fresh_bowl_measured = self._maybe_measure_cup_and_bowl(plan, frame, return_home=False)
+        fresh_bowl_measured = self._maybe_measure_cup_and_bowl(
+            plan,
+            frame,
+            return_home=False,
+            defer_cup_result=True,
+        )
         cur_pose: dict[str, float] | None = self._last_inspect_end_pose
         self._last_inspect_end_pose = None
         joke_thread: threading.Thread | None = None
@@ -2294,6 +2462,9 @@ class DrinkAssistantOrchestrator:
 
                 def _tell_item_joke() -> None:
                     joke = gk.generate_item_joke(item_query, item_type=first_type)
+                    pending = self._pending_cup_measure
+                    if pending is not None and pending.speak_thread is not None:
+                        pending.speak_thread.join(timeout=15.0)
                     print(f"[ROBOT] {joke}")
                     gk.speak(joke)
 
@@ -2315,6 +2486,20 @@ class DrinkAssistantOrchestrator:
             backup_queue = list(backup_actions)
 
             while primary_queue or (m_dropped < eff_target_m and backup_queue):
+                cup_was_pending = self._pending_cup_measure is not None
+                if (
+                    cup_was_pending
+                    and self._pending_cup_measure is not None
+                    and self._pending_cup_measure.future.done()
+                ):
+                    self._finalize_pending_cup_measure()
+                    if primary_queue:
+                        primary_queue = self._refresh_primary_queue_for_measured_cup(
+                            primary_queue, ws, joint_limits
+                        )
+                        if not primary_queue:
+                            continue
+                    cup_was_pending = False
                 if primary_queue:
                     action, t, waypoints = primary_queue.pop(0)
                 else:
@@ -2384,6 +2569,10 @@ class DrinkAssistantOrchestrator:
                     speak_on_failure=_speak_on_zero_drop_failure,
                 )
                 cur_pose = end_pose
+                if cup_was_pending and self._pending_cup_measure is None and primary_queue:
+                    primary_queue = self._refresh_primary_queue_for_measured_cup(
+                        primary_queue, ws, joint_limits
+                    )
                 if ok:
                     consec_fails = 0
                     if action.item_type == "marshmallow":
@@ -2436,6 +2625,7 @@ class DrinkAssistantOrchestrator:
                     had_blocking_failure = True
                 break
         finally:
+            self._finalize_pending_cup_measure()
             if cur_pose is not None:
                 self.arm.move_home()
             if joke_thread is not None:

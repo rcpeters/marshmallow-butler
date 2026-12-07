@@ -25,7 +25,7 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 
 ## Ranked Speedup Tasks (Focus: Transcript -> First Grasp)
 
-- [ ] **#1 — Pipeline `measure_cup` behind Action 1's pick** *(est. `~3.4 s` saved whenever cup is new/moved — eliminates `100%` of the `CUP_INSPECT` stall)*
+- [x] **#1 — Pipeline `measure_cup` behind Action 1's pick** *(est. `~3.4 s` saved whenever cup is new/moved — eliminates `100%` of the `CUP_INSPECT` stall)*
   - **Where:** `_maybe_measure_cup_and_bowl`, `_execute_plan`, `_execute_action_with_wrist` ([src/main.py](src/main.py))
   - **Change:** After `CUP_INSPECT` captures the wrist frame and submits `cup_future` to the background pool, immediately start Action 1's pick stage (`PRE_GRASP -> DESCEND -> GRASP -> LIFT_CLEAR -> POCKET_CHECK`) using the conservative tall-cup safety fence (`max(est_cup_rim_z, cup_inspect_min_height_m=145mm)`). Join `cup_future.result()` right before `TRANSIT_OVER_CUP` and rebuild only the cup-drop stage with exact measured `cup_height_mm` and `safe_r`. Because Pick #1 takes `~3.5–4.0 s`, `measure_cup` (`3.4 s`) finishes hidden behind arm motion with zero fence weakening.
 

@@ -2570,3 +2570,141 @@ def test_bowl_inspect_skips_home_fold_and_recovers_home_when_plan_blocked(tmp_pa
     assert orch3.premeasure_scene(announce=False) is True
     assert arm3.move_home.call_count == 1
     assert arm3.relax_at_home.call_count == 1
+
+
+def test_measure_cup_pipelines_behind_action1_pick_and_updates_drop_and_action2(tmp_path) -> None:
+    """Speedup #1: Action 1 pick executes while measure_cup runs, then drop + Action 2 use measured 118mm cup."""
+    import threading
+
+    from src.brain.gemini_hydrogen import BowlMeasureResponse, CupMeasureResponse, PickDropAction, PlanResponse
+    from src.hardware.arm import GripResult
+    from src.main import DrinkAssistantOrchestrator, MeasuredBowl, load_hardware_config
+    from src.skills.calibration import MatCalibration
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    cfg["workspace"]["wrist_servo"]["enabled"] = False
+    cfg["workspace"]["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg["cameras"]["lens_cover_check"]["enabled"] = False
+    cfg["brain"]["max_retries"] = 0
+
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    # In cal: x = 0.35 - 0.001*v, y = 0.25 - 0.001*u -> bowl at (0.14, 0.12), cup at (0.14, -0.11)
+    cup_box = [165, 315, 255, 405]
+    bowl_box = [160, 80, 260, 180]
+    frame = np.full((1000, 1000, 3), 210, dtype=np.uint8)
+    bowl_act_1 = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[210, 130],
+        pick_box=[202, 122, 218, 138],
+        grasp_p1=[210, 122],
+        grasp_p2=[210, 138],
+        estimated_height_mm=15,
+        cup_point=[210, 360],
+        cup_box=cup_box,
+        cup_height_mm=78,
+        bowl_box=bowl_box,
+        bowl_rim_height_mm=60,
+        item_center_z_mm=20,
+    )
+    bowl_act_2 = bowl_act_1.model_copy(
+        update={
+            "pick_point": [205, 135],
+            "pick_box": [197, 127, 213, 143],
+            "grasp_p1": [205, 127],
+            "grasp_p2": [205, 143],
+        }
+    )
+    home = {
+        "shoulder_pan": -5.4,
+        "shoulder_lift": -95.0,
+        "elbow_flex": 96.0,
+        "wrist_flex": 63.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
+
+    cams = MagicMock()
+    cams.capture_overhead.return_value = frame
+    cams.capture_wrist.return_value = np.full((480, 640, 3), 120, dtype=np.uint8)
+    cams.encode_jpeg.return_value = b"jpg"
+
+    events: list[str] = []
+    ev_lock = threading.Lock()
+    grasp_1_done = threading.Event()
+    transit_drops: list[dict[str, float]] = []
+
+    brain = MagicMock()
+    brain.plan_task.return_value = PlanResponse(
+        feasible=True, spoken_reply="Done!", actions=[bowl_act_1, bowl_act_2]
+    )
+
+    def _slow_measure_cup(*_args, **_kwargs):
+        assert grasp_1_done.wait(timeout=3.0), "Action 1 GRASP did not run before measure_cup unblocked"
+        with ev_lock:
+            events.append("measure_cup_end")
+        return CupMeasureResponse(cup_height_mm=118, cup_diameter_mm=92, reason="tall mug")
+
+    brain.measure_cup.side_effect = _slow_measure_cup
+    brain.measure_bowl.return_value = BowlMeasureResponse(
+        bowl_rim_height_mm=60, bowl_diameter_mm=145, item_center_z_mm=20, fill_level="low", reason="bowl"
+    )
+
+    arm = MagicMock(dry_run=False, home_pose_deg=home)
+
+    def _exec_wps(wps, **_kw):
+        labels = [w.label for w in wps]
+        if "CUP_INSPECT" in labels:
+            with ev_lock:
+                events.append("cup_inspect")
+        if "GRASP_MARSHMALLOW" in labels:
+            with ev_lock:
+                events.append("grasp")
+            grasp_1_done.set()
+        if "TRANSIT_OVER_CUP" in labels:
+            with ev_lock:
+                events.append("transit")
+            for wp in wps:
+                if wp.label == "DESCEND_TO_CUP_DROP":
+                    transit_drops.append(dict(wp.joints_deg))
+        return held_grip
+
+    arm.execute_waypoints.side_effect = _exec_wps
+
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg,
+        calibration=cal,
+        brain=brain,
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+    orch._measured_bowl = MeasuredBowl(
+        center_xy=(0.14, 0.12),
+        rim_height_mm=60,
+        diameter_mm=145,
+        radius_m=0.0725,
+        item_center_z_mm=20,
+    )
+
+    assert orch.handle_request("put 2 marshmallows in the cup") is True
+    assert arm.move_home.call_count == 0
+    assert brain.measure_cup.call_count == 1
+    assert brain.measure_bowl.call_count == 0
+    assert events.index("cup_inspect") < events.index("grasp")
+    assert events.index("grasp") < events.index("measure_cup_end")
+    assert events.index("measure_cup_end") < events.index("transit")
+    assert orch._pending_cup_measure is None
+    assert orch._measured_cup is not None and orch._measured_cup.height_mm == 118
+    assert len(transit_drops) == 2
+    for idx, drop_q in enumerate(transit_drops, start=1):
+        drop_z = orch.kinematics.solve_fk(drop_q)[2]
+        assert drop_z >= 0.128, f"Expected drop #{idx} z >= 0.128m for 118mm cup, got {drop_z:.4f}m"
