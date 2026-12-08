@@ -32,6 +32,12 @@ CANVAS_W_MM = GRID_COLS * TILE_W_MM  # 762.0 mm (y in [-381, +381] mm)
 CANVAS_H_MM = GRID_ROWS * TILE_H_MM  # 381.0 mm
 X_MIN_MM = -75.0                      # +X extends to +306.0 mm (covers back of SO-101 base foot)
 
+MAT_457X762_WIDTH_MM = 762.0
+MAT_457X762_HEIGHT_MM = 457.0
+MAT_457X762_GRID_ROWS = 3
+MAT_457X762_TILE_H_MM = MAT_457X762_HEIGHT_MM / MAT_457X762_GRID_ROWS  # 152.333... mm (6.0 in)
+MAT_457X762_X_MIN_MM = -61.2  # 0 mm rear clearance behind CAD base foot (extends to +395.8 mm)
+
 # Exact 1:1 CAD outer foot silhouette (base_so101_v2.stl) in mm relative to shoulder_pan (0, 0)
 _FOOT_HALF_MM: tuple[tuple[float, float], ...] = (
     (-61.2, 41.4),
@@ -70,6 +76,14 @@ EXTENDED_PRINT_MARKERS: dict[int, tuple[float, float]] = {
     4: (0.40, -0.22),   # Extended far-right for 3-row (~42cm pitched reach) mat
     5: (0.26, 0.34),    # Mid-left outer border (outside 42cm zone, unsplit by tile seam)
     6: (0.26, -0.34),   # Mid-right outer border (outside 42cm zone, unsplit by tile seam)
+}
+MAT_457X762_PRINT_MARKERS: dict[int, tuple[float, float]] = {
+    1: (0.040, 0.300),   # Row 3 near-left
+    2: (0.040, -0.300),  # Row 3 near-right
+    3: (0.355, 0.240),   # Row 1 far-left (outside 42cm zone)
+    4: (0.355, -0.240),  # Row 1 far-right (outside 42cm zone)
+    5: (0.170, 0.345),   # Row 2 mid-left outer border
+    6: (0.170, -0.345),  # Row 2 mid-right outer border
 }
 
 
@@ -162,16 +176,29 @@ def compute_pitched_reach_polygon(
     return outer + inner
 
 
-def _canvas_mm(x_m: float, y_m: float) -> tuple[float, float]:
+def _canvas_mm(
+    x_m: float,
+    y_m: float,
+    x_min_mm: float = X_MIN_MM,
+    canvas_w_mm: float = CANVAS_W_MM,
+) -> tuple[float, float]:
     """Map SO-101 base (x_m forward, y_m left) to canvas (right_mm, up_mm)."""
-    return (CANVAS_W_MM * 0.5 - y_m * 1000.0, x_m * 1000.0 - X_MIN_MM)
+    return (canvas_w_mm * 0.5 - y_m * 1000.0, x_m * 1000.0 - x_min_mm)
 
 
-def _tile_pt(x_m: float, y_m: float, tile_x0_mm: float, tile_y0_mm: float) -> tuple[float, float]:
-    cx, cy = _canvas_mm(x_m, y_m)
+def _tile_pt(
+    x_m: float,
+    y_m: float,
+    tile_x0_mm: float,
+    tile_y0_mm: float,
+    x_min_mm: float = X_MIN_MM,
+    margin_x_pt: float = MARGIN_PT,
+    margin_y_pt: float = MARGIN_PT,
+) -> tuple[float, float]:
+    cx, cy = _canvas_mm(x_m, y_m, x_min_mm=x_min_mm)
     return (
-        MARGIN_PT + (cx - tile_x0_mm) * PT_PER_MM,
-        MARGIN_PT + (cy - tile_y0_mm) * PT_PER_MM,
+        margin_x_pt + (cx - tile_x0_mm) * PT_PER_MM,
+        margin_y_pt + (cy - tile_y0_mm) * PT_PER_MM,
     )
 
 
@@ -339,13 +366,22 @@ def generate_workspace_pdf(
     marker_size_cm: float = 4.5,
     quiet_border_cm: float = 0.6,
     grid_rows: int = GRID_ROWS,
+    tile_h_mm: float = TILE_H_MM,
+    x_min_mm: float = X_MIN_MM,
+    preset: str | None = None,
 ) -> Path:
     """Render the tiled 8.5x11 Landscape workspace mat PDF (`grid_rows` x 3) and return its path."""
     kin = cfg["kinematics"]
     ws = cfg["workspace"]
     dict_name = str(cfg.get("aruco", {}).get("dictionary", "DICT_4X4_50"))
-    rows = max(2, int(grid_rows))
-    marker_map = markers or dict(EXTENDED_PRINT_MARKERS if rows >= 3 else DEFAULT_PRINT_MARKERS)
+    if preset == "457x762":
+        rows = MAT_457X762_GRID_ROWS
+        tile_h_mm = MAT_457X762_TILE_H_MM
+        x_min_mm = MAT_457X762_X_MIN_MM
+        marker_map = markers or dict(MAT_457X762_PRINT_MARKERS)
+    else:
+        rows = max(2, int(grid_rows))
+        marker_map = markers or dict(EXTENDED_PRINT_MARKERS if rows >= 3 else DEFAULT_PRINT_MARKERS)
 
     pick_poly = compute_x_pos_reach_polygon(kin, z_m=0.0)
     cup_poly = compute_x_pos_reach_polygon(kin, z_m=float(ws["transit_z_m"]))
@@ -370,7 +406,8 @@ def generate_workspace_pdf(
     pitched_cup_r_cm = (max((math.hypot(x, y) for x, y in pitched_cup_poly), default=0.0)) * 100.0
     shoulder_offset_x = float(kin.get("shoulder_offset_x_m", 0.0375))
     transit_z_cm = float(ws["transit_z_m"]) * 100.0
-    max_canvas_x_m = (X_MIN_MM + rows * TILE_H_MM) / 1000.0
+    max_canvas_x_m = (x_min_mm + rows * tile_h_mm) / 1000.0
+    min_grid_x_mm = int(math.floor(x_min_mm / 50.0)) * 50
     grid_x_max_mm = int(math.ceil(max_canvas_x_m * 1000.0 / 50.0)) * 50 + 50
 
     side_px = 240
@@ -380,7 +417,9 @@ def generate_workspace_pdf(
     }
 
     tile_w_pt = TILE_W_MM * PT_PER_MM
-    tile_h_pt = TILE_H_MM * PT_PER_MM
+    tile_h_pt = tile_h_mm * PT_PER_MM
+    margin_x_pt = MARGIN_PT
+    margin_y_pt = MARGIN_PT if abs(tile_h_mm - TILE_H_MM) < 1e-6 else (PAGE_H_PT - tile_h_pt) * 0.5
     marker_pt = marker_size_cm * 10.0 * PT_PER_MM
     quiet_pt = quiet_border_cm * 10.0 * PT_PER_MM
     box_pt = marker_pt + 2.0 * quiet_pt
@@ -389,7 +428,7 @@ def generate_workspace_pdf(
     for row in range(rows):
         for col in range(GRID_COLS):
             tile_x0_mm = col * TILE_W_MM
-            tile_y0_mm = (rows - 1 - row) * TILE_H_MM
+            tile_y0_mm = (rows - 1 - row) * tile_h_mm
             cmds: list[str] = []
 
             oob_rg = f"{_rgb_str(MARGIN_OOB_RGB)} rg"
@@ -397,7 +436,15 @@ def generate_workspace_pdf(
             white_rgb = (1.0, 1.0, 1.0)
 
             def pt(x_m: float, y_m: float) -> tuple[float, float]:
-                return _tile_pt(x_m, y_m, tile_x0_mm, tile_y0_mm)
+                return _tile_pt(
+                    x_m,
+                    y_m,
+                    tile_x0_mm,
+                    tile_y0_mm,
+                    x_min_mm=x_min_mm,
+                    margin_x_pt=margin_x_pt,
+                    margin_y_pt=margin_y_pt,
+                )
 
             def draw_text(px: float, py: float, text: str, font: str = "F1", size: float = 9.0, rgb: tuple[float, float, float] = white_rgb) -> None:
                 r, g, b = rgb
@@ -418,18 +465,19 @@ def generate_workspace_pdf(
             # Edge-to-edge #462020 out-of-bounds & margin bleed across the full 8.5x11 page
             cmds.append(f"{oob_rg} 0.00 0.00 {PAGE_W_PT:.2f} {PAGE_H_PT:.2f} re f")
 
-            # Clip workspace drawing cleanly inside the 0.5" inner tile box
+            # Clip workspace drawing cleanly inside the inner tile box
             cmds.append("q")
-            cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re W n")
+            cmds.append(f"{margin_x_pt:.2f} {margin_y_pt:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re W n")
 
             # Subtle light-gray 5 cm metric background grid across out-of-bounds areas
             cmds.append("0.62 0.62 0.62 RG 0.35 w [] 0 d")
-            for xm_mm in range(-50, grid_x_max_mm, 50):
+            for xm_mm in range(min_grid_x_mm, grid_x_max_mm, 50):
                 p1 = pt(xm_mm / 1000.0, 0.40)
                 p2 = pt(xm_mm / 1000.0, -0.40)
                 cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
+            grid_y_start_m = x_min_mm / 1000.0 - 0.005
             for ym_mm in range(-350, 400, 50):
-                p1 = pt(-0.08, ym_mm / 1000.0)
+                p1 = pt(grid_y_start_m, ym_mm / 1000.0)
                 p2 = pt(max_canvas_x_m + 0.02, ym_mm / 1000.0)
                 cmds.append(f"{p1[0]:.2f} {p1[1]:.2f} m {p2[0]:.2f} {p2[1]:.2f} l S")
 
@@ -453,7 +501,10 @@ def generate_workspace_pdf(
                 fpx, fpy = pt(fx_mm / 1000.0, fy_mm / 1000.0)
                 cmds.append(f"{fpx:.2f} {fpy:.2f} l")
             cmds.append("h B")
-            flx, fly = pt(-0.068, 0.044)
+            if x_min_mm > -66.0:
+                flx, fly = pt(-0.048, -0.062)
+            else:
+                flx, fly = pt(-0.068, 0.044)
             draw_text(flx, fly, "SO-101 ARM FOOT OUTLINE (1:1 CAD)", font="F2", size=7.5, rgb=white_rgb)
 
             # X = 0 dashed light-gray baseline across table (broken around the SO-101 base foot)
@@ -543,6 +594,9 @@ def generate_workspace_pdf(
                 lbl_r = min(max_ray_r_m - 0.025, 0.355 if abs(ang_deg) == 90 else (0.415 if abs(ang_deg) == 60 else 0.455))
                 if rows < 3:
                     lbl_r = min(lbl_r, 0.285 if abs(ang_deg) <= 30 else 0.33)
+                cos_a = math.cos(ang_rad)
+                if cos_a > 1e-6:
+                    lbl_r = min(lbl_r, (max_canvas_x_m - 0.018) / cos_a)
                 alx, aly = pt(lbl_r * math.cos(ang_rad), lbl_r * math.sin(ang_rad))
                 draw_text(
                     alx + (4.0 if ang_deg <= 0 else -24.0),
@@ -629,7 +683,9 @@ def generate_workspace_pdf(
 
             # 10.0 cm calibration check ruler on bottom-center sheet (last row, col=1)
             if row == rows - 1 and col == 1:
-                rx0, ry0 = pt(0.088, 0.050)
+                bottom_row_top_x_m = (x_min_mm + tile_h_mm) / 1000.0
+                ruler_x_m = 0.088 if bottom_row_top_x_m >= 0.105 else 0.068
+                rx0, ry0 = pt(ruler_x_m, 0.050)
                 rw_pt = 100.0 * PT_PER_MM
                 cmds.append(f"1.00 1.00 1.00 RG 1.2 w {rx0:.2f} {ry0:.2f} m {rx0 + rw_pt:.2f} {ry0:.2f} l S")
                 for cm in range(11):
@@ -642,18 +698,30 @@ def generate_workspace_pdf(
 
             # Light-gray dashed trim box + white seam alignment crosshairs outside clip
             cmds.append(f"{light_gray_rg} 0.7 w [4 4] 0 d")
-            cmds.append(f"{MARGIN_PT:.2f} {MARGIN_PT:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re S [] 0 d")
-            for sx in (MARGIN_PT, MARGIN_PT + tile_w_pt * 0.5, MARGIN_PT + tile_w_pt):
-                for sy in (MARGIN_PT, MARGIN_PT + tile_h_pt * 0.5, MARGIN_PT + tile_h_pt):
-                    if sx == MARGIN_PT + tile_w_pt * 0.5 and sy == MARGIN_PT + tile_h_pt * 0.5:
+            cmds.append(f"{margin_x_pt:.2f} {margin_y_pt:.2f} {tile_w_pt:.2f} {tile_h_pt:.2f} re S [] 0 d")
+            for sx in (margin_x_pt, margin_x_pt + tile_w_pt * 0.5, margin_x_pt + tile_w_pt):
+                for sy in (margin_y_pt, margin_y_pt + tile_h_pt * 0.5, margin_y_pt + tile_h_pt):
+                    if sx == margin_x_pt + tile_w_pt * 0.5 and sy == margin_y_pt + tile_h_pt * 0.5:
                         continue
                     cmds.append(f"1.00 1.00 1.00 RG 0.8 w {sx - 6:.2f} {sy:.2f} m {sx + 6:.2f} {sy:.2f} l S")
                     cmds.append(f"{sx:.2f} {sy - 6:.2f} m {sx:.2f} {sy + 6:.2f} l S")
 
+            if preset == "457x762":
+                header_text = (
+                    f"SO-101 WORKSPACE MAT (457x762 mm)  |  Sheet R{row + 1}C{col + 1} "
+                    f"({rows}x{GRID_COLS} Landscape Letter 8.5x11, 10x6 in tile)  |  "
+                    "Print at 100% Actual Size, trim/overlap along dashed border"
+                )
+            else:
+                header_text = (
+                    f"SO-101 WORKSPACE MAT  |  Sheet R{row + 1}C{col + 1} "
+                    f"({rows}x{GRID_COLS} Landscape Letter 8.5x11)  |  "
+                    "Print at 100% Actual Size, trim/overlap along dashed border"
+                )
             draw_text(
                 MARGIN_PT,
                 PAGE_H_PT - 22.0,
-                f"SO-101 WORKSPACE MAT  |  Sheet R{row + 1}C{col + 1} ({rows}x{GRID_COLS} Landscape Letter 8.5x11)  |  Print at 100% Actual Size, trim/overlap along dashed border",
+                header_text,
                 font="F2",
                 size=8.5,
                 rgb=white_rgb,
@@ -667,30 +735,48 @@ def generate_workspace_pdf(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate data/WORKSPACE_PRINT.pdf tiled across 8.5x11 sheets.")
+    parser = argparse.ArgumentParser(description="Generate workspace calibration mat PDF tiled across 8.5x11 sheets.")
     parser.add_argument("--config", default="config/hardware.yaml")
-    parser.add_argument("--out", default="data/WORKSPACE_PRINT.pdf")
-    parser.add_argument("--rows", type=int, default=GRID_ROWS, choices=[2, 3], help="Tile rows (2=up to 30.6cm, 3=full 42cm pitched reach).")
+    parser.add_argument("--preset", choices=["default", "457x762"], default="default", help="Mat size preset ('default' or '457x762' mm).")
+    parser.add_argument("--out", default=None, help="Output PDF path (defaults to data/WORKSPACE_PRINT.pdf or data/WORKSPACE_PRINT_457x762.pdf).")
+    parser.add_argument("--rows", type=int, default=GRID_ROWS, choices=[2, 3], help="Tile rows for default preset (2=up to 30.6cm, 3=full 42cm pitched reach).")
     parser.add_argument("--marker-cm", type=float, default=4.5, help="ArUco black square width in cm.")
     parser.add_argument("--quiet-cm", type=float, default=0.6, help="White quiet margin around each marker in cm.")
     parser.add_argument(
         "--update-config",
         action="store_true",
-        help="Write the 4 printed ArUco corner coordinates into aruco.corner_markers in config/hardware.yaml.",
+        help="Write the 6 printed ArUco coordinates into aruco.corner_markers in config/hardware.yaml.",
     )
     args = parser.parse_args()
 
     cfg = load_hardware_config(args.config)
-    markers = dict(EXTENDED_PRINT_MARKERS if args.rows >= 3 else DEFAULT_PRINT_MARKERS)
+    if args.preset == "457x762":
+        markers = dict(MAT_457X762_PRINT_MARKERS)
+        rows = MAT_457X762_GRID_ROWS
+        out_path = args.out or "data/WORKSPACE_PRINT_457x762.pdf"
+        preset_arg: str | None = "457x762"
+    else:
+        markers = dict(EXTENDED_PRINT_MARKERS if args.rows >= 3 else DEFAULT_PRINT_MARKERS)
+        rows = args.rows
+        out_path = args.out or "data/WORKSPACE_PRINT.pdf"
+        preset_arg = None
+
     out = generate_workspace_pdf(
         cfg,
-        out_path=args.out,
+        out_path=out_path,
         markers=markers,
         marker_size_cm=args.marker_cm,
         quiet_border_cm=args.quiet_cm,
-        grid_rows=args.rows,
+        grid_rows=rows,
+        preset=preset_arg,
     )
-    print(f"Generated {out} ({args.rows}x{GRID_COLS} = {args.rows * GRID_COLS} Landscape 8.5x11 sheets).")
+    if args.preset == "457x762":
+        print(
+            f"Generated {out} ({MAT_457X762_HEIGHT_MM:.1f} x {MAT_457X762_WIDTH_MM:.1f} mm, "
+            f"{rows}x{GRID_COLS} = {rows * GRID_COLS} Landscape 8.5x11 sheets)."
+        )
+    else:
+        print(f"Generated {out} ({rows}x{GRID_COLS} = {rows * GRID_COLS} Landscape 8.5x11 sheets).")
     for mid, (mx, my) in sorted(markers.items()):
         print(f"  ArUco ID {mid}: ({mx:.3f}, {my:+.3f}) m (r={math.hypot(mx, my):.3f} m)")
 

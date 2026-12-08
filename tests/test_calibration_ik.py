@@ -420,6 +420,80 @@ def test_workspace_print_pdf_geometry_and_markers(tmp_path) -> None:
     assert b"/M1 " in pdf_bytes and b"/M4 " in pdf_bytes
 
 
+def test_workspace_print_457x762_preset_geometry_and_markers(tmp_path) -> None:
+    import re
+    import zlib
+
+    from scripts.generate_workspace_print import (
+        MAT_457X762_GRID_ROWS,
+        MAT_457X762_HEIGHT_MM,
+        MAT_457X762_PRINT_MARKERS,
+        MAT_457X762_TILE_H_MM,
+        MAT_457X762_WIDTH_MM,
+        MAT_457X762_X_MIN_MM,
+        SO101_BASE_FOOTPRINT_MM,
+        TILE_W_MM,
+        generate_workspace_pdf,
+    )
+    from src.skills.calibration import solve_homography_from_points
+
+    assert MAT_457X762_WIDTH_MM == pytest.approx(762.0)
+    assert MAT_457X762_HEIGHT_MM == pytest.approx(457.0)
+    assert MAT_457X762_X_MIN_MM == pytest.approx(min(x for x, _ in SO101_BASE_FOOTPRINT_MM), abs=1e-6)
+    assert set(MAT_457X762_PRINT_MARKERS) == {1, 2, 3, 4, 5, 6}
+
+    # 1 pair per row and each full 57mm marker box fits cleanly within one tile without crossing seams
+    half_box_mm = 28.5
+    row_bounds = [
+        (MAT_457X762_X_MIN_MM + r * MAT_457X762_TILE_H_MM, MAT_457X762_X_MIN_MM + (r + 1) * MAT_457X762_TILE_H_MM)
+        for r in range(MAT_457X762_GRID_ROWS)
+    ]
+    row_counts = [0, 0, 0]
+    half_w_mm = MAT_457X762_WIDTH_MM * 0.5
+    for mx_m, my_m in MAT_457X762_PRINT_MARKERS.values():
+        mx_mm, my_mm = mx_m * 1000.0, my_m * 1000.0
+        assert abs(my_mm) + half_box_mm <= half_w_mm
+        assert abs(my_mm) - half_box_mm > TILE_W_MM * 0.5  # never crosses +/-127mm column seams
+        matched_rows = [
+            idx for idx, (lo, hi) in enumerate(row_bounds)
+            if mx_mm - half_box_mm >= lo and mx_mm + half_box_mm <= hi
+        ]
+        assert len(matched_rows) == 1
+        row_counts[matched_rows[0]] += 1
+    assert row_counts == [2, 2, 2]
+
+    dummy_px = {mid: (500.0 - my * 1000.0, 500.0 - mx * 1000.0) for mid, (mx, my) in MAT_457X762_PRINT_MARKERS.items()}
+    cal = solve_homography_from_points(
+        dummy_px, {k: list(v) for k, v in MAT_457X762_PRINT_MARKERS.items()}, (0.2, 0.0, 0.45), 1280, 720
+    )
+    assert cal.homography.shape == (3, 3)
+
+    kin = {
+        **_sample_kin_cfg(),
+        "base_height_m": 0.125,
+        "shoulder_offset_x_m": 0.0375,
+        "wrist_to_tip_m": 0.170,
+        "min_z_m": -0.003,
+    }
+    out_pdf = tmp_path / "WORKSPACE_PRINT_457x762.pdf"
+    generate_workspace_pdf(
+        {"kinematics": kin, "workspace": {**_sample_workspace_cfg(), "transit_z_m": 0.110}, "aruco": {"dictionary": "DICT_4X4_50"}},
+        out_path=out_pdf,
+        preset="457x762",
+    )
+    pdf_bytes = out_pdf.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4")
+    assert b"/Count 9" in pdf_bytes
+    for mid in range(1, 7):
+        assert f"/M{mid} ".encode("ascii") in pdf_bytes
+
+    streams = [
+        zlib.decompress(m.group(1)).decode("latin1", errors="ignore")
+        for m in re.finditer(rb"stream\n(.*?)\nendstream", pdf_bytes, flags=re.S)
+    ]
+    assert any("457x762 mm" in s for s in streams)
+
+
 def test_solve_ik_pitched_fk_roundtrip_and_auto_pitch_fallback(tmp_path) -> None:
     from scripts.generate_workspace_print import compute_pitched_reach_polygon, generate_workspace_pdf
 
