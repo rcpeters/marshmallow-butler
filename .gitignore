@@ -11,7 +11,8 @@ __pycache__/
 # Persistent runtime caches & downloaded assets
 .cache/
 assets/
-data/
+data/*
+!data/kid_jokes.csv
 *.png
 *.jpg
 !docs/*.png

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import random
 import re
+import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 _BUTLER_ADDRESSING_NOTE = (
     'Your butler name is "Mr. S More" (speech-to-text may also transcribe it as '
@@ -362,3 +366,140 @@ def parse_gatekeeper_json(raw_text: str) -> GatekeeperDecision:
         reply=str(data.get("reply", "")).strip(),
         request_text=str(data.get("request_text", "")).strip(),
     )
+
+
+_JOKE_REQUEST_RE = re.compile(
+    r"\b(?:jokes?|puns?|riddles?)\b|\bsomething\s+funny\b|\bmake\s+me\s+laugh\b"
+)
+_PICK_ACTION_IN_JOKE_RE = re.compile(
+    r"\b(?:put|place|drop|grab|pick\s+up|fetch|move|clean\s+up|tidy\s+up)\b"
+    r"|\b(?:in|into)\s+(?:the|my|a|this|that)\s+(?:cup|mug)\b"
+)
+_CATEGORY_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("hot_cocoa", ("hot cocoa", "hot chocolate", "cocoa", "chocolate")),
+    ("vibecoding", ("vibe coding", "vibecoding", "programming", "developer", "coding", "code")),
+    ("holiday_party", ("holiday party", "holiday", "christmas", "santa", "snowman", "winter", "xmas", "party")),
+    ("marshmallow", ("marshmallows", "marshmallow", "sugar cubes", "sugar cube", "smores", "smore", "s mores", "s more")),
+    ("robot", ("robots", "robot", "droid", "arm")),
+    ("butler", ("butlers", "butler")),
+    ("cup", ("teacup", "cups", "cup", "mugs", "mug", "tea")),
+)
+
+
+def _clean_joke_part(text: str) -> str:
+    """Strip surrounding whitespace and matched outer quote pairs for cleaner TTS."""
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    return s
+
+
+def infer_joke_category(text: str) -> str | None:
+    """Map normalized topic words to a CSV category in `data/kid_jokes.csv`."""
+    norm = _normalize_transcript(text)
+    if not norm:
+        return None
+    for category, keywords in _CATEGORY_KEYWORD_RULES:
+        for kw in keywords:
+            if re.search(rf"\b{re.escape(kw)}\b", norm):
+                return category
+    return None
+
+
+def match_joke_request(transcript: str) -> tuple[bool, str | None]:
+    """Match a direct voice joke request addressed to Mr. S More into `(is_joke, category)`."""
+    norm = _normalize_transcript(transcript)
+    if not norm or not addresses_mr_smore(norm):
+        return (False, None)
+    body = " ".join(_MR_SMORE_RE.sub(" ", norm).split())
+    if not body or not _JOKE_REQUEST_RE.search(body):
+        return (False, None)
+    if _PICK_ACTION_IN_JOKE_RE.search(body):
+        return (False, None)
+    return (True, infer_joke_category(body))
+
+
+class KidJokeBank:
+    """Thread-safe non-repeating joke deck loaded from `data/kid_jokes.csv`."""
+
+    def __init__(
+        self,
+        csv_path: str | Path = "data/kid_jokes.csv",
+        *,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._rng = rng or random.Random()
+        self._lock = threading.Lock()
+        self._by_category: dict[str, list[str]] = {}
+        self._all: list[str] = []
+        self._bags: dict[str, list[str]] = {}
+        self._last_joke: dict[str, str] = {}
+        self._load(csv_path)
+
+    @property
+    def categories(self) -> tuple[str, ...]:
+        return tuple(sorted(self._by_category))
+
+    def __len__(self) -> int:
+        return len(self._all)
+
+    def _resolve_path(self, csv_path: str | Path) -> Path:
+        p = Path(csv_path)
+        if not p.is_absolute() and not p.is_file():
+            repo_rel = Path(__file__).resolve().parents[2] / p
+            if repo_rel.is_file():
+                return repo_rel
+        return p
+
+    def _load(self, csv_path: str | Path) -> None:
+        resolved = self._resolve_path(csv_path)
+        if not resolved.is_file():
+            return
+        with resolved.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                setup = _clean_joke_part(str(row.get("setup") or ""))
+                punchline = _clean_joke_part(str(row.get("punchline") or ""))
+                joke = f"{setup} {punchline}".strip()
+                if not joke:
+                    continue
+                category = str(row.get("category") or "").strip().lower()
+                self._all.append(joke)
+                if category:
+                    self._by_category.setdefault(category, []).append(joke)
+
+    def _draw_from_pool(self, bag_key: str, pool: list[str]) -> str | None:
+        if not pool:
+            return None
+        with self._lock:
+            bag = self._bags.get(bag_key)
+            if not bag:
+                bag = list(pool)
+                self._rng.shuffle(bag)
+                last = self._last_joke.get(bag_key)
+                if len(bag) > 1 and last is not None and bag[-1] == last:
+                    bag[0], bag[-1] = bag[-1], bag[0]
+                self._bags[bag_key] = bag
+            choice = bag.pop()
+            self._last_joke[bag_key] = choice
+            return choice
+
+    def next_joke(self, category: str | None = None) -> str | None:
+        """Return the next non-repeating joke from `category`, or any category if omitted/unknown."""
+        cat = category.strip().lower() if category else ""
+        if cat and cat in self._by_category:
+            return self._draw_from_pool(cat, self._by_category[cat])
+        return self._draw_from_pool("__all__", self._all)
+
+    def find_subject_joke(self, subject: str) -> str | None:
+        """Return a matching category or whole-word subject joke from CSV, or None."""
+        cat = infer_joke_category(subject)
+        if cat is not None and cat in self._by_category:
+            return self.next_joke(cat)
+        norm_subj = _normalize_transcript(subject)
+        if len(norm_subj) >= 3:
+            pattern = re.compile(rf"\b{re.escape(norm_subj)}\b", flags=re.IGNORECASE)
+            matches = [j for j in self._all if pattern.search(j)]
+            if matches:
+                return self._draw_from_pool(f"subj:{norm_subj}", matches)
+        return None

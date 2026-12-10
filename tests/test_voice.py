@@ -1914,3 +1914,59 @@ def test_addresses_mr_smore_handles_smores_plural_variant() -> None:
     dec = fast_match_transcript("Mr. S'mores, four marshmallows please.")
     assert dec is not None and dec.request_text == "put 4 marshmallows in the cup"
     assert addresses_mr_smore("So I went to the store") is False
+
+
+def test_kid_jokes_csv_intercepts_direct_and_item_jokes_without_calling_gemma(monkeypatch) -> None:
+    """Direct joke requests and pick-time item jokes come from data/kid_jokes.csv with zero Gemma calls."""
+    import httpx
+    from src.voice import KidJokeBank, VoiceGatekeeper, match_joke_request
+
+    bank = KidJokeBank("data/kid_jokes.csv")
+    assert len(bank) == 325
+    assert set(bank.categories) == {
+        "butler",
+        "cup",
+        "holiday_party",
+        "hot_cocoa",
+        "marshmallow",
+        "robot",
+        "vibecoding",
+    }
+    first_marsh = bank.next_joke("marshmallow")
+    assert first_marsh is not None and not first_marsh.startswith("'") and not first_marsh.endswith("'")
+
+    assert match_joke_request("Mr. Moore, tell me a marshmallow joke.") == (True, "marshmallow")
+    assert match_joke_request("Mr. S'mores, tell me a joke.") == (True, None)
+    assert match_joke_request("Hey Mr. S More, tell me a robot joke") == (True, "robot")
+    assert match_joke_request("Mr. S More, tell me a holiday party joke") == (True, "holiday_party")
+    assert match_joke_request("Mr. S More, tell me a vibe coding joke") == (True, "vibecoding")
+    assert match_joke_request("Tell me a marshmallow joke") == (False, None)
+    assert match_joke_request("Mr. S More, put a marshmallow in the cup and tell me a joke") == (False, None)
+    assert match_joke_request("Mr. S More, what is 2 plus 2?") == (False, None)
+
+    def _fail_http(*_args, **_kwargs):
+        raise AssertionError("Gemma HTTP client must not be called for jokes")
+
+    monkeypatch.setattr(httpx, "Client", _fail_http)
+
+    gk = VoiceGatekeeper({
+        "gemma_api_url": "http://127.0.0.1:9/v1/chat/completions",
+        "gemma_model": "gemma-4-E2B_q4_0-it",
+        "tts_api_url": "http://127.0.0.1:9/speak",
+        "mute_padding_s": 0.0,
+    })
+
+    d1 = gk.evaluate_transcript("Mr. Moore, tell me a marshmallow joke.")
+    d2 = gk.evaluate_transcript("Mr. Moore, tell me a marshmallow joke.")
+    assert d1.dispatch is False and d1.request_text == "" and d1.reply in bank._by_category["marshmallow"]
+    assert d2.dispatch is False and d2.request_text == "" and d2.reply in bank._by_category["marshmallow"]
+    assert d1.reply != d2.reply
+
+    d_any = gk.evaluate_transcript("Mr. S'mores, tell me a joke.")
+    assert d_any.dispatch is False and d_any.request_text == "" and d_any.reply in bank._all
+
+    marsh_item_joke = gk.generate_item_joke("put 2 marshmallows in the cup", item_type="marshmallow")
+    assert marsh_item_joke in bank._by_category["marshmallow"]
+
+    fox_joke = gk.generate_item_joke("put the fox in the cup", item_type="rigid_object")
+    assert "fox" in fox_joke.lower()

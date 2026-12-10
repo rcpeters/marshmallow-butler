@@ -8,17 +8,20 @@ from src.voice.audio_pipeline import (
 )
 from src.voice.gatekeeper import (
     GatekeeperDecision,
+    KidJokeBank,
     VoiceGatekeeper,
     addresses_mr_smore,
     build_tts_payload,
     extract_joke_subject,
     fast_match_transcript,
+    match_joke_request,
     parse_gatekeeper_json,
     should_evaluate_transcript,
 )
 
 __all__ = [
     "GatekeeperDecision",
+    "KidJokeBank",
     "VoiceGatekeeper",
     "WhisperASRClient",
     "addresses_mr_smore",
@@ -27,6 +30,7 @@ __all__ = [
     "build_tts_payload",
     "extract_joke_subject",
     "fast_match_transcript",
+    "match_joke_request",
     "parse_asr_ws_event",
     "parse_gatekeeper_json",
     "should_evaluate_transcript",

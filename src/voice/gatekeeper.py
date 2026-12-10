@@ -15,12 +15,13 @@ import httpx
 
 from src.voice.prompts import (
     GatekeeperDecision,
+    KidJokeBank,
     addresses_mr_smore,
     build_gatekeeper_messages,
-    build_item_joke_messages,
     extract_joke_subject,
     fallback_item_joke,
     fast_match_transcript,
+    match_joke_request,
     parse_gatekeeper_json,
     should_evaluate_transcript,
 )
@@ -29,12 +30,14 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "GatekeeperDecision",
+    "KidJokeBank",
     "VoiceGatekeeper",
     "addresses_mr_smore",
     "build_tts_payload",
     "ensure_playback_unmuted",
     "extract_joke_subject",
     "fast_match_transcript",
+    "match_joke_request",
     "parse_gatekeeper_json",
     "should_evaluate_transcript",
 ]
@@ -105,6 +108,7 @@ class VoiceGatekeeper:
         self._mute_lock = threading.Lock()
         self._mute_depth = 0
         self._joke_idx = 0
+        self.joke_bank = KidJokeBank(voice_cfg.get("jokes_csv_path", "data/kid_jokes.csv"))
         self._audio_unmute_checked = False
 
     @property
@@ -133,32 +137,31 @@ class VoiceGatekeeper:
                     if self._mute_depth == 0:
                         self._mute_event.clear()
 
+    def get_csv_joke(self, category: str | None = None) -> str:
+        """Return a joke from `data/kid_jokes.csv` (or curated fallback if CSV is missing)."""
+        joke = self.joke_bank.next_joke(category=category)
+        if joke:
+            return joke
+        joke = fallback_item_joke("marshmallow", self._joke_idx)
+        self._joke_idx += 1
+        return joke
+
     def generate_item_joke(
         self,
         item_name: str,
         item_type: str = "marshmallow",
         timeout_s: float = 10.0,
     ) -> str:
-        """Generate a short British butler joke specifically about the item being retrieved."""
+        """Return an instant kid joke matching the item being retrieved from CSV or fallback."""
+        del timeout_s
         subject = extract_joke_subject(item_name, item_type=item_type)
-        payload = {
-            "model": self.gemma_model,
-            "messages": build_item_joke_messages(subject),
-            "temperature": 0.7,
-            "max_tokens": 80,
-        }
-        try:
-            with httpx.Client(timeout=timeout_s) as client:
-                resp = client.post(self.gemma_api_url, json=payload)
-                resp.raise_for_status()
-                raw = str(resp.json()["choices"][0]["message"]["content"])
-            cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
-            cleaned = cleaned.replace("*", "").strip().strip('"').strip("'")
-            if cleaned:
-                return cleaned
-        except Exception as exc:
-            logger.debug("Falling back to curated joke for '%s' (%s)", subject, exc)
-
+        joke = self.joke_bank.find_subject_joke(subject)
+        if joke:
+            return joke
+        if item_type in ("marshmallow", "sugar_cube"):
+            joke = self.joke_bank.next_joke("marshmallow")
+            if joke:
+                return joke
         joke = fallback_item_joke(subject, self._joke_idx)
         self._joke_idx += 1
         return joke
@@ -173,11 +176,18 @@ class VoiceGatekeeper:
         mode: str = "toy",
         timeout_s: float = 30.0,
     ) -> GatekeeperDecision:
-        """Send an ASR transcript to local Gemma to filter chatter vs. actionable requests."""
+        """Intercept direct CSV jokes locally; otherwise gate chatter vs. requests with Gemma."""
         del mode
         text = transcript.strip()
         if not should_evaluate_transcript(text):
             return GatekeeperDecision(dispatch=False, reply="", request_text="")
+        is_joke, joke_category = match_joke_request(text)
+        if is_joke:
+            return GatekeeperDecision(
+                dispatch=False,
+                reply=self.get_csv_joke(joke_category),
+                request_text="",
+            )
 
         payload = {
             "model": self.gemma_model,
