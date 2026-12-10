@@ -36,7 +36,9 @@ flowchart LR
 ```bash
 cp .env.example .env   # Add GEMINI_API_KEY and verify pinned by-id / ALSA CARD= devices
 docker compose build robot-controller
-docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts
+docker compose up -d llamacpp-models-runner
+docker compose up -d audio-analytics-runner
+docker compose up -d kokoro-tts
 docker compose run --rm robot-tools python3 -m src.main --mode voice
 ```
 
