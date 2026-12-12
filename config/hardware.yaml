@@ -264,12 +264,12 @@ aruco:
   corner_markers:
     1: [0.040,  0.300]   # Near-left (just outside x~0 edge)
     2: [0.040, -0.300]   # Near-right (just outside x~0 edge)
-    3: [0.400,  0.220]   # Far-left (outside blue/red reach)
-    4: [0.400, -0.220]   # Far-right (outside blue/red reach)
-    5: [0.260,  0.340]   # Mid-left outer border
-    6: [0.260, -0.340]   # Mid-right outer border
+    3: [0.355,  0.240]   # Far-left (outside 20/90-20 reach)
+    4: [0.355, -0.240]   # Far-right (outside 20/90-20 reach)
+    5: [0.170,  0.345]   # Mid-left outer border
+    6: [0.170, -0.345]   # Mid-right outer border
     
-  camera_position_m: [0.0, 0.0, 0.56]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
+  camera_position_m: [0.03, 0.0, 0.57]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
 
 brain:
   model: "gemini-4-hydrogen"
