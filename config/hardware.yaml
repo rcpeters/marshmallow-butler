@@ -219,7 +219,8 @@ workspace:
     max_correction_m: 0.022
     verify_pocket: true
     pocket_fill_threshold: 0.14
-    grip_check_logic: "wrist_only"  # Hold check when wrist camera is enabled: "wrist_only", "and", or "or"
+    grip_check_logic: "wrist_only"  # Marshmallow hold check when wrist camera is enabled: "wrist_only", "and", or "or"
+    non_marshmallow_grip_check_logic: "or"  # Non-marshmallow (rigid_object/sugar_cube) hold check: "or", "and", or "wrist_only"
     max_regrab_attempts: 1
     debug_dir: "data"
     # -20 deg wrist servo calibrated via `calibrate_mat.py --calibrate-wrist --pitch -20` (dot=+0.07)

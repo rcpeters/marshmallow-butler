@@ -646,7 +646,7 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
     cams = MagicMock()
     empty = _synth_wrist_frame(blob_uv=None)
     held_img = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
-    cams.capture_wrist.side_effect = [empty, empty, held_img, held_img, empty, held_img]
+    cams.capture_wrist.side_effect = [empty, empty, held_img, held_img, empty, held_img, empty, empty]
 
     tactile_true = GripResult(
         contact_detected=True,
@@ -741,9 +741,38 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
     assert held_wrist_2 is True
     assert "mode=wrist_only" in caplog.text
 
+    # 6) Non-marshmallow item types fall back to 'or' even when marshmallow base logic is 'wrist_only'
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        held_rigid, _ = orch._check_pick_held(
+            tactile_true,
+            None,
+            use_wrist_pocket=True,
+            use_tactile=True,
+            debug_dir=tmp_path,
+            item_type="rigid_object",
+        )
+    assert held_rigid is True
+    assert "mode=or" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        held_sugar, _ = orch._check_pick_held(
+            tactile_false,
+            None,
+            use_wrist_pocket=True,
+            use_tactile=True,
+            debug_dir=tmp_path,
+            item_type="sugar_cube",
+        )
+    assert held_sugar is False
+    assert "mode=or" in caplog.text
+
     from src.config import load_hardware_config
 
-    assert load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]["grip_check_logic"] == "wrist_only"
+    hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
+    assert hw_wrist["grip_check_logic"] == "wrist_only"
+    assert hw_wrist["non_marshmallow_grip_check_logic"] == "or"
 
 
 def test_detect_lens_cover_dark_flat_and_clear_frames() -> None:

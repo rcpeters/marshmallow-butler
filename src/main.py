@@ -1566,14 +1566,33 @@ class DrinkAssistantOrchestrator:
             f"load={load_str}, peak_load={peak_str}, torque_lim={tlim_str}, lag={lag_str}, peak={ma_str}"
         )
 
-    def _resolve_grip_check_logic(self) -> Literal["and", "or", "wrist_only"]:
-        """Resolve hold verification mode ('wrist_only', 'and', or 'or')."""
+    def _resolve_grip_check_logic(
+        self, item_type: str | None = None
+    ) -> Literal["and", "or", "wrist_only"]:
+        """Resolve hold verification mode ('wrist_only', 'and', or 'or') by item type."""
         scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
         raw = str(scfg.get("grip_check_logic", "or")).strip().lower()
+        base: Literal["and", "or", "wrist_only"]
         if raw in {"and", "or", "wrist_only"}:
-            return raw  # type: ignore[return-value]
-        logger.warning("Unknown wrist_servo.grip_check_logic=%r; defaulting to 'or'.", raw)
-        return "or"
+            base = raw  # type: ignore[assignment]
+        else:
+            logger.warning("Unknown wrist_servo.grip_check_logic=%r; defaulting to 'or'.", raw)
+            base = "or"
+
+        if item_type is not None and item_type != "marshmallow":
+            non_marsh_raw = scfg.get("non_marshmallow_grip_check_logic")
+            if non_marsh_raw is not None:
+                non_marsh = str(non_marsh_raw).strip().lower()
+                if non_marsh in {"and", "or", "wrist_only"}:
+                    return non_marsh  # type: ignore[return-value]
+                logger.warning(
+                    "Unknown wrist_servo.non_marshmallow_grip_check_logic=%r; defaulting to 'or'.",
+                    non_marsh_raw,
+                )
+                return "or"
+            if base == "wrist_only":
+                return "or"
+        return base
 
     def _check_pick_held(
         self,
@@ -1583,6 +1602,7 @@ class DrinkAssistantOrchestrator:
         use_wrist_pocket: bool,
         use_tactile: bool,
         debug_dir: Path,
+        item_type: str | None = None,
     ) -> tuple[bool, float | None]:
         """Check whether the gripped object is held using wrist vision and/or post-lift torque."""
         tactile_held = bool(grip_res and grip_res.contact_detected)
@@ -1614,7 +1634,7 @@ class DrinkAssistantOrchestrator:
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
 
-        logic = self._resolve_grip_check_logic()
+        logic = self._resolve_grip_check_logic(item_type=item_type)
         if logic == "wrist_only" or not use_tactile:
             held = bool(chk.occupied)
             mode_tag = "wrist_only"
@@ -1749,6 +1769,7 @@ class DrinkAssistantOrchestrator:
                 use_wrist_pocket=use_wrist_pocket,
                 use_tactile=use_tactile,
                 debug_dir=debug_dir,
+                item_type=action.item_type,
             )
             if not held:
                 grip_dbg = self._format_grip_debug(grip_res)
@@ -1768,6 +1789,7 @@ class DrinkAssistantOrchestrator:
                                 use_wrist_pocket=use_wrist_pocket,
                                 use_tactile=use_tactile,
                                 debug_dir=debug_dir,
+                                item_type=action.item_type,
                             )
                             if held:
                                 break
@@ -3253,7 +3275,9 @@ def main() -> None:
     if args.no_wrist_servo:
         cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["enabled"] = False
     if args.grip_check_logic is not None:
-        cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["grip_check_logic"] = args.grip_check_logic
+        scfg_cli = cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})
+        scfg_cli["grip_check_logic"] = args.grip_check_logic
+        scfg_cli["non_marshmallow_grip_check_logic"] = args.grip_check_logic
     calibration = MatCalibration.load(args.calibration)
     brain_cfg = cfg["brain"]
     brain = GeminiHydrogenBrain(
