@@ -1566,6 +1566,23 @@ class DrinkAssistantOrchestrator:
             f"load={load_str}, peak_load={peak_str}, torque_lim={tlim_str}, lag={lag_str}, peak={ma_str}"
         )
 
+    def _should_verify_pocket(self, item_type: str | None = None) -> bool:
+        """Return True when the wrist camera should check the closed pocket for `item_type`."""
+        scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
+        if not bool(scfg.get("enabled", False)) or not bool(scfg.get("verify_pocket", True)):
+            return False
+        raw_types = scfg.get("verify_pocket_item_types", ["marshmallow"])
+        if raw_types is None:
+            return True
+        if isinstance(raw_types, str):
+            allowed = {t.strip().lower() for t in raw_types.split(",") if t.strip()}
+        else:
+            allowed = {str(t).strip().lower() for t in raw_types if str(t).strip()}
+        if not allowed:
+            return True
+        norm_type = str(item_type or "marshmallow").strip().lower()
+        return norm_type in allowed
+
     def _resolve_grip_check_logic(
         self, item_type: str | None = None
     ) -> Literal["and", "or", "wrist_only"]:
@@ -1629,7 +1646,7 @@ class DrinkAssistantOrchestrator:
             closed_frame,
             self.cfg,
             reference_open_bgr=open_frame,
-            prefer_bright=False,
+            prefer_bright=(item_type is None or item_type == "marshmallow"),
         )
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
@@ -1699,7 +1716,7 @@ class DrinkAssistantOrchestrator:
         ws = self.cfg["workspace"]
         scfg = ws.get("wrist_servo") or {}
         wrist_enabled = bool(scfg.get("enabled", False))
-        use_wrist_pocket = wrist_enabled and bool(scfg.get("verify_pocket", True))
+        use_wrist_pocket = self._should_verify_pocket(action.item_type)
         action_contact = self._resolve_exec_contact_cfg(
             contact_cfg, action.item_type, use_wrist_pocket=use_wrist_pocket
         )
@@ -1821,6 +1838,7 @@ class DrinkAssistantOrchestrator:
                                 return False, None
                             reacquired = True
                             action, t_cur, rebuilt = resolved_new
+                            use_wrist_pocket = self._should_verify_pocket(action.item_type)
                             action_contact = self._resolve_exec_contact_cfg(
                                 contact_cfg, action.item_type, use_wrist_pocket=use_wrist_pocket
                             )

@@ -249,7 +249,7 @@ def test_orchestrator_pitched_pick_skips_nudge_and_checks_pocket_upright(tmp_pat
         spoken_reply="Done!",
         actions=[
             PickDropAction(
-                item_type="rigid_object",
+                item_type="marshmallow",
                 pick_point=[370, 0],
                 pick_box=[360, 0, 380, 20],
                 grasp_p1=[370, 0],
@@ -259,7 +259,7 @@ def test_orchestrator_pitched_pick_skips_nudge_and_checks_pocket_upright(tmp_pat
             )
         ],
     )
-    assert orch._execute_plan(plan, frame=None, request_text="block") is True
+    assert orch._execute_plan(plan, frame=None, request_text="marshmallow") is True
     assert cams.capture_wrist.call_count == 2  # empty on attempt 1 -> held on attempt 2 (no open nudge calls)
     assert arm.move_to_joints.call_count == 1  # return to axial PRE_GRASP once on empty pocket retry
     assert arm.execute_waypoints.call_count == 4  # to_pre + pick_lift + retry pick_lift + transit_home
@@ -2766,3 +2766,132 @@ def test_measure_cup_pipelines_behind_action1_pick_and_updates_drop_and_action2(
     for idx, drop_q in enumerate(transit_drops, start=1):
         drop_z = orch.kinematics.solve_fk(drop_q)[2]
         assert drop_z >= 0.128, f"Expected drop #{idx} z >= 0.128m for 118mm cup, got {drop_z:.4f}m"
+
+
+def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> None:
+    """Pocket check uses bright mode for marshmallows and is skipped for non-marshmallow objects."""
+    from src.config import load_hardware_config
+    from src.hardware.arm import GripResult
+
+    cfg_ws = _sample_wrist_cfg(enabled=True)
+    cfg_ws["wrist_servo"]["debug_dir"] = str(tmp_path)
+    cfg_ws["wrist_servo"]["verify_pocket_item_types"] = ["marshmallow"]
+    cfg_ws["wrist_servo"]["grip_check_logic"] = "wrist_only"
+    kin = {
+        "base_height_m": 0.1199,
+        "shoulder_offset_x_m": 0.0405,
+        "upper_arm_m": 0.116,
+        "forearm_m": 0.135,
+        "wrist_to_tip_m": 0.170,
+        "workspace_radius_min_m": 0.12,
+        "workspace_radius_max_m": 0.42,
+        "min_z_m": -0.003,
+    }
+    ws = {
+        "pre_grasp_offset_m": 0.065,
+        "item_pick_z_m": {"sugar_cube": 0.012, "marshmallow": 0.005, "rigid_object": 0.012},
+        "cup_rim_z_m": 0.088,
+        "transit_z_m": 0.110,
+        "cup_drop_z_m": 0.102,
+        "pitched_reach": {
+            "enabled": True,
+            "min_pitch_deg": -25.0,
+            "cup_min_pitch_deg": -35.0,
+            "min_wrist_z_m": 0.055,
+            "approach_back_m": 0.045,
+            "approach_up_m": 0.025,
+        },
+        "gripper_profiles": {
+            "open_pct": 75.0,
+            "sugar_cube": {"close_pct": 22.0},
+            "marshmallow": {"close_pct": 0.0},
+            "rigid_object": {"close_pct": 18.0},
+            "contact_detection": {
+                "enabled": True,
+                "item_types": ["rigid_object", "sugar_cube"],
+                "load_threshold": 350,
+                "load_delta": 90,
+                "torque_limit": 650,
+            },
+        },
+        **cfg_ws,
+    }
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    cams = MagicMock()
+    arm = MagicMock()
+    arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    arm.execute_waypoints.return_value = GripResult(
+        contact_detected=True, final_pct=20.0, peak_load=360, peak_current_ma=80.0
+    )
+
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": kin, "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=MagicMock(),
+        cameras=cams,
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+        mode="toy",
+    )
+
+    assert orch._should_verify_pocket("marshmallow") is True
+    assert orch._should_verify_pocket("rigid_object") is False
+    assert orch._should_verify_pocket("sugar_cube") is False
+
+    # Non-marshmallow pitched pick completes without any wrist pocket camera capture
+    rigid_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="rigid_object",
+                pick_point=[370, 0],
+                pick_box=[360, 0, 380, 20],
+                grasp_p1=[370, 0],
+                grasp_p2=[370, 20],
+                estimated_height_mm=15,
+                cup_point=[160, 120],
+            )
+        ],
+    )
+    assert orch._execute_plan(rigid_plan, frame=None, request_text="put the block in the cup") is True
+    assert cams.capture_wrist.call_count == 0
+
+    # Marshmallow check uses prefer_bright=True: top mat sliver (78) + closed dark TPU (25) fails 0.45 threshold
+    shaded_empty = np.full((480, 640, 3), 25, dtype=np.uint8)
+    shaded_empty[278:300, :] = (78, 78, 78)
+    shaded_empty[240:270, 280:360] = (120, 120, 120)
+    white_held = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
+    cams.capture_wrist.side_effect = [shaded_empty, white_held]
+
+    held_empty, _ = orch._check_pick_held(
+        arm.execute_waypoints.return_value,
+        None,
+        use_wrist_pocket=True,
+        use_tactile=False,
+        debug_dir=tmp_path,
+        item_type="marshmallow",
+    )
+    assert held_empty is False
+
+    held_full, _ = orch._check_pick_held(
+        arm.execute_waypoints.return_value,
+        None,
+        use_wrist_pocket=True,
+        use_tactile=False,
+        debug_dir=tmp_path,
+        item_type="marshmallow",
+    )
+    assert held_full is True
+
+    hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
+    assert hw_wrist["verify_pocket_item_types"] == ["marshmallow"]
+    assert hw_wrist["pocket_uv"] == [293, 348]
+    assert hw_wrist["grip_check_logic"] == "wrist_only"
