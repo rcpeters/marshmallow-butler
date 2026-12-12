@@ -34,7 +34,7 @@ arm:
 kinematics:
   # Effective link lengths (meters) for the pure-NumPy SO-101 fallback solver
   # Calibrated against physical SO-101 hand-hover measurements
-  base_height_m: 0.1072       # Adjusted -5.5mm (from 0.1127) from -90 deg (0.200, 0, 0.011) CmdComp z=0.0165 check
+  base_height_m: 0.1047       # Adjusted -2.5mm (from 0.1072) to split -90 deg dz=+2/+3/+2mm across 0.125/0.200/0.250m within +-0.5mm
   shoulder_offset_x_m: 0.0264 # Adjusted -8.1mm (from 0.0345) from -90 deg (0.200, 0, 0.011) CmdComp r=0.2081 check
   upper_arm_m: 0.116
   forearm_m: 0.135
@@ -55,9 +55,9 @@ kinematics:
     wrist_flex: 1.0
     wrist_roll: -1.0
     gripper: 1.0
-  # Trim neutral pan offset (-0.85 deg splits 0.125..0.400m pan readings [-0.02..-1.22 deg] within <=2.6mm)
+  # Trim neutral pan offset (-0.55 deg aligns 0.200/0.250m pan readings [-0.56/-0.62 deg] within <=0.3mm)
   joint_offsets_deg:
-    shoulder_pan: -0.85
+    shoulder_pan: -0.55
 
 workspace:
   # Strictly two-angle reach policy (-90 deg inner, -20 deg outer) with pure -Z final descent
