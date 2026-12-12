@@ -646,7 +646,7 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
     cams = MagicMock()
     empty = _synth_wrist_frame(blob_uv=None)
     held_img = _synth_wrist_frame(blob_uv=(320, 320), blob_bgr=(252, 252, 252))
-    cams.capture_wrist.side_effect = [empty, empty, held_img, held_img]
+    cams.capture_wrist.side_effect = [empty, empty, held_img, held_img, empty, held_img]
 
     tactile_true = GripResult(
         contact_detected=True,
@@ -722,6 +722,28 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
         tactile_true, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
     )
     assert held_and_3 is True
+
+    # 5) 'wrist_only': ignores tactile contact in both directions and matches hardware.yaml
+    ws["wrist_servo"]["grip_check_logic"] = "wrist_only"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        held_wrist_1, _ = orch._check_pick_held(
+            tactile_true, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+        )
+    assert held_wrist_1 is False
+    assert "mode=wrist_only" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        held_wrist_2, _ = orch._check_pick_held(
+            tactile_false, None, use_wrist_pocket=True, use_tactile=True, debug_dir=tmp_path
+        )
+    assert held_wrist_2 is True
+    assert "mode=wrist_only" in caplog.text
+
+    from src.config import load_hardware_config
+
+    assert load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]["grip_check_logic"] == "wrist_only"
 
 
 def test_detect_lens_cover_dark_flat_and_clear_frames() -> None:

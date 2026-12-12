@@ -1566,11 +1566,11 @@ class DrinkAssistantOrchestrator:
             f"load={load_str}, peak_load={peak_str}, torque_lim={tlim_str}, lag={lag_str}, peak={ma_str}"
         )
 
-    def _resolve_grip_check_logic(self) -> Literal["and", "or"]:
-        """Resolve combined wrist-pocket + tactile hold check logic ('or' default, or 'and')."""
+    def _resolve_grip_check_logic(self) -> Literal["and", "or", "wrist_only"]:
+        """Resolve hold verification mode ('wrist_only', 'and', or 'or')."""
         scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
         raw = str(scfg.get("grip_check_logic", "or")).strip().lower()
-        if raw in {"and", "or"}:
+        if raw in {"and", "or", "wrist_only"}:
             return raw  # type: ignore[return-value]
         logger.warning("Unknown wrist_servo.grip_check_logic=%r; defaulting to 'or'.", raw)
         return "or"
@@ -1614,13 +1614,16 @@ class DrinkAssistantOrchestrator:
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
 
-        if use_tactile:
-            logic = self._resolve_grip_check_logic()
-            held = bool(chk.occupied and tactile_held) if logic == "and" else bool(chk.occupied or tactile_held)
-            mode_tag = logic
-        else:
+        logic = self._resolve_grip_check_logic()
+        if logic == "wrist_only" or not use_tactile:
             held = bool(chk.occupied)
             mode_tag = "wrist_only"
+        elif logic == "and":
+            held = bool(chk.occupied and tactile_held)
+            mode_tag = "and"
+        else:
+            held = bool(chk.occupied or tactile_held)
+            mode_tag = "or"
 
         if held:
             logger.info(
@@ -3224,9 +3227,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--grip-check-logic",
-        choices=["and", "or"],
+        choices=["and", "or", "wrist_only"],
         default=None,
-        help="Override combined wrist-pocket + tactile hold check logic ('or' or 'and').",
+        help="Override hold verification logic when wrist camera is enabled ('wrist_only', 'and', or 'or').",
     )
     parser.add_argument(
         "--skip-camera-check",

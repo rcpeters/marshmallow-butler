@@ -219,7 +219,7 @@ workspace:
     max_correction_m: 0.022
     verify_pocket: true
     pocket_fill_threshold: 0.14
-    grip_check_logic: "or"    # Combined wrist-pocket + post-lift torque check when both enabled: "or" (default) or "and"
+    grip_check_logic: "wrist_only"  # Hold check when wrist camera is enabled: "wrist_only", "and", or "or"
     max_regrab_attempts: 1
     debug_dir: "data"
     # -20 deg wrist servo calibrated via `calibrate_mat.py --calibrate-wrist --pitch -20` (dot=+0.07)
