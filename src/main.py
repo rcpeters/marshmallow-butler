@@ -1585,12 +1585,12 @@ class DrinkAssistantOrchestrator:
 
     def _resolve_grip_check_logic(
         self, item_type: str | None = None
-    ) -> Literal["and", "or", "wrist_only"]:
-        """Resolve hold verification mode ('wrist_only', 'and', or 'or') by item type."""
+    ) -> Literal["and", "or", "wrist_only", "none"]:
+        """Resolve hold verification mode ('wrist_only', 'and', 'or', or 'none') by item type."""
         scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
         raw = str(scfg.get("grip_check_logic", "or")).strip().lower()
-        base: Literal["and", "or", "wrist_only"]
-        if raw in {"and", "or", "wrist_only"}:
+        base: Literal["and", "or", "wrist_only", "none"]
+        if raw in {"and", "or", "wrist_only", "none"}:
             base = raw  # type: ignore[assignment]
         else:
             logger.warning("Unknown wrist_servo.grip_check_logic=%r; defaulting to 'or'.", raw)
@@ -1600,7 +1600,7 @@ class DrinkAssistantOrchestrator:
             non_marsh_raw = scfg.get("non_marshmallow_grip_check_logic")
             if non_marsh_raw is not None:
                 non_marsh = str(non_marsh_raw).strip().lower()
-                if non_marsh in {"and", "or", "wrist_only"}:
+                if non_marsh in {"and", "or", "wrist_only", "none"}:
                     return non_marsh  # type: ignore[return-value]
                 logger.warning(
                     "Unknown wrist_servo.non_marshmallow_grip_check_logic=%r; defaulting to 'or'.",
@@ -1624,6 +1624,10 @@ class DrinkAssistantOrchestrator:
         """Check whether the gripped object is held using wrist vision and/or post-lift torque."""
         tactile_held = bool(grip_res and grip_res.contact_detected)
         grip_dbg = self._format_grip_debug(grip_res)
+        logic = self._resolve_grip_check_logic(item_type=item_type)
+        if logic == "none":
+            logger.debug("Grip check skipped (mode=none, %s).", grip_dbg)
+            return True, None
         if not use_wrist_pocket:
             if not use_tactile:
                 return True, None
@@ -1651,7 +1655,6 @@ class DrinkAssistantOrchestrator:
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
 
-        logic = self._resolve_grip_check_logic(item_type=item_type)
         if logic == "wrist_only" or not use_tactile:
             held = bool(chk.occupied)
             mode_tag = "wrist_only"
@@ -3267,9 +3270,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--grip-check-logic",
-        choices=["and", "or", "wrist_only"],
+        choices=["and", "or", "wrist_only", "none"],
         default=None,
-        help="Override hold verification logic when wrist camera is enabled ('wrist_only', 'and', or 'or').",
+        help="Override hold verification logic when wrist camera is enabled ('wrist_only', 'and', 'or', or 'none').",
     )
     parser.add_argument(
         "--skip-camera-check",

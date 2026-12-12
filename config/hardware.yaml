@@ -171,6 +171,7 @@ workspace:
     # STS3215 hardware load/stall tactile grasp (test thresholds with check_joints.py --test-grip first)
     contact_detection:
       enabled: true
+      recheck_after_lift: false  # Skip mid-air torque re-squeeze (avoids falsely failing small/squishy toys pinched <= 2.2%)
       item_types: ["rigid_object", "sugar_cube"] # Tactile stop for hard items; marshmallows use toy_soft_profile
       load_threshold: 350     # Hard cap (0..1000) above normal ~195 free-closing PWM load
       load_delta: 90          # Firm contact rise above baseline before clamping
@@ -221,7 +222,7 @@ workspace:
     verify_pocket_item_types: ["marshmallow"]  # Only check closed jaw pocket on marshmallows; non-marshmallows use tactile hold
     pocket_fill_threshold: 0.14
     grip_check_logic: "wrist_only"  # Marshmallow hold check when wrist camera is enabled: "wrist_only", "and", or "or"
-    non_marshmallow_grip_check_logic: "or"  # Non-marshmallow (rigid_object/sugar_cube) hold check: "or", "and", or "wrist_only"
+    non_marshmallow_grip_check_logic: "none"  # Skip post-lift abort on non-marshmallow toys (still uses tactile close on GRASP)
     max_regrab_attempts: 1
     debug_dir: "data"
     # -20 deg wrist servo calibrated via `calibrate_mat.py --calibrate-wrist --pitch -20` (dot=+0.07)

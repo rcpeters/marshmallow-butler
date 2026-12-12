@@ -768,11 +768,25 @@ def test_combined_grip_check_logic_or_default_vs_and_with_debug_logs(tmp_path, c
     assert held_sugar is False
     assert "mode=or" in caplog.text
 
+    # 7) Non-marshmallow 'none' skips post-lift abort (e.g. duck pinched below 2.2% with contact=False)
+    ws["wrist_servo"]["non_marshmallow_grip_check_logic"] = "none"
+    held_none, fill_none = orch._check_pick_held(
+        tactile_false,
+        None,
+        use_wrist_pocket=False,
+        use_tactile=True,
+        debug_dir=tmp_path,
+        item_type="rigid_object",
+    )
+    assert held_none is True and fill_none is None
+
     from src.config import load_hardware_config
 
-    hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
+    hw_cfg = load_hardware_config("config/hardware.yaml")
+    hw_wrist = hw_cfg["workspace"]["wrist_servo"]
     assert hw_wrist["grip_check_logic"] == "wrist_only"
-    assert hw_wrist["non_marshmallow_grip_check_logic"] == "or"
+    assert hw_wrist["non_marshmallow_grip_check_logic"] == "none"
+    assert hw_cfg["workspace"]["gripper_profiles"]["contact_detection"]["recheck_after_lift"] is False
 
 
 def test_detect_lens_cover_dark_flat_and_clear_frames() -> None:
