@@ -2878,6 +2878,26 @@ def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> N
     assert orch._execute_plan(rigid_plan, frame=None, request_text="put the block in the cup") is True
     assert cams.capture_wrist.call_count == 0
 
+    # Non-marshmallow top-down (-90deg) pick also skips wrist XY centering nudge and wrist captures
+    rigid_topdown_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="Done!",
+        actions=[
+            PickDropAction(
+                item_type="rigid_object",
+                pick_point=[200, 0],
+                pick_box=[190, 0, 210, 20],
+                grasp_p1=[200, 0],
+                grasp_p2=[200, 15],
+                estimated_height_mm=15,
+                cup_point=[160, 120],
+            )
+        ],
+    )
+    assert orch._execute_plan(rigid_topdown_plan, frame=None, request_text="put the block in the cup") is True
+    assert cams.capture_wrist.call_count == 0
+    assert arm.move_to_joints.call_count == 0
+
     # Marshmallow check uses prefer_bright=True: top mat sliver (78) + closed dark TPU (25) fails 0.45 threshold
     shaded_empty = np.full((480, 640, 3), 25, dtype=np.uint8)
     shaded_empty[278:300, :] = (78, 78, 78)
@@ -2907,5 +2927,6 @@ def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> N
 
     hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
     assert hw_wrist["verify_pocket_item_types"] == ["marshmallow"]
+    assert hw_wrist["nudge_item_types"] == ["marshmallow"]
     assert hw_wrist["pocket_uv"] == [293, 348]
     assert hw_wrist["grip_check_logic"] == "wrist_only"

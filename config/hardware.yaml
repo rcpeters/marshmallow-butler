@@ -220,6 +220,7 @@ workspace:
     max_correction_m: 0.022
     verify_pocket: true
     verify_pocket_item_types: ["marshmallow"]  # Only check closed jaw pocket on marshmallows; non-marshmallows use tactile hold
+    nudge_item_types: ["marshmallow"]  # Only run wrist XY centering nudge on marshmallows; non-marshmallows use overhead pick target
     pocket_fill_threshold: 0.14
     grip_check_logic: "wrist_only"  # Marshmallow hold check when wrist camera is enabled: "wrist_only", "and", or "or"
     non_marshmallow_grip_check_logic: "none"  # Skip post-lift abort on non-marshmallow toys (still uses tactile close on GRASP)

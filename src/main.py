@@ -1566,12 +1566,9 @@ class DrinkAssistantOrchestrator:
             f"load={load_str}, peak_load={peak_str}, torque_lim={tlim_str}, lag={lag_str}, peak={ma_str}"
         )
 
-    def _should_verify_pocket(self, item_type: str | None = None) -> bool:
-        """Return True when the wrist camera should check the closed pocket for `item_type`."""
-        scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
-        if not bool(scfg.get("enabled", False)) or not bool(scfg.get("verify_pocket", True)):
-            return False
-        raw_types = scfg.get("verify_pocket_item_types", ["marshmallow"])
+    @staticmethod
+    def _is_item_type_allowed(scfg: dict, key: str, item_type: str | None) -> bool:
+        raw_types = scfg.get(key, ["marshmallow"])
         if raw_types is None:
             return True
         if isinstance(raw_types, str):
@@ -1582,6 +1579,24 @@ class DrinkAssistantOrchestrator:
             return True
         norm_type = str(item_type or "marshmallow").strip().lower()
         return norm_type in allowed
+
+    def _should_verify_pocket(self, item_type: str | None = None) -> bool:
+        """Return True when the wrist camera should check the closed pocket for `item_type`."""
+        scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
+        if not bool(scfg.get("enabled", False)) or not bool(scfg.get("verify_pocket", True)):
+            return False
+        return self._is_item_type_allowed(scfg, "verify_pocket_item_types", item_type)
+
+    def _should_wrist_nudge(self, item_type: str | None, t: ResolvedActionTargets) -> bool:
+        """Return True when the wrist camera should run pre-grasp XY centering for `item_type`."""
+        scfg = (self.cfg.get("workspace") or {}).get("wrist_servo") or {}
+        if not bool(scfg.get("enabled", False)):
+            return False
+        if not self._is_item_type_allowed(scfg, "nudge_item_types", item_type):
+            return False
+        p20 = scfg.get("pitched_20")
+        has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
+        return (t.pick_pitch_deg <= -89.9) or (has_pitched_servo and not t.is_bowl_pick)
 
     def _resolve_grip_check_logic(
         self, item_type: str | None = None
@@ -1743,19 +1758,30 @@ class DrinkAssistantOrchestrator:
             else:
                 self.arm.move_home()
 
-        p20 = scfg.get("pitched_20")
-        has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-        run_nudge = wrist_enabled and ((t.pick_pitch_deg <= -89.9) or (has_pitched_servo and not t.is_bowl_pick))
+        run_nudge = self._should_wrist_nudge(action.item_type, t)
         self.arm.execute_waypoints(exec_to_pre, contact_cfg=action_contact)
         if run_nudge:
             t_cur, rebuilt, open_frame = self._wrist_nudge_pick_xy(action, t, waypoints)
         else:
             if wrist_enabled:
-                logger.info(
-                    "Pitched pick (pitch=%.1fdeg, cup=%.1fdeg): skipping wrist XY centering nudge; checking pocket at LIFT_CLEAR.",
-                    t.pick_pitch_deg,
-                    t.cup_pitch_deg,
-                )
+                if t.pick_pitch_deg <= -89.9:
+                    logger.info(
+                        "Skipping wrist XY centering nudge for item_type=%s (using overhead pick target).",
+                        action.item_type,
+                    )
+                elif use_wrist_pocket:
+                    logger.info(
+                        "Pitched pick (pitch=%.1fdeg, cup=%.1fdeg): skipping wrist XY centering nudge; checking pocket at LIFT_CLEAR.",
+                        t.pick_pitch_deg,
+                        t.cup_pitch_deg,
+                    )
+                else:
+                    logger.info(
+                        "Pitched pick (pitch=%.1fdeg, cup=%.1fdeg, item_type=%s): skipping wrist XY centering nudge.",
+                        t.pick_pitch_deg,
+                        t.cup_pitch_deg,
+                        action.item_type,
+                    )
             t_cur, rebuilt, open_frame = t, waypoints, None
 
         debug_dir = Path(str(scfg.get("debug_dir", "data")))
@@ -1846,9 +1872,7 @@ class DrinkAssistantOrchestrator:
                                 contact_cfg, action.item_type, use_wrist_pocket=use_wrist_pocket
                             )
                             use_tactile = bool(action_contact and action_contact.get("enabled", False))
-                            p20 = scfg.get("pitched_20")
-                            has_pitched_servo = isinstance(p20, dict) and bool(p20.get("enabled", False)) and bool(p20.get("pinch_uv"))
-                            run_nudge = wrist_enabled and ((t_cur.pick_pitch_deg <= -89.9) or (has_pitched_servo and not t_cur.is_bowl_pick))
+                            run_nudge = self._should_wrist_nudge(action.item_type, t_cur)
                             to_pre, _, _ = self._split_action_waypoints(rebuilt)
                             self.arm.execute_waypoints(to_pre, contact_cfg=action_contact)
                             if run_nudge:
