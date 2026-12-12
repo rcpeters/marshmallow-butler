@@ -1040,10 +1040,10 @@ def test_bowl_side_measure_caches_and_remeasures_when_moved(tmp_path, monkeypatc
         mode="toy",
     )
 
-    # 1) First request: measures bowl via side view & speaks announcement
+    # 1) First request: measures bowl via side view silently & saves debug image
     assert orch.handle_request("marshmallow from bowl") is True
     assert brain.measure_bowl.call_count == 1
-    assert any("measuring the bowl" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
+    assert not any("measuring the" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
     assert (tmp_path / "bowl_measure_debug.jpg").exists()
 
     # 2) Second request at same bowl spot: 1 overhead pic with cached bowl_context, NO re-measure
@@ -1727,13 +1727,13 @@ def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -
         mode="toy",
     )
 
-    # 1) First pick -> measures new cup once, announces & saves cup_measure_debug.jpg
+    # 1) First pick -> measures new cup once silently & saves cup_measure_debug.jpg
     assert orch.handle_request("put a marshmallow in the cup") is True
     assert brain.measure_cup.call_count == 1
     assert orch._measured_cup is not None and orch._measured_cup.height_mm == 115
     assert orch._measured_cup.radius_m > 0.040  # Preserves handle-safe parallax radius (~41.9mm) from cup_box, not shrunk by 70mm rim (35mm)
     assert (tmp_path / "cup_measure_debug.jpg").exists()
-    assert any("measuring the cup" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
+    assert not any("measuring the" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
     cup_inspect_wps = [
         wp for call in arm.execute_waypoints.call_args_list for wp in call.args[0] if wp.label == "CUP_INSPECT"
     ]
@@ -1755,7 +1755,7 @@ def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -
     assert orch.handle_request("another marshmallow") is True
     assert brain.measure_cup.call_count == 3
 
-    # 5) Fresh orchestrator with BOTH new cup AND new bowl -> single trip + combined announcement!
+    # 5) Fresh orchestrator with BOTH new cup AND new bowl -> single trip, silent measurement!
     cal2 = MatCalibration(
         homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
         camera_position_m=(0.0, 0.0, 0.56),
@@ -1808,7 +1808,7 @@ def test_cup_side_measure_caches_detects_swap_and_combines_with_bowl(tmp_path) -
     assert brain2.measure_cup.call_count == 1
     assert brain2.measure_bowl.call_count == 1
     assert arm2.move_home.call_count == 0  # Single trip CUP_INSPECT -> BOWL_INSPECT straight into Action 1 (no home fold)!
-    assert any("measuring the cup and bowl" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
+    assert not any("measuring the" in str(c.args[0]).lower() for c in gk2.speak.call_args_list)
     executed_labels_2 = [wp.label for call in arm2.execute_waypoints.call_args_list for wp in call.args[0]]
     assert "CUP_INSPECT" in executed_labels_2 and "BOWL_INSPECT" in executed_labels_2
     assert executed_labels_2[-1] == "RETURN_HOME"
@@ -2308,7 +2308,7 @@ def test_marshmallow_skips_post_lift_torque_recheck_when_verify_pocket_enabled(m
 
 
 def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) -> None:
-    """Speedup #2: 'One moment, I'm measuring...' speaks concurrently while CUP_INSPECT moves."""
+    """Default cup/bowl inspection runs silently, while explicit announce=True speaks concurrently with CUP_INSPECT."""
     import threading
     from unittest.mock import MagicMock
 
@@ -2408,23 +2408,21 @@ def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) 
     cams.capture_wrist.return_value = wrist_img
     cams.encode_jpeg.return_value = b"jpg"
 
+    spoken: list[str] = []
     speak_started = threading.Event()
     cup_inspect_started = threading.Event()
     speak_finished = threading.Event()
     gk = MagicMock()
 
     def _speak(msg: str) -> None:
+        spoken.append(msg)
         if "measuring the cup and bowl" in msg.lower():
             speak_started.set()
             assert cup_inspect_started.wait(timeout=2.0), "CUP_INSPECT did not start while TTS spoke"
             speak_finished.set()
 
-    def _joke(*_a, **_kw) -> str:
-        assert speak_finished.is_set(), "ItemJoke started before measurement announcement finished"
-        return "Toasty!"
-
     gk.speak.side_effect = _speak
-    gk.generate_item_joke.side_effect = _joke
+    gk.generate_item_joke.return_value = "Toasty!"
 
     home = {
         "shoulder_pan": -5.4,
@@ -2438,13 +2436,13 @@ def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) 
 
     def _exec_wps(wps, **_kw):
         if any(w.label == "CUP_INSPECT" for w in wps):
-            assert speak_started.wait(timeout=2.0), "Measurement announcement did not start before CUP_INSPECT"
             cup_inspect_started.set()
         return GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
 
     arm.execute_waypoints.side_effect = _exec_wps
     brain = MagicMock()
-    brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Done!", actions=[bowl_act])
+    plan_resp = PlanResponse(feasible=True, spoken_reply="Done!", actions=[bowl_act])
+    brain.plan_task.return_value = plan_resp
     brain.measure_cup.return_value = CupMeasureResponse(cup_height_mm=102, cup_diameter_mm=82, reason="mug")
     brain.measure_bowl.return_value = BowlMeasureResponse(
         bowl_rim_height_mm=56, bowl_diameter_mm=148, item_center_z_mm=19, fill_level="low", reason="bowl"
@@ -2461,6 +2459,15 @@ def test_measure_announcement_speaks_concurrently_with_inspect_motion(tmp_path) 
         mode="toy",
     )
     assert orch.handle_request("put marshmallow in cup") is True
+    assert brain.measure_cup.call_count == 1
+    assert brain.measure_bowl.call_count == 1
+    assert not any("measuring the" in msg.lower() for msg in spoken)
+
+    # Explicit announce=True still speaks concurrently with CUP_INSPECT if requested
+    orch._measured_cup = None
+    orch._measured_bowl = None
+    cup_inspect_started.clear()
+    assert orch._maybe_measure_cup_and_bowl(plan_resp, overhead, announce=True) is True
     assert speak_started.is_set()
     assert cup_inspect_started.is_set()
     assert speak_finished.is_set()

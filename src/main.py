@@ -623,7 +623,7 @@ class DrinkAssistantOrchestrator:
         frame: Any,
         *,
         allow_cup: bool = True,
-        announce: bool = True,
+        announce: bool = False,
         return_home: bool = True,
         defer_cup_result: bool = False,
     ) -> bool:
@@ -818,7 +818,7 @@ class DrinkAssistantOrchestrator:
         if not need_cup and not need_bowl:
             return False
 
-        # 4. Announce concurrently with arm inspection + Gemini measure_cup / measure_bowl, then return home cleanly
+        # 4. Run arm inspection + Gemini measure_cup / measure_bowl (silent by default since item joke already speaks), then return home cleanly
         if need_cup and need_bowl:
             measure_msg = "One moment, I'm measuring the cup and bowl."
         elif need_cup:
