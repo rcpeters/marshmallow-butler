@@ -974,6 +974,99 @@ def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
     assert t_out_pc.open_pct < t_in_pc.open_pct
 
 
+def test_non_marshmallow_radial_pick_offset_extends_3mm_along_r() -> None:
+    """Non-marshmallows advance +3mm along +R (both -90 and -20 deg) while marshmallows stay unshifted."""
+    from src.config import load_hardware_config
+    from src.skills.pick_planner import apply_item_radial_offset_xy, compute_action_targets
+
+    offsets = {"marshmallow": 0.0, "sugar_cube": 0.003, "rigid_object": 0.003}
+    ws_off = {**_sample_workspace_cfg(), "item_pick_radial_offset_m": offsets}
+
+    # Direct helper check at angled target (0.16, -0.12) -> r = 0.20 m
+    base_angle = math.atan2(-0.12, 0.16)
+    assert apply_item_radial_offset_xy(0.16, -0.12, "marshmallow", ws_off) == pytest.approx((0.16, -0.12))
+    for item_type in ("rigid_object", "sugar_cube"):
+        nx, ny = apply_item_radial_offset_xy(0.16, -0.12, item_type, ws_off)
+        assert math.hypot(nx, ny) == pytest.approx(0.203, abs=1e-6)
+        assert math.atan2(ny, nx) == pytest.approx(base_angle, abs=1e-6)
+
+    # Max radius clamping prevents overshooting workspace_radius_max_m
+    cx, cy = apply_item_radial_offset_xy(0.419, 0.0, "rigid_object", ws_off, max_radius_m=0.42)
+    assert math.hypot(cx, cy) == pytest.approx(0.4199, abs=1e-6)
+
+    # Full compute_action_targets: -90 deg inner & -20 deg outer
+    cal = MatCalibration(
+        homography=np.diag([0.001, -0.001, 1.0]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    kin_two = {
+        **_sample_kin_cfg(),
+        "shoulder_offset_x_m": 0.0345,
+        "base_height_m": 0.1127,
+        "wrist_to_tip_m": 0.165,
+        "upper_arm_dogleg_deg": 14.0,
+        "workspace_radius_max_m": 0.42,
+    }
+    pitched_cfg = {
+        "enabled": True,
+        "fallback_pitch_deg": -20.0,
+        "cup_fallback_pitch_deg": -20.0,
+        "pure_z_descent": True,
+        "z_step_m": 0.008,
+        "min_wrist_z_m": 0.055,
+        "approach_up_m": 0.050,
+        "grip_pocket_inset_m": 0.012,
+        "max_grip_pocket_inset_m": 0.018,
+        "fixed_jaw_clearance_m": 0.0,
+    }
+    ws_zero = {**_sample_workspace_cfg(), "transit_z_m": 0.115, "pitched_reach": pitched_cfg}
+    ws_plus3 = {**ws_zero, "item_pick_radial_offset_m": offsets}
+    cfg_zero = {"kinematics": kin_two, "workspace": ws_zero}
+    cfg_plus3 = {"kinematics": kin_two, "workspace": ws_plus3}
+
+    for item_type in ("marshmallow", "sugar_cube", "rigid_object"):
+        expected_dr = 0.0 if item_type == "marshmallow" else 0.003
+        inner_act = PickDropAction(
+            item_type=item_type,
+            pick_point=[0, 180],
+            pick_box=[0, 172, 16, 188],
+            grasp_p1=[8, 172],
+            grasp_p2=[8, 188],
+            estimated_height_mm=14,
+            cup_point=[0, 260],
+            cup_height_mm=78,
+        )
+        t_base = compute_action_targets(cfg_zero, cal, inner_act)
+        t_shift = compute_action_targets(cfg_plus3, cal, inner_act)
+        assert t_shift.pick_pitch_deg == pytest.approx(-90.0)
+        dr = math.hypot(t_shift.pick_xyz[0], t_shift.pick_xyz[1]) - math.hypot(
+            t_base.pick_xyz[0], t_base.pick_xyz[1]
+        )
+        assert dr == pytest.approx(expected_dr, abs=1e-6)
+
+    outer_rigid = PickDropAction(
+        item_type="rigid_object",
+        pick_point=[0, 320],
+        pick_box=[0, 312, 16, 328],
+        grasp_p1=[8, 312],
+        grasp_p2=[8, 328],
+        estimated_height_mm=14,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    t_out_base = compute_action_targets(cfg_zero, cal, outer_rigid)
+    t_out_plus3 = compute_action_targets(cfg_plus3, cal, outer_rigid)
+    assert t_out_plus3.pick_pitch_deg == pytest.approx(-20.0)
+    assert t_out_plus3.pick_xyz[0] - t_out_base.pick_xyz[0] == pytest.approx(0.003, abs=1e-6)
+    assert t_out_plus3.pick_xyz[1] == pytest.approx(0.0, abs=1e-6)
+
+    hw_offsets = load_hardware_config("config/hardware.yaml")["workspace"]["item_pick_radial_offset_m"]
+    assert hw_offsets == pytest.approx({"marshmallow": 0.0, "sugar_cube": 0.003, "rigid_object": 0.003})
+
+
 def test_cup_fencing_link_fk_detours_and_refusal(tmp_path, monkeypatch) -> None:
     """Cup fencing validates arm links + camera sphere across splines, injects detours, and refuses too-close items."""
     from unittest.mock import MagicMock

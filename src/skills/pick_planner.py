@@ -160,6 +160,33 @@ def apply_radial_reach_comp_xy(x_m: float, y_m: float, kin_cfg: dict[str, Any]) 
     return x_m * scale, y_m * scale
 
 
+def apply_item_radial_offset_xy(
+    x_m: float,
+    y_m: float,
+    item_type: str,
+    workspace_cfg: dict[str, Any],
+    *,
+    max_radius_m: float | None = None,
+) -> tuple[float, float]:
+    """Shift pick XY along the radial vector (+R away from base) by per-item config offset."""
+    offsets = workspace_cfg.get("item_pick_radial_offset_m")
+    if not isinstance(offsets, dict):
+        return x_m, y_m
+    dr = float(offsets.get(item_type, offsets.get("default", 0.0)))
+    r = math.hypot(x_m, y_m)
+    if abs(dr) <= 1e-9 or r <= 1e-6:
+        return x_m, y_m
+    r_target = r + dr
+    if dr > 0.0 and max_radius_m is not None:
+        r_target = min(r_target, float(max_radius_m) - 1e-4)
+        if r_target <= r:
+            return x_m, y_m
+    if r_target <= 1e-4:
+        return x_m, y_m
+    scale = r_target / r
+    return x_m * scale, y_m * scale
+
+
 def compute_pitched_pocket_offset_xy(
     x_m: float,
     y_m: float,
@@ -287,6 +314,13 @@ def compute_action_targets(
     gx_c, gy_c, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=0.0)
     px, py, _ = calibration.pixel_to_base_xyz(u_pick, v_pick, z_target_m=z_visual)
     px_cmd, py_cmd = apply_radial_reach_comp_xy(px, py, kin_cfg)
+    px_cmd, py_cmd = apply_item_radial_offset_xy(
+        px_cmd,
+        py_cmd,
+        action.item_type,
+        ws,
+        max_radius_m=float(kin_cfg["workspace_radius_max_m"]) if "workspace_radius_max_m" in kin_cfg else None,
+    )
     z_pick = z_pick + compute_radial_sag_comp_m(px, py, kin_cfg)
     cup_rim_z, cup_drop_z, transit_z = resolve_cup_heights(action.cup_height_mm, ws)
     cx, cy, _ = calibration.pixel_to_base_xyz(u_cup, v_cup, z_target_m=cup_rim_z)

@@ -85,6 +85,11 @@ workspace:
   # Visual point height on the item for camera parallax (keeps overhead centering on ~12mm item middle/top)
   item_point_z_m:
     marshmallow: 0.012
+  # Per-item radial pick offset (+R away from base, meters) applied to overhead pick targets
+  item_pick_radial_offset_m:
+    marshmallow: 0.0
+    sugar_cube: 0.003         # Reach 3mm deeper along +R for firmer non-marshmallow grip (no wrist centering)
+    rigid_object: 0.003       # Reach 3mm deeper along +R for firmer non-marshmallow grip (no wrist centering)
   use_estimated_cup_height: true  # Use Gemini cup_height_mm (falls back to cup_rim_z_m if omitted)
   cup_side_measure_enabled: true # Slide wrist cam to angled side view for new/moved/swapped cups
   startup_premeasure: true # Pre-measure stationary cup/bowl at voice startup before listening
