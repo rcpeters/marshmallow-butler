@@ -325,6 +325,7 @@ class DrinkAssistantOrchestrator:
         gatekeeper: VoiceGatekeeper | None = None,
         verify_drops: bool | None = None,
         mode: str = "toy",
+        web_monitor: WebMonitorServer | None = None,
     ) -> None:
         del mode
         self.cfg = cfg
@@ -333,6 +334,7 @@ class DrinkAssistantOrchestrator:
         self.cameras = cameras
         self.arm = arm
         self.gatekeeper = gatekeeper
+        self.web_monitor = web_monitor
         brain_cfg = cfg.get("brain") or {}
         self.verify_drops = (
             bool(brain_cfg.get("verify_drops", True))
@@ -1086,6 +1088,16 @@ class DrinkAssistantOrchestrator:
             if not thread.is_alive():
                 self._pre_speak_thread = None
 
+    def record_heard(self, text: str) -> None:
+        """Forward a heard phrase to the web monitor transcript box when active."""
+        if self.web_monitor is not None:
+            self.web_monitor.record_heard(text)
+
+    def record_say(self, text: str) -> None:
+        """Forward a spoken phrase to the web monitor transcript box when active."""
+        if self.web_monitor is not None:
+            self.web_monitor.record_say(text)
+
     def _speak(self, message: str) -> None:
         if not message:
             return
@@ -1093,6 +1105,8 @@ class DrinkAssistantOrchestrator:
         print(f"[ROBOT] {message}")
         if self.gatekeeper is not None:
             self.gatekeeper.speak(message)
+        else:
+            self.record_say(message)
 
     def _split_action_waypoints(self, waypoints: list[Waypoint]) -> tuple[list[Waypoint], list[Waypoint], list[Waypoint]]:
         """Split a pick-and-drop sequence into pre-grasp, pick-and-lift, and transit-home stages."""
@@ -3122,6 +3136,7 @@ def run_cli(orchestrator: DrinkAssistantOrchestrator) -> None:
         low = text.lower()
         if not text or low in {"q", "quit", "exit"}:
             break
+        orchestrator.record_heard(text)
         orchestrator.handle_request(text)
 
 
@@ -3136,6 +3151,7 @@ def handle_voice_transcript(
         return False
 
     logger.info("Heard transcript: %s", text)
+    orchestrator.record_heard(text)
     decision = fast_match_transcript(text)
     if decision is not None:
         logger.info("Fast-matched command -> %s", decision)
@@ -3374,7 +3390,8 @@ def main() -> None:
         web_monitor: WebMonitorServer | None = None
         if not args.dry_run and bool((cfg.get("web_monitor") or {}).get("enabled", True)):
             web_monitor = WebMonitorServer(cameras, cfg.get("web_monitor"))
-            web_monitor.start()
+            if web_monitor.start() and gatekeeper is not None:
+                gatekeeper.on_speak = web_monitor.record_say
         try:
             with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
                 arm.move_home()
@@ -3405,6 +3422,7 @@ def main() -> None:
                     arm=arm,
                     gatekeeper=gatekeeper,
                     verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
+                    web_monitor=web_monitor,
                 )
                 if args.mode == "voice":
                     assert gatekeeper is not None

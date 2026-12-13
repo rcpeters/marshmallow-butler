@@ -194,3 +194,130 @@ def test_web_monitor_routes_mjpeg_stream_debug_files_and_port_conflict(tmp_path:
     hw_web = load_hardware_config("config/hardware.yaml")["web_monitor"]
     assert hw_web["enabled"] is True
     assert int(hw_web["port"]) == 8080
+
+
+def test_web_monitor_transcript_box_records_heard_and_say(tmp_path: Path, monkeypatch) -> None:
+    """Top 6-line transcript box records both Whisper/CLI heard phrases and butler speech."""
+    from unittest.mock import MagicMock
+    from src.main import DrinkAssistantOrchestrator, handle_voice_transcript
+    from src.skills.calibration import MatCalibration
+    from src.voice.gatekeeper import VoiceGatekeeper
+
+    over = np.full((60, 80, 3), (40, 120, 40), dtype=np.uint8)
+    wrist = np.full((60, 80, 3), (120, 40, 40), dtype=np.uint8)
+    cams = _StubCameras(over, wrist)
+
+    server = WebMonitorServer(
+        cams,
+        {
+            "enabled": True,
+            "host": "127.0.0.1",
+            "port": 0,
+            "debug_dir": str(tmp_path),
+            "max_transcript_entries": 6,
+        },
+    )
+    assert server.start() is True
+    assert server.bound_port is not None
+    base = f"http://127.0.0.1:{server.bound_port}"
+
+    try:
+        # 1) HTML includes top 6-line box and /api/transcript endpoint
+        with urllib.request.urlopen(f"{base}/", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'id="transcriptLog"' in html
+        assert "/api/transcript" in html
+
+        # 2) Blank/whitespace strings ignored; >6 entries keep newest 6 with monotonic seq
+        server.record_heard("   ")
+        server.record_say("")
+        for i in range(1, 5):
+            server.record_heard(f"heard {i}")
+            server.record_say(f"say {i}")
+
+        with urllib.request.urlopen(f"{base}/api/transcript", timeout=3.0) as resp:
+            entries = json.loads(resp.read().decode("utf-8"))["entries"]
+        assert len(entries) == 6
+        assert [(e["kind"], e["text"]) for e in entries] == [
+            ("heard", "heard 2"),
+            ("say", "say 2"),
+            ("heard", "heard 3"),
+            ("say", "say 3"),
+            ("heard", "heard 4"),
+            ("say", "say 4"),
+        ]
+        seqs = [e["seq"] for e in entries]
+        assert seqs == sorted(seqs) and len(set(seqs)) == 6
+
+        # 3) VoiceGatekeeper.speak fires on_speak -> record_say, and handle_voice_transcript records heard
+        monkeypatch.setattr("src.voice.gatekeeper.ensure_playback_unmuted", lambda _d: None)
+        fake_resp = MagicMock(content=b"RIFFdata")
+        fake_resp.raise_for_status.return_value = None
+        fake_client = MagicMock()
+        fake_client.post.return_value = fake_resp
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        monkeypatch.setattr("src.voice.gatekeeper.httpx.Client", lambda **_kw: fake_client)
+        monkeypatch.setattr(
+            "src.voice.gatekeeper.subprocess.run",
+            lambda *_a, **_kw: MagicMock(returncode=0, stderr=""),
+        )
+
+        gk = VoiceGatekeeper(
+            {
+                "gemma_api_url": "http://127.0.0.1:9999/v1/chat/completions",
+                "gemma_model": "gemma-4-E2B_q4_0-it",
+                "tts_api_url": "http://127.0.0.1:9100/speak",
+                "playback_device": "",
+                "mute_padding_s": 0.0,
+            },
+            on_speak=server.record_say,
+        )
+        cal = MatCalibration(
+            homography=np.diag([0.001, 0.001, 1.0]),
+            camera_position_m=(0.03, 0.0, 0.57),
+            image_width=1280,
+            image_height=720,
+            reprojection_error_m=0.0,
+        )
+        arm = MagicMock()
+        arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+        orch = DrinkAssistantOrchestrator(
+            cfg={
+                "kinematics": {
+                    "base_height_m": 0.115,
+                    "shoulder_offset_x_m": 0.030,
+                    "upper_arm_m": 0.116,
+                    "forearm_m": 0.135,
+                    "wrist_to_tip_m": 0.095,
+                    "workspace_radius_min_m": 0.12,
+                    "workspace_radius_max_m": 0.32,
+                    "min_z_m": 0.008,
+                },
+                "workspace": {
+                    "pre_grasp_offset_m": 0.065,
+                    "item_pick_z_m": {"marshmallow": 0.015},
+                    "cup_rim_z_m": 0.088,
+                    "transit_z_m": 0.110,
+                    "cup_drop_z_m": 0.102,
+                    "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 0.0}},
+                },
+            },
+            calibration=cal,
+            brain=None,
+            cameras=cams,
+            arm=arm,
+            gatekeeper=gk,
+            verify_drops=False,
+            web_monitor=server,
+        )
+        monkeypatch.setattr(orch, "handle_request", lambda _req, pre_speak="": gk.speak(pre_speak) or True)
+        assert handle_voice_transcript(orch, gk, "Mr. S'mores, grab a marshmallow") is True
+
+        with urllib.request.urlopen(f"{base}/api/transcript", timeout=3.0) as resp:
+            after = json.loads(resp.read().decode("utf-8"))["entries"]
+        assert ("heard", "Mr. S'mores, grab a marshmallow") in [(e["kind"], e["text"]) for e in after]
+        assert after[-1]["kind"] == "say"
+        assert after[-1]["text"]
+    finally:
+        server.stop()

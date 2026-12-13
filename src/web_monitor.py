@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import logging
 import threading
@@ -177,6 +178,37 @@ _DASHBOARD_HTML = """<!doctype html>
       cursor: zoom-in;
     }
     .empty { color: var(--muted); padding: 24px; font-size: 0.9rem; }
+    .transcript-card { margin-bottom: 14px; }
+    .transcript-log {
+      background: #090c10;
+      padding: 8px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88rem;
+      line-height: 1.45;
+      height: calc(6 * 1.45em + 16px);
+      overflow-y: auto;
+    }
+    .log-line {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .badge {
+      display: inline-block;
+      min-width: 48px;
+      text-align: center;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      letter-spacing: 0.03em;
+    }
+    .badge.heard { background: rgba(88, 166, 255, 0.18); color: #58a6ff; }
+    .badge.say { background: rgba(63, 185, 80, 0.18); color: #3fb950; }
+    .log-time { color: var(--muted); font-size: 0.78rem; flex-shrink: 0; }
+    .log-text { color: var(--text); }
     .modal {
       position: fixed;
       inset: 0;
@@ -202,6 +234,16 @@ _DASHBOARD_HTML = """<!doctype html>
       <button id="refreshDebugBtn" type="button">Refresh Debug</button>
     </div>
   </header>
+
+  <section class="card transcript-card">
+    <div class="card-head">
+      <span>Butler Hearing &amp; Speech</span>
+      <span class="meta"><span class="badge heard">HEARD</span> <span class="badge say">SAYS</span></span>
+    </div>
+    <div id="transcriptLog" class="transcript-log">
+      <div class="empty" style="padding:4px 0;">Waiting for speech or commands...</div>
+    </div>
+  </section>
 
   <section class="grid-cams">
     <div class="card">
@@ -240,6 +282,7 @@ _DASHBOARD_HTML = """<!doctype html>
     const refreshDebugBtn = document.getElementById('refreshDebugBtn');
     const statusDot = document.getElementById('statusDot');
     const statusText = document.getElementById('statusText');
+    const transcriptLog = document.getElementById('transcriptLog');
     const debugGrid = document.getElementById('debugGrid');
     const modal = document.getElementById('modal');
     const modalImg = document.getElementById('modalImg');
@@ -342,6 +385,47 @@ _DASHBOARD_HTML = """<!doctype html>
     refreshDebugBtn.addEventListener('click', pollDebugImages);
     pollDebugImages();
     setInterval(pollDebugImages, 2000);
+
+    let lastSeq = -1;
+    async function pollTranscript() {
+      try {
+        const res = await fetch('/api/transcript', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const entries = data.entries || [];
+        if (entries.length === 0) {
+          if (lastSeq !== 0) {
+            lastSeq = 0;
+            transcriptLog.innerHTML = '<div class="empty" style="padding:4px 0;">Waiting for speech or commands...</div>';
+          }
+          return;
+        }
+        const newestSeq = entries[entries.length - 1].seq;
+        if (newestSeq === lastSeq) return;
+        lastSeq = newestSeq;
+        transcriptLog.innerHTML = '';
+        for (const item of entries) {
+          const row = document.createElement('div');
+          row.className = 'log-line';
+          const badge = document.createElement('span');
+          badge.className = 'badge ' + (item.kind === 'heard' ? 'heard' : 'say');
+          badge.textContent = item.kind === 'heard' ? 'HEARD' : 'SAYS';
+          const ts = document.createElement('span');
+          ts.className = 'log-time';
+          ts.textContent = formatTime(item.ts_ms);
+          const msg = document.createElement('span');
+          msg.className = 'log-text';
+          msg.textContent = item.text;
+          row.append(badge, ts, msg);
+          transcriptLog.appendChild(row);
+        }
+        transcriptLog.scrollTop = transcriptLog.scrollHeight;
+      } catch (_err) {
+        // Ignore transient polling failures
+      }
+    }
+    pollTranscript();
+    setInterval(pollTranscript, 1000);
   </script>
 </body>
 </html>
@@ -375,6 +459,40 @@ class WebMonitorServer:
         self._thread: threading.Thread | None = None
         self._stream_lock = threading.Lock()
         self._active_streams: dict[str, int] = {cam: 0 for cam in VALID_CAMERAS}
+        self._transcript_lock = threading.Lock()
+        self._transcript: deque[dict[str, Any]] = deque(
+            maxlen=max(6, int(c.get("max_transcript_entries", 50)))
+        )
+        self._transcript_seq = 0
+
+    def record_event(self, kind: str, text: str) -> None:
+        """Append a heard/spoken line to the transcript ring buffer."""
+        msg = str(text).strip()
+        if not msg:
+            return
+        with self._transcript_lock:
+            self._transcript_seq += 1
+            self._transcript.append(
+                {
+                    "seq": self._transcript_seq,
+                    "kind": kind,
+                    "text": msg,
+                    "ts_ms": int(time.time() * 1000),
+                }
+            )
+
+    def record_heard(self, text: str) -> None:
+        """Record a phrase heard by Whisper ASR or typed into CLI."""
+        self.record_event("heard", text)
+
+    def record_say(self, text: str) -> None:
+        """Record a phrase the butler is about to speak."""
+        self.record_event("say", text)
+
+    def get_transcript(self) -> list[dict[str, Any]]:
+        """Return buffered transcript entries oldest-to-newest."""
+        with self._transcript_lock:
+            return list(self._transcript)
 
     def __enter__(self) -> WebMonitorServer:
         self.start()
@@ -496,6 +614,9 @@ class WebMonitorServer:
                     return
                 if path == "/api/debug-images":
                     self._send_json({"images": list_debug_images(monitor.debug_dir)})
+                    return
+                if path == "/api/transcript":
+                    self._send_json({"entries": monitor.get_transcript()})
                     return
                 if path.startswith("/debug/"):
                     self._serve_debug_file(path[len("/debug/") :])

@@ -95,7 +95,7 @@ def build_tts_payload(
 class VoiceGatekeeper:
     """Coordinates local Gemma gatekeeping, local TTS, and mic mute locking."""
 
-    def __init__(self, voice_cfg: dict[str, Any]) -> None:
+    def __init__(self, voice_cfg: dict[str, Any], *, on_speak: Any = None) -> None:
         self.gemma_api_url = str(voice_cfg["gemma_api_url"])
         self.gemma_model = str(voice_cfg["gemma_model"])
         self.tts_api_url = str(voice_cfg["tts_api_url"])
@@ -104,6 +104,7 @@ class VoiceGatekeeper:
         self.tts_lang = str(voice_cfg.get("tts_lang", "en-us"))
         self.playback_device = str(voice_cfg.get("playback_device", "")).strip()
         self.mute_padding_s = float(voice_cfg.get("mute_padding_s", 0.5))
+        self.on_speak = on_speak
         self._mute_event = threading.Event()
         self._mute_lock = threading.Lock()
         self._mute_depth = 0
@@ -242,6 +243,11 @@ class VoiceGatekeeper:
         message = text.strip()
         if not message:
             return
+        if self.on_speak is not None:
+            try:
+                self.on_speak(message)
+            except Exception:
+                pass
         if not self._audio_unmute_checked:
             self._audio_unmute_checked = True
             ensure_playback_unmuted(self.playback_device)
