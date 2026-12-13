@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -410,4 +410,88 @@ def calibrate_from_aruco_frame(
         camera_position_m=camera_position_m,
         image_width=width,
         image_height=height,
+    )
+
+
+def refresh_calibration_from_frame(
+    frame_bgr: Any,
+    current: MatCalibration,
+    aruco_cfg: dict[str, Any] | None,
+    *,
+    max_reproj_error_m: float = 0.008,
+    min_4marker_drift_m: float = 0.003,
+) -> tuple[MatCalibration, bool, str]:
+    """Detect ArUco markers on an uncovered overhead frame and re-solve homography.
+
+    Returns `(calibration, updated, note)`. Safely retains `current` if `aruco_cfg` is
+    missing/disabled, frame is too small, fewer than 4 configured markers are visible,
+    solving fails, or reprojection error exceeds `max_reproj_error_m`. When only 4 markers
+    are visible and `current` already has a non-zero `lens_k1` with max marker drift under
+    `min_4marker_drift_m`, retains `current` to preserve barrel-distortion accuracy.
+    """
+    if not isinstance(aruco_cfg, dict) or not aruco_cfg.get("corner_markers"):
+        return current, False, "no_aruco_cfg"
+    if not bool(aruco_cfg.get("auto_recalibrate", True)):
+        return current, False, "disabled"
+    if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 2:
+        return current, False, "invalid_frame"
+    height, width = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    if width < 64 or height < 64:
+        return current, False, "frame_too_small"
+
+    dict_name = str(aruco_cfg.get("dictionary", "DICT_4X4_50"))
+    corner_markers = {int(k): v for k, v in aruco_cfg["corner_markers"].items()}
+    cam_pos = tuple(float(v) for v in aruco_cfg.get("camera_position_m", current.camera_position_m))
+    if len(cam_pos) != 3:
+        cam_pos = current.camera_position_m
+
+    try:
+        detected = detect_aruco_centers(frame_bgr, dict_name=dict_name)
+    except Exception as exc:
+        return current, False, f"detect_failed:{exc}"
+
+    visible_ids = [mid for mid in corner_markers if mid in detected]
+    if len(visible_ids) < 4:
+        return current, False, f"only_{len(visible_ids)}_markers"
+
+    max_drift_m = float("inf")
+    if current.image_width == width and current.image_height == height:
+        drifts: list[float] = []
+        for mid in visible_ids:
+            u, v = detected[mid]
+            try:
+                px, py, _ = current.pixel_to_base_xyz(float(u), float(v), z_target_m=0.0)
+                wx, wy = float(corner_markers[mid][0]), float(corner_markers[mid][1])
+                drifts.append(math.hypot(px - wx, py - wy))
+            except Exception:
+                drifts.append(float("inf"))
+        if drifts:
+            max_drift_m = max(drifts)
+
+    try:
+        fresh = solve_homography_from_points(
+            detected_centers=detected,
+            corner_markers_m=corner_markers,
+            camera_position_m=(cam_pos[0], cam_pos[1], cam_pos[2]),
+            image_width=width,
+            image_height=height,
+        )
+    except Exception as exc:
+        return current, False, f"solve_failed:{exc}"
+
+    if fresh.reprojection_error_m > max_reproj_error_m:
+        return current, False, f"reproj_too_high:{fresh.reprojection_error_m * 1000.0:.2f}mm"
+
+    if len(visible_ids) < 5 and abs(current.lens_k1) > 1e-6 and max_drift_m < min_4marker_drift_m:
+        return (
+            current,
+            False,
+            f"ok_{len(visible_ids)}/{len(corner_markers)}_markers_drift={max_drift_m * 1000.0:.1f}mm_kept_k1",
+        )
+
+    drift_str = f"{max_drift_m * 1000.0:.1f}mm" if math.isfinite(max_drift_m) else "res_changed"
+    return (
+        fresh,
+        True,
+        f"{len(visible_ids)}/{len(corner_markers)}_markers_drift={drift_str}_reproj={fresh.reprojection_error_m * 1000.0:.2f}mm_k1={fresh.lens_k1:.3f}",
     )

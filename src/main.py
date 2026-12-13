@@ -27,7 +27,7 @@ from src.brain.gemini_hydrogen import (
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
-from src.skills.calibration import MatCalibration
+from src.skills.calibration import MatCalibration, refresh_calibration_from_frame
 from src.skills.cup_fence import (
     CupFenceViolation,
     check_joint_segment_bowl_fence,
@@ -380,6 +380,18 @@ class DrinkAssistantOrchestrator:
         # since it can falsely claim e.g. "I dropped five marshmallows" when fewer succeeded.
         return f"All done! {note}"
 
+    def _refresh_overhead_calibration(self, frame: Any) -> bool:
+        """Detect ArUco markers on an uncovered overhead frame and refresh self.calibration."""
+        new_cal, updated, note = refresh_calibration_from_frame(
+            frame, self.calibration, self.cfg.get("aruco")
+        )
+        if updated:
+            self.calibration = new_cal
+            logger.info("Overhead ArUco auto-calibration solved (%s).", note)
+        elif note not in ("no_aruco_cfg", "disabled", "invalid_frame", "frame_too_small"):
+            logger.info("Overhead ArUco calibration kept existing (%s).", note)
+        return updated
+
     def _assert_frame_uncovered(
         self,
         frame: Any,
@@ -398,6 +410,8 @@ class DrinkAssistantOrchestrator:
             return
         res = detect_lens_cover(frame, camera_name, cover_cfg)
         if not res.covered:
+            if camera_name == "overhead":
+                self._refresh_overhead_calibration(frame)
             return
         logger.warning(
             "Per-pick lens-cover check detected blocked %s camera: %s "
@@ -3214,6 +3228,7 @@ def check_startup_lens_covers(
     gatekeeper: VoiceGatekeeper | None = None,
     *,
     sleep_fn: Any = time.sleep,
+    on_overhead_clear: Any = None,
 ) -> bool:
     """Check overhead (and enabled wrist) cameras at startup and wait if any lens cover is on.
 
@@ -3233,6 +3248,7 @@ def check_startup_lens_covers(
     try:
         while True:
             covered: list[LensCoverCheckResult] = []
+            last_overhead_frame: Any = None
             for cam_name in targets:
                 try:
                     frame = (
@@ -3243,6 +3259,8 @@ def check_startup_lens_covers(
                 except Exception as exc:
                     logger.warning("Startup camera check skipped for %s (%s)", cam_name, exc)
                     continue
+                if cam_name == "overhead":
+                    last_overhead_frame = frame
                 res = detect_lens_cover(frame, cam_name, cover_cfg)
                 if res.covered:
                     covered.append(res)
@@ -3253,6 +3271,8 @@ def check_startup_lens_covers(
                     print(f"[ROBOT] {clear_msg}")
                     if gatekeeper is not None:
                         gatekeeper.speak(clear_msg)
+                if last_overhead_frame is not None and on_overhead_clear is not None:
+                    on_overhead_clear(last_overhead_frame)
                 return True
 
             names = " and ".join(r.camera_name for r in covered)
@@ -3338,7 +3358,23 @@ def main() -> None:
         with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
             arm.move_home()
             if not args.dry_run and not args.skip_camera_check:
-                check_startup_lens_covers(cfg, cameras, gatekeeper=gatekeeper)
+                def _refresh_startup_cal(overhead_frame: Any) -> None:
+                    nonlocal calibration
+                    new_cal, updated, note = refresh_calibration_from_frame(
+                        overhead_frame, calibration, cfg.get("aruco")
+                    )
+                    if updated:
+                        calibration = new_cal
+                        logger.info("Startup overhead ArUco auto-calibration solved (%s).", note)
+                    elif note not in ("no_aruco_cfg", "disabled", "invalid_frame", "frame_too_small"):
+                        logger.info("Startup overhead ArUco calibration kept existing (%s).", note)
+
+                check_startup_lens_covers(
+                    cfg,
+                    cameras,
+                    gatekeeper=gatekeeper,
+                    on_overhead_clear=_refresh_startup_cal,
+                )
             arm.relax_at_home()
             orchestrator = DrinkAssistantOrchestrator(
                 cfg=cfg,

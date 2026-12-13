@@ -2006,3 +2006,89 @@ def test_streamlined_cup_drop_and_pocket_check_durations() -> None:
         + chk_wps[0].joints_deg["wrist_flex"]
     )
     assert pitch_deg == pytest.approx(-85.0, abs=1.0)
+
+
+def test_refresh_calibration_from_frame_detects_and_solves_shifted_camera() -> None:
+    """Uncovered overhead frames detect ArUco markers, recover from camera shifts, and guard 4-marker k1."""
+    import cv2
+    from src.skills.calibration import refresh_calibration_from_frame
+
+    markers = {
+        1: [0.040, 0.300],
+        2: [0.040, -0.300],
+        3: [0.355, 0.240],
+        4: [0.355, -0.240],
+        5: [0.170, 0.345],
+        6: [0.170, -0.345],
+    }
+    aruco_cfg = {
+        "dictionary": "DICT_4X4_50",
+        "auto_recalibrate": True,
+        "corner_markers": markers,
+        "camera_position_m": [0.03, 0.0, 0.57],
+    }
+    h_stale = np.array([[0.0, -0.001, 0.520], [-0.001, 0.0, 0.640], [0.0, 0.0, 1.0]], dtype=np.float64)
+    stale_cal = MatCalibration(
+        homography=h_stale,
+        camera_position_m=(0.03, 0.0, 0.57),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+
+    def _render(visible_ids: tuple[int, ...], du: float, dv: float) -> np.ndarray:
+        frame = np.full((720, 1280, 3), (32, 48, 28), dtype=np.uint8)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        for mid in visible_ids:
+            wx, wy = markers[mid]
+            cu = int(round(640.0 - wy * 1000.0 + du))
+            cv_ = int(round(520.0 - wx * 1000.0 + dv))
+            frame[cv_ - 42 : cv_ + 43, cu - 42 : cu + 43] = (245, 245, 245)
+            marker_img = cv2.aruco.generateImageMarker(dictionary, mid, 61)
+            marker_bgr = cv2.cvtColor(marker_img, cv2.COLOR_GRAY2BGR)
+            frame[cv_ - 30 : cv_ + 31, cu - 30 : cu + 31] = marker_bgr
+        return frame
+
+    # 1) All 6 markers shifted by (+25, -15) px -> detects & solves within 2mm
+    shifted_6 = _render((1, 2, 3, 4, 5, 6), du=25.0, dv=-15.0)
+    cal_new, updated, note = refresh_calibration_from_frame(shifted_6, stale_cal, aruco_cfg)
+    assert updated is True, note
+    assert cal_new.reprojection_error_m < 0.001
+    # World (0.20, 0.05) appears at shifted pixel u = 640 - 50 + 25 = 615, v = 520 - 200 - 15 = 305
+    gx, gy, _ = cal_new.pixel_to_base_xyz(615.0, 305.0, z_target_m=0.0)
+    assert (gx, gy) == pytest.approx((0.20, 0.05), abs=0.002)
+
+    # 2) Only 4 markers visible with existing lens_k1 and <3mm drift -> keeps current k1
+    cam_k = np.array([[949.76, 0.0, 640.0], [0.0, 949.76, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    dist = np.array([-0.15, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    pts_px = np.array([[640.0 - wy * 1000.0, 520.0 - wx * 1000.0] for wx, wy in markers.values()], dtype=np.float64)
+    pts_w = np.array(list(markers.values()), dtype=np.float64)
+    und = cv2.undistortPoints(pts_px.reshape(-1, 1, 2), cam_k, dist, P=cam_k).reshape(-1, 2)
+    h_k1, _ = cv2.findHomography(und, pts_w, method=0)
+    assert h_k1 is not None
+    cal_with_k1 = MatCalibration(
+        homography=h_k1,
+        camera_position_m=(0.03, 0.0, 0.57),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0002,
+        lens_k1=-0.15,
+        lens_focal_px=949.76,
+    )
+    unshifted_4 = _render((1, 2, 3, 4), du=0.0, dv=0.0)
+    cal_kept, upd_kept, _ = refresh_calibration_from_frame(unshifted_4, cal_with_k1, aruco_cfg)
+    assert upd_kept is False
+    assert cal_kept.lens_k1 == pytest.approx(-0.15)
+
+    # 3) Only 4 markers visible with >3mm shift -> adopts fresh 4-marker solve
+    shifted_4 = _render((1, 2, 3, 4), du=25.0, dv=-15.0)
+    cal_4, upd_4, _ = refresh_calibration_from_frame(shifted_4, cal_with_k1, aruco_cfg)
+    assert upd_4 is True
+    gx4, gy4, _ = cal_4.pixel_to_base_xyz(615.0, 305.0, z_target_m=0.0)
+    assert (gx4, gy4) == pytest.approx((0.20, 0.05), abs=0.002)
+
+    # 4) Blank frame (<4 markers) safely keeps current calibration
+    blank = np.full((720, 1280, 3), (32, 48, 28), dtype=np.uint8)
+    cal_blank, upd_blank, _ = refresh_calibration_from_frame(blank, stale_cal, aruco_cfg)
+    assert upd_blank is False
+    assert cal_blank is stale_cal

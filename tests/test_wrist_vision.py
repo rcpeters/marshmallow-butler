@@ -2930,3 +2930,108 @@ def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> N
     assert hw_wrist["nudge_item_types"] == ["marshmallow"]
     assert hw_wrist["pocket_uv"] == [293, 348]
     assert hw_wrist["grip_check_logic"] == "wrist_only"
+
+
+def test_overhead_lens_check_pass_triggers_aruco_recalibration(tmp_path) -> None:
+    """Passing overhead lens-cover check triggers ArUco marker detection and homography refresh."""
+    import cv2
+    from src.main import _LensCoverBlockedError, check_startup_lens_covers
+
+    markers = {
+        1: [0.040, 0.300],
+        2: [0.040, -0.300],
+        3: [0.355, 0.240],
+        4: [0.355, -0.240],
+        5: [0.170, 0.345],
+        6: [0.170, -0.345],
+    }
+    frame = np.full((720, 1280, 3), (32, 48, 28), dtype=np.uint8)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    for mid, (wx, wy) in markers.items():
+        cu = int(round(640.0 - wy * 1000.0 + 20.0))
+        cv_ = int(round(520.0 - wx * 1000.0 - 10.0))
+        frame[cv_ - 42 : cv_ + 43, cu - 42 : cu + 43] = (245, 245, 245)
+        marker_img = cv2.aruco.generateImageMarker(dictionary, mid, 61)
+        frame[cv_ - 30 : cv_ + 31, cu - 30 : cu + 31] = cv2.cvtColor(marker_img, cv2.COLOR_GRAY2BGR)
+    dark = np.full((720, 1280, 3), 4, dtype=np.uint8)
+
+    # 1) check_startup_lens_covers invokes on_overhead_clear once uncovered overhead passes
+    seen: list[Any] = []
+    cams_start = MagicMock()
+    cams_start.capture_overhead.return_value = frame
+    cfg_start = {
+        "workspace": {"wrist_servo": {"enabled": False}},
+        "cameras": {"lens_cover_check": {"enabled": True}},
+    }
+    assert check_startup_lens_covers(cfg_start, cams_start, sleep_fn=lambda _s: None, on_overhead_clear=seen.append) is True
+    assert len(seen) == 1
+
+    cams_kbi = MagicMock()
+    cams_kbi.capture_overhead.return_value = dark
+    seen_kbi: list[Any] = []
+
+    def _raise_kbi(_s: float) -> None:
+        raise KeyboardInterrupt
+
+    assert (
+        check_startup_lens_covers(cfg_start, cams_kbi, sleep_fn=_raise_kbi, on_overhead_clear=seen_kbi.append) is False
+    )
+    assert seen_kbi == []
+
+    # 2) Orchestrator _assert_frame_uncovered refreshes self.calibration on clear overhead frames
+    h_stale = np.array([[0.0, -0.001, 0.520], [-0.001, 0.0, 0.640], [0.0, 0.0, 1.0]], dtype=np.float64)
+    stale_cal = MatCalibration(
+        homography=h_stale,
+        camera_position_m=(0.03, 0.0, 0.57),
+        image_width=1280,
+        image_height=720,
+        reprojection_error_m=0.0,
+    )
+    cfg_orch = {
+        "kinematics": {
+            "base_height_m": 0.115,
+            "shoulder_offset_x_m": 0.030,
+            "upper_arm_m": 0.116,
+            "forearm_m": 0.135,
+            "wrist_to_tip_m": 0.095,
+            "workspace_radius_min_m": 0.12,
+            "workspace_radius_max_m": 0.32,
+            "min_z_m": 0.008,
+        },
+        "workspace": {
+            "pre_grasp_offset_m": 0.065,
+            "item_pick_z_m": {"marshmallow": 0.015},
+            "cup_rim_z_m": 0.088,
+            "transit_z_m": 0.110,
+            "cup_drop_z_m": 0.102,
+            "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 0.0}},
+            **_sample_wrist_cfg(enabled=False),
+        },
+        "cameras": {"lens_cover_check": {"enabled": True}},
+        "aruco": {
+            "dictionary": "DICT_4X4_50",
+            "auto_recalibrate": True,
+            "corner_markers": markers,
+            "camera_position_m": [0.03, 0.0, 0.57],
+        },
+    }
+    arm = MagicMock()
+    arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+    orch = DrinkAssistantOrchestrator(
+        cfg=cfg_orch,
+        calibration=stale_cal,
+        brain=None,
+        cameras=MagicMock(),
+        arm=arm,
+        gatekeeper=None,
+        verify_drops=False,
+    )
+    with pytest.raises(_LensCoverBlockedError):
+        orch._assert_frame_uncovered(dark, "overhead")
+    assert orch.calibration is stale_cal
+
+    orch._assert_frame_uncovered(frame, "overhead")
+    assert orch.calibration is not stale_cal
+    # World (0.20, 0.05) appears at shifted pixel (610, 310)
+    gx, gy, _ = orch.calibration.pixel_to_base_xyz(610.0, 310.0, z_target_m=0.0)
+    assert (gx, gy) == pytest.approx((0.20, 0.05), abs=0.002)

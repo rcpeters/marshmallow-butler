@@ -3,7 +3,7 @@
 A brief end-to-end summary of what happens from a spoken/CLI request to dropping a marshmallow into the cup.
 
 ## 1. Overhead Capture & AI Planning
-1. With the arm folded at `home_pose_deg` behind Marker 1, the **1280×720 overhead camera** captures a still frame and immediately checks `detect_lens_cover` on it to fail fast before calling Gemini (and checks wrist frames the same way whenever captured).
+1. With the arm folded at `home_pose_deg` behind Marker 1, the **1280×720 overhead camera** captures a still frame and immediately checks `detect_lens_cover` on it to fail fast before calling Gemini (and checks wrist frames the same way whenever captured). Whenever the overhead lens-cover check passes (at startup and on per-pick overhead captures), `refresh_calibration_from_frame` detects the mat's ArUco markers and automatically re-solves the homography (~20–43 ms) to absorb any camera bumps.
 2. `gemini-4-hydrogen` (`src/brain/gemini_hydrogen.py`) locates the cup and up to `target + 3` best-first distinct marshmallow candidates (`pick_point`, `pick_box`, grasp axis, `estimated_height_mm`, capped at **5 delivered marshmallows per request**, announcing *"Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."* at the start if `> 5` are requested). On voice requests, right after acknowledging, the butler tells a kid-friendly joke from `data/kid_jokes.csv` concurrently while `plan_task` runs. Backups beyond the primary target stay lazy (only IK-solved if an earlier pick misses) and stop immediately once the requested count is delivered.
 
 ## 2. 3D Target Mapping, Side-View Cup Measurement & Reach Strategy
