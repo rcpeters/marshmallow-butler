@@ -1313,7 +1313,7 @@ def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) ->
             grasp_p1=[y - 8, x],
             grasp_p2=[y + 8, x],
             estimated_height_mm=15,
-            cup_point=[180, 180],
+            cup_point=[220, 180],
         )
 
     outer_20_1 = _mk_m(20, 320)

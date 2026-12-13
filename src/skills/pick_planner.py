@@ -223,9 +223,8 @@ def compute_fixed_jaw_clearance_xy(
     *,
     wrist_roll_deg: float = 0.0,
 ) -> tuple[float, float]:
-    """Shift pitched pick target toward +Y_grip (CCW/left) so the fixed jaw clears the item before closing."""
-    if pitch_deg <= -89.9:
-        return x_m, y_m
+    """Shift pick target toward +Y_grip (CCW/left, rotated by wrist_roll_deg) so the fixed jaw clears the item before closing."""
+    del pitch_deg
     base_clear = float(pitched_cfg.get("fixed_jaw_clearance_m", 0.0))
     if base_clear <= 0.0 or math.hypot(x_m, y_m) <= 1e-6:
         return x_m, y_m
@@ -517,6 +516,25 @@ def compute_action_targets(
                         if ext_res.pick_pitch_deg > -89.9:
                             px_cmd, py_cmd, z_pick = px_ext, py_ext, z_pick_ext
                             open_pct, close_pct = cand_open, cand_close
+                            pick_pitch_deg = ext_res.pick_pitch_deg
+                            cup_pitch_deg = ext_res.cup_pitch_deg
+                            wrist_roll_deg = ext_res.wrist_roll_deg
+                    except ValueError:
+                        pass
+            elif not is_bowl_pick:
+                px_ext, py_ext = compute_fixed_jaw_clearance_xy(
+                    px_cmd,
+                    py_cmd,
+                    pick_pitch_deg,
+                    width_m,
+                    pitched_cfg,
+                    wrist_roll_deg=wrist_roll_deg,
+                )
+                if math.hypot(px_ext - px_cmd, py_ext - py_cmd) > 1e-6:
+                    try:
+                        ext_res = _solve((px_ext, py_ext, z_pick))
+                        if ext_res.pick_pitch_deg <= -89.9:
+                            px_cmd, py_cmd = px_ext, py_ext
                             pick_pitch_deg = ext_res.pick_pitch_deg
                             cup_pitch_deg = ext_res.cup_pitch_deg
                             wrist_roll_deg = ext_res.wrist_roll_deg

@@ -861,12 +861,13 @@ def test_locate_marshmallow_xyz_debug_helper() -> None:
 
 
 def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
-    """-90 deg picks keep tip at item center; -20 deg pitched picks shift tips +R to far edge & +Y_grip for fixed jaw."""
+    """Radial pocket inset (+R) applies only to -20 deg picks; fixed-jaw clearance (+Y_grip) applies to both -90 and -20 deg mat picks."""
     from src.skills.pick_planner import (
         compute_action_targets,
         compute_fixed_jaw_clearance_xy,
         compute_pitched_pocket_offset_xy,
     )
+    from src.skills.wrist_vision import grip_delta_to_base_xy
 
     pitched_cfg = {
         "enabled": True,
@@ -881,9 +882,12 @@ def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
         "fixed_jaw_clearance_m": 0.012,
         "max_fixed_jaw_clearance_m": 0.016,
     }
-    # Helpers directly: -90 deg stays put; -20 deg moves +R into pocket and +Y_grip (CCW/left) to clear fixed jaw
+    # Helpers directly: radial pocket inset applies only at -20 deg; fixed-jaw clearance applies at both -90 and -20 deg
     assert compute_pitched_pocket_offset_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
-    assert compute_fixed_jaw_clearance_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.0))
+    assert compute_fixed_jaw_clearance_xy(0.20, 0.0, -90.0, 0.017, pitched_cfg) == pytest.approx((0.20, 0.012))
+    assert compute_fixed_jaw_clearance_xy(
+        0.20, 0.0, -90.0, 0.017, pitched_cfg, wrist_roll_deg=90.0
+    ) == pytest.approx((0.212, 0.0))
     px_out, py_out = compute_pitched_pocket_offset_xy(0.26, -0.15, -20.0, 0.017, pitched_cfg, max_radius_m=0.42)
     assert math.hypot(px_out, py_out) == pytest.approx(
         math.hypot(0.26, -0.15) + 0.012 * math.cos(math.radians(-20.0)), abs=1e-4
@@ -942,11 +946,37 @@ def test_pitched_grip_pocket_offset_extends_only_pitched_picks() -> None:
     t_out_base = compute_action_targets(cfg_no_inset, cal, outer)
     assert t_in.pick_pitch_deg == pytest.approx(-90.0)
     assert t_out.pick_pitch_deg == pytest.approx(-20.0)
-    assert t_in.pick_xyz == pytest.approx(t_in_base.pick_xyz, abs=1e-6)
+    exp_dx_in, exp_dy_in = grip_delta_to_base_xy(
+        0.0,
+        0.012,
+        math.atan2(t_in_base.pick_xyz[1], t_in_base.pick_xyz[0]),
+        t_in.wrist_roll_deg,
+    )
+    assert t_in.pick_xyz[0] - t_in_base.pick_xyz[0] == pytest.approx(exp_dx_in, abs=1e-4)
+    assert t_in.pick_xyz[1] - t_in_base.pick_xyz[1] == pytest.approx(exp_dy_in, abs=1e-4)
+    assert t_in.pick_xyz[2] == pytest.approx(t_in_base.pick_xyz[2], abs=1e-6)
     assert t_out.pick_xyz[0] - t_out_base.pick_xyz[0] == pytest.approx(
         0.012 * math.cos(math.radians(-20.0)), abs=1e-4
     )
     assert t_out.pick_xyz[1] - t_out_base.pick_xyz[1] == pytest.approx(0.012, abs=1e-4)
+
+    # Wide -90 deg rigid_object (28mm) clamps fixed-jaw clearance to max_fixed_jaw_clearance_m (16mm) along +Y_grip
+    rigid_wide = PickDropAction(
+        item_type="rigid_object",
+        pick_point=[0, 180],
+        pick_box=[0, 166, 28, 194],
+        grasp_p1=[0, 180],
+        grasp_p2=[28, 180],
+        estimated_height_mm=20,
+        cup_point=[0, 260],
+        cup_height_mm=78,
+    )
+    t_wide_base = compute_action_targets(cfg_no_inset, cal, rigid_wide)
+    t_wide = compute_action_targets(cfg, cal, rigid_wide)
+    assert t_wide.pick_pitch_deg == pytest.approx(-90.0)
+    assert t_wide.wrist_roll_deg == pytest.approx(0.0, abs=1e-4)
+    assert t_wide.pick_xyz[0] == pytest.approx(t_wide_base.pick_xyz[0], abs=1e-4)
+    assert t_wide.pick_xyz[1] - t_wide_base.pick_xyz[1] == pytest.approx(0.016, abs=1e-4)
 
     # Pitched Z offset & tighter open_clearance_m apply only to -20 deg picks, leaving -90 deg picks untouched
     cfg_pitched_clear = {

@@ -71,7 +71,7 @@ workspace:
     approach_up_m: 0.050          # Vertical hover height above pick_z before pure -Z descent (meters)
     grip_pocket_inset_m: 0.0152   # TPU jaw pocket inset (+3.0mm along +R at -20 deg: 15.2*cos(20)=14.3mm vs 11.3mm)
     max_grip_pocket_inset_m: 0.021 # Cap radial pocket extension for extra-wide items (+3mm headroom)
-    fixed_jaw_clearance_m: 0.012  # Shift -20 deg picks +12mm CCW (+Y_grip) so non-moving left jaw clears item
+    fixed_jaw_clearance_m: 0.012  # Shift -90/-20 deg mat picks +12mm (+Y_grip, rotated by wrist_roll) so non-moving fixed jaw clears item
     max_fixed_jaw_clearance_m: 0.016
     pick_z_offset_m: 0.008        # Raise -20 deg picks +8mm (keeps -20 Z at 9mm after -2mm item_pick_z_m) so lower TPU jaw clears mat
     open_clearance_m: 0.016       # Tighter jaw opening clearance at -20 deg (vs 24mm top-down) to limit downward jaw swing
