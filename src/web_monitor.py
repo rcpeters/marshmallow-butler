@@ -12,10 +12,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import cv2
+import numpy as np
+
+from src.brain.gemini_hydrogen import norm_box_to_pixels
 from src.config import load_hardware_config
 from src.hardware.cameras import DualCameraRig
+from src.skills.pick_planner import annotate_action_overlay, mark_rejected_pick_overlay
+from src.skills.wrist_vision import resolve_wrist_servo_cfg
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +87,160 @@ def list_debug_images(debug_dir: str | Path) -> list[dict[str, Any]]:
         _add_entry(child, child.name)
 
     return entries
+
+
+def _draw_status_pill(
+    image: np.ndarray,
+    text: str,
+    *,
+    org: tuple[int, int] = (10, 24),
+    color: tuple[int, int, int] = (230, 237, 243),
+) -> None:
+    """Draw readable dark-backed status text onto an OpenCV BGR image."""
+    if not text:
+        return
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.55
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    x, y = org
+    h_img, w_img = image.shape[:2]
+    x0 = max(0, x - 5)
+    y0 = max(0, y - th - 5)
+    x1 = min(w_img - 1, x + tw + 5)
+    y1 = min(h_img - 1, y + baseline + 4)
+    cv2.rectangle(image, (x0, y0), (x1, y1), (15, 19, 24), -1)
+    cv2.rectangle(image, (x0, y0), (x1, y1), (42, 52, 65), 1)
+    cv2.putText(image, text, (x, y), font, scale, color, thickness, cv2.LINE_AA)
+
+
+def draw_overhead_plan_overlay(frame_bgr: np.ndarray, state: dict[str, Any] | None) -> np.ndarray:
+    """Project active plan targets, fences, rejected spots, and FK path onto an overhead frame copy."""
+    if not state:
+        return frame_bgr
+    expires_at = state.get("expires_at")
+    if expires_at is not None and time.monotonic() > float(expires_at):
+        return frame_bgr
+
+    vis = frame_bgr.copy()
+    h, w = vis.shape[:2]
+    cal = state.get("calibration")
+
+    for q_idx, q_act in enumerate(state.get("queued_actions") or (), start=2):
+        try:
+            u0, v0, u1, v1 = norm_box_to_pixels(q_act.pick_box, w, h)
+            cv2.rectangle(vis, (int(u0), int(v0)), (int(u1), int(v1)), (255, 220, 0), 1)
+            cv2.putText(
+                vis,
+                f"Q{q_idx}",
+                (int(u0), max(16, int(v0) - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 220, 0),
+                1,
+            )
+        except Exception:
+            pass
+
+    for r_act, r_tag in state.get("rejected") or ():
+        try:
+            mark_rejected_pick_overlay(vis, r_act, w, h, label=str(r_tag or "SKIP"))
+        except Exception:
+            pass
+
+    active_action = state.get("active_action")
+    active_targets = state.get("active_targets")
+    if active_action is not None and active_targets is not None:
+        try:
+            annotate_action_overlay(
+                vis,
+                1,
+                active_action,
+                float(active_targets.width_m) * 1000.0,
+                w,
+                h,
+                calibration=cal,
+                targets=active_targets,
+            )
+        except Exception:
+            pass
+        if cal is not None and hasattr(cal, "base_xyz_to_pixel"):
+            try:
+                cu, cv_ = cal.base_xyz_to_pixel(*active_targets.pick_xyz)
+                c_pt = (int(round(cu)), int(round(cv_)))
+                cv2.drawMarker(vis, c_pt, (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
+                cv2.putText(
+                    vis,
+                    "CMD",
+                    (c_pt[0] + 10, max(16, c_pt[1] - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 0, 255),
+                    2,
+                )
+            except (ValueError, TypeError, AttributeError):
+                pass
+
+    path_uv = state.get("path_uv") or []
+    if len(path_uv) >= 2:
+        pts = np.array(path_uv, dtype=np.int32)
+        cv2.polylines(vis, [pts], False, (255, 220, 0), 2)
+        for pt in path_uv:
+            cv2.circle(vis, (int(pt[0]), int(pt[1])), 3, (255, 220, 0), -1)
+
+    _draw_status_pill(vis, str(state.get("status_label") or ""))
+    return vis
+
+
+def draw_wrist_hud_overlay(frame_bgr: np.ndarray, state: dict[str, Any] | None) -> np.ndarray:
+    """Draw calibrated pinch ROI, pocket check box, and centering arrow onto a wrist frame copy."""
+    if not state or not state.get("wrist_cfg"):
+        return frame_bgr
+
+    vis = frame_bgr.copy()
+    h, w = vis.shape[:2]
+    pitch_deg = float(state.get("pitch_deg", -90.0))
+    scfg = resolve_wrist_servo_cfg(state["wrist_cfg"], pitch_deg=pitch_deg)
+
+    pinch_uv = scfg.get("pinch_uv") or [w * 0.53, h * 0.66]
+    pu, pv = float(pinch_uv[0]), float(pinch_uv[1])
+    rx, ry = [int(x) for x in scfg.get("roi_radius_px", [110, 95])]
+    x0 = max(0, int(round(pu - rx)))
+    y0 = max(0, int(round(pv - ry)))
+    x1 = min(w - 1, int(round(pu + rx)))
+    y1 = min(h - 1, int(round(pv + ry)))
+    cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 200, 0), 1)
+    cv2.drawMarker(vis, (int(round(pu)), int(round(pv))), (0, 255, 255), cv2.MARKER_CROSS, 18, 2)
+
+    pocket_uv = scfg.get("pocket_uv")
+    if isinstance(pocket_uv, (list, tuple)) and len(pocket_uv) >= 2:
+        pku, pkv = float(pocket_uv[0]), float(pocket_uv[1])
+        pw, ph = [int(x) for x in scfg.get("pocket_half_size_px", [28, 28])]
+        px0 = max(0, int(round(pku - pw)))
+        py0 = max(0, int(round(pkv - ph)))
+        px1 = min(w - 1, int(round(pku + pw)))
+        py1 = min(h - 1, int(round(pkv + ph)))
+        cv2.rectangle(vis, (px0, py0), (px1, py1), (80, 220, 100), 1)
+        cv2.putText(
+            vis,
+            "POCKET",
+            (px0, max(16, py0 - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (80, 220, 100),
+            1,
+        )
+
+    centroid_uv = state.get("centroid_uv")
+    centroid_ts = float(state.get("centroid_ts", 0.0))
+    if centroid_uv is not None and (time.monotonic() - centroid_ts) <= 6.0:
+        c_pt = (int(round(float(centroid_uv[0]))), int(round(float(centroid_uv[1]))))
+        cv2.circle(vis, c_pt, 5, (0, 0, 255), -1)
+        cv2.arrowedLine(vis, (int(round(pu)), int(round(pv))), c_pt, (0, 255, 0), 2)
+
+    label = str(state.get("status_label") or f"WRIST {pitch_deg:.0f}deg")
+    _draw_status_pill(vis, label)
+    return vis
 
 
 _DASHBOARD_HTML = """<!doctype html>
@@ -230,6 +390,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Live preview</span></div>
     </div>
     <div class="controls">
+      <button id="overlayBtn" type="button">Overlays: ON</button>
       <button id="toggleBtn" type="button">Pause Streams</button>
       <button id="refreshDebugBtn" type="button">Refresh Debug</button>
     </div>
@@ -249,19 +410,19 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="card">
       <div class="card-head">
         <span>Overhead Camera</span>
-        <a class="btn" href="/snapshot/overhead" target="_blank" rel="noopener">Snapshot</a>
+        <a id="snap-overhead" class="btn" href="/snapshot/overhead?overlay=1" target="_blank" rel="noopener">Snapshot</a>
       </div>
       <div class="frame-wrap">
-        <img id="cam-overhead" src="/stream/overhead" alt="Overhead camera feed" />
+        <img id="cam-overhead" src="/stream/overhead?overlay=1" alt="Overhead camera feed" />
       </div>
     </div>
     <div class="card">
       <div class="card-head">
         <span>Wrist Camera</span>
-        <a class="btn" href="/snapshot/wrist" target="_blank" rel="noopener">Snapshot</a>
+        <a id="snap-wrist" class="btn" href="/snapshot/wrist?overlay=1" target="_blank" rel="noopener">Snapshot</a>
       </div>
       <div class="frame-wrap">
-        <img id="cam-wrist" src="/stream/wrist" alt="Wrist camera feed" />
+        <img id="cam-wrist" src="/stream/wrist?overlay=1" alt="Wrist camera feed" />
       </div>
     </div>
   </section>
@@ -278,6 +439,9 @@ _DASHBOARD_HTML = """<!doctype html>
   <script>
     const overImg = document.getElementById('cam-overhead');
     const wristImg = document.getElementById('cam-wrist');
+    const snapOver = document.getElementById('snap-overhead');
+    const snapWrist = document.getElementById('snap-wrist');
+    const overlayBtn = document.getElementById('overlayBtn');
     const toggleBtn = document.getElementById('toggleBtn');
     const refreshDebugBtn = document.getElementById('refreshDebugBtn');
     const statusDot = document.getElementById('statusDot');
@@ -288,7 +452,19 @@ _DASHBOARD_HTML = """<!doctype html>
     const modalImg = document.getElementById('modalImg');
 
     let paused = false;
+    let overlayEnabled = true;
     const knownMtimes = new Map();
+
+    function ovFlag() { return overlayEnabled ? '1' : '0'; }
+    function updateCameraSources() {
+      const ov = ovFlag();
+      const ts = Date.now();
+      const baseRoute = paused ? '/snapshot/' : '/stream/';
+      overImg.src = baseRoute + 'overhead?overlay=' + ov + '&t=' + ts;
+      wristImg.src = baseRoute + 'wrist?overlay=' + ov + '&t=' + ts;
+      snapOver.href = '/snapshot/overhead?overlay=' + ov;
+      snapWrist.href = '/snapshot/wrist?overlay=' + ov;
+    }
 
     function openModal(src) {
       if (!src) return;
@@ -299,24 +475,21 @@ _DASHBOARD_HTML = """<!doctype html>
       modal.classList.remove('open');
       modalImg.src = '';
     });
-    overImg.addEventListener('click', () => openModal('/snapshot/overhead?t=' + Date.now()));
-    wristImg.addEventListener('click', () => openModal('/snapshot/wrist?t=' + Date.now()));
+    overImg.addEventListener('click', () => openModal('/snapshot/overhead?overlay=' + ovFlag() + '&t=' + Date.now()));
+    wristImg.addEventListener('click', () => openModal('/snapshot/wrist?overlay=' + ovFlag() + '&t=' + Date.now()));
+
+    overlayBtn.addEventListener('click', () => {
+      overlayEnabled = !overlayEnabled;
+      overlayBtn.textContent = overlayEnabled ? 'Overlays: ON' : 'Overlays: OFF';
+      updateCameraSources();
+    });
 
     toggleBtn.addEventListener('click', () => {
       paused = !paused;
-      if (paused) {
-        overImg.src = '/snapshot/overhead?t=' + Date.now();
-        wristImg.src = '/snapshot/wrist?t=' + Date.now();
-        toggleBtn.textContent = 'Resume Streams';
-        statusDot.classList.add('paused');
-        statusText.textContent = 'Streams paused';
-      } else {
-        overImg.src = '/stream/overhead?t=' + Date.now();
-        wristImg.src = '/stream/wrist?t=' + Date.now();
-        toggleBtn.textContent = 'Pause Streams';
-        statusDot.classList.remove('paused');
-        statusText.textContent = 'Live preview';
-      }
+      toggleBtn.textContent = paused ? 'Resume Streams' : 'Pause Streams';
+      statusDot.classList.toggle('paused', paused);
+      statusText.textContent = paused ? 'Streams paused' : 'Live preview';
+      updateCameraSources();
     });
 
     function formatTime(ms) {
@@ -440,7 +613,13 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 class WebMonitorServer:
     """Thread-safe, non-blocking HTTP server for live webcam streams and debug images."""
 
-    def __init__(self, cameras: Any, cfg: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        cameras: Any,
+        cfg: dict[str, Any] | None = None,
+        *,
+        wrist_cfg: dict[str, Any] | None = None,
+    ) -> None:
         c = cfg or {}
         self.cameras = cameras
         self.enabled = bool(c.get("enabled", True))
@@ -464,6 +643,79 @@ class WebMonitorServer:
             maxlen=max(6, int(c.get("max_transcript_entries", 50)))
         )
         self._transcript_seq = 0
+        self._overlay_lock = threading.Lock()
+        self._plan_overlay: dict[str, Any] | None = None
+        self._wrist_overlay: dict[str, Any] = {
+            "wrist_cfg": dict(wrist_cfg) if isinstance(wrist_cfg, dict) else {},
+            "pitch_deg": -90.0,
+            "status_label": "WRIST -90deg",
+            "centroid_uv": None,
+            "centroid_ts": 0.0,
+        }
+
+    def set_plan_overlay(
+        self,
+        *,
+        active_action: Any,
+        active_targets: Any,
+        calibration: Any,
+        path_uv: list[tuple[int, int]] | None = None,
+        queued_actions: list[Any] | None = None,
+        rejected: list[tuple[Any, str]] | None = None,
+        status_label: str = "",
+    ) -> None:
+        """Update the active overhead plan overlay shown on live preview streams."""
+        with self._overlay_lock:
+            self._plan_overlay = {
+                "active_action": active_action,
+                "active_targets": active_targets,
+                "calibration": calibration,
+                "path_uv": list(path_uv or ()),
+                "queued_actions": list(queued_actions or ()),
+                "rejected": list(rejected or ()),
+                "status_label": str(status_label),
+                "expires_at": None,
+            }
+
+    def mark_plan_idle(self, *, linger_s: float = 15.0) -> None:
+        """Mark the current plan finished so the overhead overlay clears after `linger_s`."""
+        with self._overlay_lock:
+            if self._plan_overlay is not None:
+                cur_label = str(self._plan_overlay.get("status_label") or "PLAN").rstrip()
+                if not cur_label.endswith("[DONE]"):
+                    cur_label = f"{cur_label} [DONE]"
+                self._plan_overlay = {
+                    **self._plan_overlay,
+                    "status_label": cur_label,
+                    "expires_at": time.monotonic() + max(0.0, float(linger_s)),
+                }
+            self._wrist_overlay = {
+                **self._wrist_overlay,
+                "pitch_deg": -90.0,
+                "status_label": "WRIST -90deg",
+                "centroid_uv": None,
+                "centroid_ts": 0.0,
+            }
+
+    def set_wrist_overlay(
+        self,
+        *,
+        pitch_deg: float = -90.0,
+        status_label: str = "",
+        centroid_uv: tuple[float, float] | None = None,
+        update_centroid: bool = False,
+    ) -> None:
+        """Update the live wrist HUD pitch profile and optional centering centroid."""
+        with self._overlay_lock:
+            updated = {
+                **self._wrist_overlay,
+                "pitch_deg": float(pitch_deg),
+                "status_label": str(status_label) if status_label else f"WRIST {float(pitch_deg):.0f}deg",
+            }
+            if update_centroid:
+                updated["centroid_uv"] = centroid_uv
+                updated["centroid_ts"] = time.monotonic() if centroid_uv is not None else 0.0
+            self._wrist_overlay = updated
 
     def record_event(self, kind: str, text: str) -> None:
         """Append a heard/spoken line to the transcript ring buffer."""
@@ -501,11 +753,20 @@ class WebMonitorServer:
     def __exit__(self, *_exc: object) -> None:
         self.stop()
 
-    def _capture_preview_jpeg(self, cam_name: str) -> bytes | None:
+    def _capture_preview_jpeg(self, cam_name: str, *, overlay: bool = True) -> bytes | None:
         frame = self.cameras.capture_preview(cam_name)
         if frame is None:
             return None
-        return DualCameraRig.encode_jpeg(frame, quality=self.jpeg_quality, max_width=self.max_width)
+        vis = frame
+        if overlay:
+            with self._overlay_lock:
+                plan_state = dict(self._plan_overlay) if self._plan_overlay is not None else None
+                wrist_state = dict(self._wrist_overlay)
+            if cam_name == "overhead":
+                vis = draw_overhead_plan_overlay(frame, plan_state)
+            elif cam_name == "wrist":
+                vis = draw_wrist_hud_overlay(frame, wrist_state)
+        return DualCameraRig.encode_jpeg(vis, quality=self.jpeg_quality, max_width=self.max_width)
 
     def _acquire_stream_slot(self, cam_name: str) -> bool:
         with self._stream_lock:
@@ -566,7 +827,7 @@ class WebMonitorServer:
                 ctype = "image/png" if ext == ".png" else "image/jpeg"
                 self._send_bytes(target.read_bytes(), content_type=ctype)
 
-            def _serve_stream(self, cam_name: str) -> None:
+            def _serve_stream(self, cam_name: str, *, overlay: bool = True) -> None:
                 if not monitor._acquire_stream_slot(cam_name):
                     self._send_json({"error": "too_many_stream_clients"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
                     return
@@ -580,7 +841,7 @@ class WebMonitorServer:
                     self.end_headers()
                     while not monitor._stop_event.is_set():
                         t0 = time.monotonic()
-                        jpg = monitor._capture_preview_jpeg(cam_name)
+                        jpg = monitor._capture_preview_jpeg(cam_name, overlay=overlay)
                         if jpg is not None:
                             part_head = (
                                 f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
@@ -599,7 +860,10 @@ class WebMonitorServer:
                     monitor._release_stream_slot(cam_name)
 
             def do_GET(self) -> None:  # noqa: N802
-                path = urlsplit(self.path).path
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                qs = parse_qs(parsed.query)
+                overlay = qs.get("overlay", ["1"])[0].lower() not in ("0", "false", "off")
                 if path == "/" or path == "/index.html":
                     self._send_bytes(_DASHBOARD_HTML.encode("utf-8"), content_type="text/html; charset=utf-8")
                     return
@@ -626,7 +890,7 @@ class WebMonitorServer:
                     if cam not in VALID_CAMERAS:
                         self._send_json({"error": "unknown_camera"}, status=HTTPStatus.NOT_FOUND)
                         return
-                    jpg = monitor._capture_preview_jpeg(cam)
+                    jpg = monitor._capture_preview_jpeg(cam, overlay=overlay)
                     if jpg is None:
                         self._send_json({"error": "no_frame"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
                         return
@@ -637,7 +901,7 @@ class WebMonitorServer:
                     if cam not in VALID_CAMERAS:
                         self._send_json({"error": "unknown_camera"}, status=HTTPStatus.NOT_FOUND)
                         return
-                    self._serve_stream(cam)
+                    self._serve_stream(cam, overlay=overlay)
                     return
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -705,7 +969,8 @@ def main() -> None:
         wcfg["debug_dir"] = args.debug_dir
 
     with DualCameraRig(cfg["cameras"]) as cameras:
-        monitor = WebMonitorServer(cameras, wcfg)
+        wrist_cfg = (cfg.get("workspace") or {}).get("wrist_servo")
+        monitor = WebMonitorServer(cameras, wcfg, wrist_cfg=wrist_cfg)
         if not monitor.start():
             raise SystemExit(1)
         try:

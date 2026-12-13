@@ -1098,6 +1098,52 @@ class DrinkAssistantOrchestrator:
         if self.web_monitor is not None:
             self.web_monitor.record_say(text)
 
+    def _publish_live_plan_overlay(
+        self,
+        action: PickDropAction,
+        t: ResolvedActionTargets,
+        waypoints: list[Waypoint],
+        *,
+        queued_actions: list[PickDropAction] = (),
+        rejected: list[tuple[PickDropAction, str]] = (),
+    ) -> None:
+        """Project active targets and key FK waypoints to the live web monitor without blocking."""
+        if self.web_monitor is None:
+            return
+        path_labels = {
+            "PRE_GRASP",
+            "DESCEND_TO_ITEM",
+            "LIFT_CLEAR",
+            "POCKET_CHECK",
+            "TRANSIT_OVER_CUP",
+            "DESCEND_TO_CUP_DROP",
+        }
+        path_uv: list[tuple[int, int]] = []
+        if hasattr(self.calibration, "base_xyz_to_pixel"):
+            for wp in waypoints:
+                if wp.label not in path_labels and not wp.label.startswith("CUP_DETOUR"):
+                    continue
+                try:
+                    wx, wy, wz = self.kinematics.solve_fk(wp.joints_deg)
+                    u, v = self.calibration.base_xyz_to_pixel(wx, wy, wz)
+                    path_uv.append((int(round(u)), int(round(v))))
+                except Exception:
+                    pass
+        status = f"ACTIVE: {action.item_type} ({t.pick_pitch_deg:.0f}deg, cup={t.cup_pitch_deg:.0f}deg)"
+        self.web_monitor.set_plan_overlay(
+            active_action=action,
+            active_targets=t,
+            calibration=self.calibration,
+            path_uv=path_uv,
+            queued_actions=list(queued_actions),
+            rejected=list(rejected),
+            status_label=status,
+        )
+        self.web_monitor.set_wrist_overlay(
+            pitch_deg=t.pick_pitch_deg,
+            status_label=f"WRIST {t.pick_pitch_deg:.0f}deg | {action.item_type}",
+        )
+
     def _speak(self, message: str) -> None:
         if not message:
             return
@@ -1339,6 +1385,13 @@ class DrinkAssistantOrchestrator:
                 pitch_deg=t_cur.pick_pitch_deg,
                 prefer_bright=(action.item_type in ("marshmallow", "sugar_cube")),
             )
+            if self.web_monitor is not None and det.found and det.centroid_uv is not None:
+                self.web_monitor.set_wrist_overlay(
+                    pitch_deg=t_cur.pick_pitch_deg,
+                    status_label=f"WRIST {t_cur.pick_pitch_deg:.0f}deg | {action.item_type}",
+                    centroid_uv=det.centroid_uv,
+                    update_centroid=True,
+                )
             dbg_name = "wrist_servo_debug.jpg" if pass_idx == 0 else "wrist_servo_trim_debug.jpg"
             cv2.imwrite(str(debug_dir / dbg_name), vis)
             if not det.found:
@@ -1468,6 +1521,8 @@ class DrinkAssistantOrchestrator:
                 self.arm.move_to_joints(nudge_wp.joints_deg, duration_s=0.45 if pass_idx == 0 else 0.35)
 
             t_cur = replace(t_cur, pick_xyz=(nx, ny, pz))
+            if self.web_monitor is not None:
+                self._publish_live_plan_overlay(action, t_cur, rebuilt)
 
         return t_cur, rebuilt, open_frame
 
@@ -2723,6 +2778,14 @@ class DrinkAssistantOrchestrator:
                 prior_total_drops = prior_req_drops + m_dropped + non_m_dropped
 
                 self._last_plan_attempts += 1
+                if self.web_monitor is not None:
+                    self._publish_live_plan_overlay(
+                        action,
+                        t,
+                        waypoints,
+                        queued_actions=[a for a, _, _ in primary_queue] + list(backup_queue),
+                        rejected=[(ra, rtag) for ra, _, rtag, _ in rejected],
+                    )
                 ok, end_pose = self._execute_action_with_wrist(
                     action,
                     t,
@@ -2795,6 +2858,8 @@ class DrinkAssistantOrchestrator:
                     had_blocking_failure = True
                 break
         finally:
+            if self.web_monitor is not None:
+                self.web_monitor.mark_plan_idle()
             self._finalize_pending_cup_measure()
             if cur_pose is not None:
                 self.arm.move_home()
@@ -3389,7 +3454,11 @@ def main() -> None:
     with DualCameraRig(cfg["cameras"]) as cameras:
         web_monitor: WebMonitorServer | None = None
         if not args.dry_run and bool((cfg.get("web_monitor") or {}).get("enabled", True)):
-            web_monitor = WebMonitorServer(cameras, cfg.get("web_monitor"))
+            web_monitor = WebMonitorServer(
+                cameras,
+                cfg.get("web_monitor"),
+                wrist_cfg=(cfg.get("workspace") or {}).get("wrist_servo"),
+            )
             if web_monitor.start() and gatekeeper is not None:
                 gatekeeper.on_speak = web_monitor.record_say
         try:

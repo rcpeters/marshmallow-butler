@@ -321,3 +321,160 @@ def test_web_monitor_transcript_box_records_heard_and_say(tmp_path: Path, monkey
         assert after[-1]["text"]
     finally:
         server.stop()
+
+
+def test_web_monitor_live_plan_and_wrist_hud_overlays(tmp_path: Path) -> None:
+    """Overhead live feed projects active plans/fences/paths and wrist feed renders calibrated HUD overlays."""
+    from src.brain.gemini_hydrogen import PickDropAction
+    from src.skills.calibration import MatCalibration
+    from src.skills.pick_planner import ResolvedActionTargets
+    from src.web_monitor import draw_overhead_plan_overlay, draw_wrist_hud_overlay
+
+    over_raw = np.full((240, 320, 3), 40, dtype=np.uint8)
+    wrist_raw = np.full((240, 320, 3), 55, dtype=np.uint8)
+    over_snap_orig = over_raw.copy()
+    wrist_snap_orig = wrist_raw.copy()
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.25, 0.0, 0.57),
+        image_width=320,
+        image_height=240,
+        reprojection_error_m=0.0,
+    )
+    act = PickDropAction(
+        item_type="rigid_object",
+        pick_point=[500, 500],
+        pick_box=[460, 460, 540, 540],
+        grasp_p1=[500, 460],
+        grasp_p2=[500, 540],
+        estimated_height_mm=15,
+        cup_point=[500, 750],
+        cup_box=[420, 680, 580, 820],
+        cup_height_mm=80,
+    )
+    rej_act = PickDropAction(
+        item_type="marshmallow",
+        pick_point=[250, 250],
+        pick_box=[220, 220, 280, 280],
+        grasp_p1=[250, 220],
+        grasp_p2=[250, 280],
+        estimated_height_mm=14,
+        cup_point=[500, 750],
+    )
+    targets = ResolvedActionTargets(
+        pick_xyz=(0.160, 0.132, 0.004),
+        cup_xyz=(0.240, 0.120, 0.080),
+        gnd_pick_xy=(0.160, 0.120),
+        gnd_cup_xy=(0.240, 0.120),
+        pick_px=(160.0, 120.0),
+        cup_px=(240.0, 120.0),
+        width_m=0.020,
+        length_m=0.025,
+        open_pct=75.0,
+        close_pct=18.0,
+        wrist_roll_deg=0.0,
+        open_jaw_limit_m=0.080,
+        too_wide=False,
+        pick_pitch_deg=-90.0,
+        cup_pitch_deg=-20.0,
+        cup_radius_m=0.045,
+        cup_fence_xy=(0.240, 0.120),
+        cup_fence_radius_m=0.055,
+        cup_fence_height_m=0.095,
+    )
+
+    plan_state = {
+        "active_action": act,
+        "active_targets": targets,
+        "calibration": cal,
+        "path_uv": [(160, 120), (160, 60), (240, 120)],
+        "queued_actions": [rej_act],
+        "rejected": [(rej_act, "FENCE")],
+        "status_label": "ACTIVE: rigid_object (-90deg)",
+        "expires_at": None,
+    }
+    over_drawn = draw_overhead_plan_overlay(over_raw, plan_state)
+    assert np.array_equal(over_raw, over_snap_orig)
+    assert not np.array_equal(over_drawn, over_raw)
+
+    wrist_cfg = {
+        "enabled": True,
+        "pinch_uv": [160, 100],
+        "pocket_uv": [150, 170],
+        "pocket_half_size_px": [18, 18],
+        "roi_radius_px": [50, 45],
+        "pitched_20": {"enabled": True, "pinch_uv": [165, 190], "roi_radius_px": [55, 45]},
+    }
+    wrist_90 = draw_wrist_hud_overlay(
+        wrist_raw,
+        {
+            "wrist_cfg": wrist_cfg,
+            "pitch_deg": -90.0,
+            "status_label": "WRIST -90deg",
+            "centroid_uv": (175.0, 112.0),
+            "centroid_ts": time.monotonic(),
+        },
+    )
+    wrist_20 = draw_wrist_hud_overlay(
+        wrist_raw,
+        {
+            "wrist_cfg": wrist_cfg,
+            "pitch_deg": -20.0,
+            "status_label": "WRIST -20deg",
+            "centroid_uv": None,
+            "centroid_ts": 0.0,
+        },
+    )
+    assert np.array_equal(wrist_raw, wrist_snap_orig)
+    assert not np.array_equal(wrist_90, wrist_raw)
+    assert not np.array_equal(wrist_20, wrist_90)
+
+    # Live HTTP server checks: UI toggle, ?overlay=1 vs ?overlay=0, and mark_plan_idle clearing
+    cams = _StubCameras(over_raw, wrist_raw)
+    server = WebMonitorServer(
+        cams,
+        {"enabled": True, "host": "127.0.0.1", "port": 0, "debug_dir": str(tmp_path), "max_width": 320},
+        wrist_cfg=wrist_cfg,
+    )
+    server.set_plan_overlay(
+        active_action=act,
+        active_targets=targets,
+        calibration=cal,
+        path_uv=[(160, 120), (240, 120)],
+        rejected=[(rej_act, "FENCE")],
+        status_label="ACTIVE: rigid_object",
+    )
+    server.set_wrist_overlay(
+        pitch_deg=-90.0,
+        status_label="WRIST -90deg",
+        centroid_uv=(175.0, 112.0),
+        update_centroid=True,
+    )
+    assert server.start() is True
+    assert server.bound_port is not None
+    base = f"http://127.0.0.1:{server.bound_port}"
+
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'id="overlayBtn"' in html
+
+        with urllib.request.urlopen(f"{base}/snapshot/overhead?overlay=1", timeout=3.0) as r1:
+            over_ov1 = r1.read()
+        with urllib.request.urlopen(f"{base}/snapshot/overhead?overlay=0", timeout=3.0) as r0:
+            over_ov0 = r0.read()
+        assert over_ov1 != over_ov0
+
+        with urllib.request.urlopen(f"{base}/snapshot/wrist?overlay=1", timeout=3.0) as rw1:
+            wrist_ov1 = rw1.read()
+        with urllib.request.urlopen(f"{base}/snapshot/wrist?overlay=0", timeout=3.0) as rw0:
+            wrist_ov0 = rw0.read()
+        assert wrist_ov1 != wrist_ov0
+
+        server.mark_plan_idle(linger_s=0.0)
+        time.sleep(0.01)
+        with urllib.request.urlopen(f"{base}/snapshot/overhead?overlay=1", timeout=3.0) as r_idle:
+            assert r_idle.read() == over_ov0
+    finally:
+        server.stop()
