@@ -8,6 +8,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -283,6 +284,7 @@ _DASHBOARD_HTML = """<!doctype html>
     .status { font-size: 0.85rem; color: var(--muted); display: flex; align-items: center; gap: 6px; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); display: inline-block; }
     .dot.paused { background: #d29922; }
+    .dot.offline { background: #f85149; }
     button, a.btn {
       background: var(--btn);
       color: var(--text);
@@ -599,6 +601,51 @@ _DASHBOARD_HTML = """<!doctype html>
     }
     pollTranscript();
     setInterval(pollTranscript, 1000);
+
+    let knownInstanceId = null;
+    let wasOffline = false;
+    let healthInFlight = false;
+    let lastStreamErrorHealthMs = 0;
+
+    async function pollHealth() {
+      if (healthInFlight) return;
+      healthInFlight = true;
+      try {
+        const res = await fetch('/health', { cache: 'no-store' });
+        if (!res.ok) throw new Error('health status ' + res.status);
+        const data = await res.json();
+        const inst = data && data.instance_id ? String(data.instance_id) : '';
+        if (knownInstanceId === null) {
+          if (inst) knownInstanceId = inst;
+          statusDot.classList.remove('offline');
+        } else if ((inst && inst !== knownInstanceId) || wasOffline) {
+          statusDot.classList.remove('offline');
+          statusText.textContent = 'Server restarted \u2014 refreshing...';
+          window.location.reload();
+        } else if (wasOffline) {
+          wasOffline = false;
+          statusDot.classList.remove('offline');
+        }
+      } catch (_err) {
+        wasOffline = true;
+        statusDot.classList.add('offline');
+        statusText.textContent = 'Server offline \u2014 waiting for restart...';
+      } finally {
+        healthInFlight = false;
+      }
+    }
+
+    function onStreamError() {
+      const now = Date.now();
+      if (now - lastStreamErrorHealthMs > 500) {
+        lastStreamErrorHealthMs = now;
+        pollHealth();
+      }
+    }
+    overImg.addEventListener('error', onStreamError);
+    wristImg.addEventListener('error', onStreamError);
+    pollHealth();
+    setInterval(pollHealth, 2000);
   </script>
 </body>
 </html>
@@ -633,6 +680,7 @@ class WebMonitorServer:
         self.max_stream_clients = max(1, int(c.get("max_stream_clients", 4)))
 
         self.bound_port: int | None = None
+        self.instance_id: str = uuid.uuid4().hex[:12]
         self._stop_event = threading.Event()
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -871,6 +919,7 @@ class WebMonitorServer:
                     self._send_json(
                         {
                             "status": "ok",
+                            "instance_id": monitor.instance_id,
                             "cameras": list(VALID_CAMERAS),
                             "debug_dir": str(monitor.debug_dir),
                         }

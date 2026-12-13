@@ -126,12 +126,16 @@ def test_web_monitor_routes_mjpeg_stream_debug_files_and_port_conflict(tmp_path:
             assert "/stream/overhead" in html
             assert "/stream/wrist" in html
             assert "/api/debug-images" in html
+            assert "/health" in html
+            assert "instance_id" in html
+            assert "window.location.reload()" in html
 
         # 2) Health JSON
         with urllib.request.urlopen(f"{base}/health", timeout=3.0) as resp:
             assert resp.status == 200
             health = json.loads(resp.read().decode("utf-8"))
             assert health["status"] == "ok"
+            assert isinstance(health["instance_id"], str) and len(health["instance_id"]) > 0
             assert health["cameras"] == ["overhead", "wrist"]
 
         # 3) Debug listing order + overwrite mtime refresh
@@ -182,8 +186,9 @@ def test_web_monitor_routes_mjpeg_stream_debug_files_and_port_conflict(tmp_path:
             assert b"--frame" in chunk
             assert b"\xff\xd8" in chunk
 
-        # 7) Port conflict returns False without raising
+        # 7) Port conflict returns False without raising; new instance gets distinct instance_id
         conflict = WebMonitorServer(cams, {"enabled": True, "host": "127.0.0.1", "port": server.bound_port})
+        assert conflict.instance_id != server.instance_id
         try:
             assert conflict.start() is False
         finally:
