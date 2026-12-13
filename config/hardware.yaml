@@ -16,12 +16,12 @@ arm:
   move_duration_s: 1.4
   # Folded rest pose in degrees (tucked back & left behind Marker 1 so camera view of cup is clear)
   home_pose_deg:
-    shoulder_pan: -5.4
+    shoulder_pan: -0.9
     shoulder_lift: -95.0
-    elbow_flex: 181.0
-    wrist_flex: -100.0
-    wrist_roll: 0.4
-    gripper: 19.9
+    elbow_flex: 82.8
+    wrist_flex: 91.0
+    wrist_roll: 0.2
+    gripper: 19.8
   # Conservative joint software limits (degrees)
   joint_limits_deg:
     shoulder_pan: [-110.0, 110.0]
