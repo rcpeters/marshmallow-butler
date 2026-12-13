@@ -43,7 +43,7 @@ docker compose run --rm --service-ports robot-tools python3 -m src.main --mode v
 ```
 
 - Use `--toy-mode` to start in Toy Mode or `--mode cli` for typed commands.
-- **Live Web Monitor (`http://<robot-host>:8080`, e.g. `http://ventuno-1-rcpeters:8080`):** Opened automatically alongside `src.main` (enabled when running with `--service-ports`) showing a 6-line butler hearing/speech log, live overhead & wrist webcam feeds with toggleable plan/HUD overlays, and auto-refreshing debug images from `data/` (use `--web-monitor-port` to change the port, `--no-web-monitor` to disable, or `python3 -m src.web_monitor` to run standalone).
+- **Live Web Monitor (`http://<robot-host>:8080`, e.g. `http://ventuno-1-rcpeters:8080`):** Opened automatically alongside `src.main` (enabled when running with `--service-ports`) showing a 3-line butler hearing/speech log, live overhead & wrist webcam feeds with toggleable plan/HUD overlays, and auto-refreshing debug images from `data/` (use `--web-monitor-port` to change the port, `--no-web-monitor` to disable, or `python3 -m src.web_monitor` to run standalone).
 
 ---
 

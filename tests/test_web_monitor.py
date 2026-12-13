@@ -202,7 +202,7 @@ def test_web_monitor_routes_mjpeg_stream_debug_files_and_port_conflict(tmp_path:
 
 
 def test_web_monitor_transcript_box_records_heard_and_say(tmp_path: Path, monkeypatch) -> None:
-    """Top 6-line transcript box records both Whisper/CLI heard phrases and butler speech."""
+    """Top 3-line transcript box records both Whisper/CLI heard phrases and butler speech."""
     from unittest.mock import MagicMock
     from src.main import DrinkAssistantOrchestrator, handle_voice_transcript
     from src.skills.calibration import MatCalibration
@@ -227,10 +227,11 @@ def test_web_monitor_transcript_box_records_heard_and_say(tmp_path: Path, monkey
     base = f"http://127.0.0.1:{server.bound_port}"
 
     try:
-        # 1) HTML includes top 6-line box and /api/transcript endpoint
+        # 1) HTML includes top 3-line box and /api/transcript endpoint
         with urllib.request.urlopen(f"{base}/", timeout=3.0) as resp:
             html = resp.read().decode("utf-8")
         assert 'id="transcriptLog"' in html
+        assert "height: calc(3 * 1.45em + 16px);" in html
         assert "/api/transcript" in html
 
         # 2) Blank/whitespace strings ignored; >6 entries keep newest 6 with monotonic seq

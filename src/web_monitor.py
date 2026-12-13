@@ -347,7 +347,7 @@ _DASHBOARD_HTML = """<!doctype html>
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 0.88rem;
       line-height: 1.45;
-      height: calc(6 * 1.45em + 16px);
+      height: calc(3 * 1.45em + 16px);
       overflow-y: auto;
     }
     .log-line {
@@ -688,7 +688,7 @@ class WebMonitorServer:
         self._active_streams: dict[str, int] = {cam: 0 for cam in VALID_CAMERAS}
         self._transcript_lock = threading.Lock()
         self._transcript: deque[dict[str, Any]] = deque(
-            maxlen=max(6, int(c.get("max_transcript_entries", 50)))
+            maxlen=max(3, int(c.get("max_transcript_entries", 50)))
         )
         self._transcript_seq = 0
         self._overlay_lock = threading.Lock()
