@@ -1333,8 +1333,7 @@ def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) ->
     held_grip = GripResult(contact_detected=True, final_pct=20.0, peak_load=260, peak_current_ma=60.0)
     empty_grip = GripResult(contact_detected=False, final_pct=0.0, peak_load=60, peak_current_ma=15.0)
 
-    # 2) Pre-cap promotion + lazy IK: 4 outer -20 deg candidates come first, inner -90 deg is 5th (past keep_limit=4).
-    #    _execute_plan must promote inner_90_1 BEFORE capping, pick it at -90 deg, and keep backups lazy (1 resolve call).
+    # 2) Tier 0 keeps reachable -20 deg and -90 deg picks in Gemini order while lazy IK resolves only the first pick.
     cams1 = MagicMock()
     cams1.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
     cams1.encode_jpeg.return_value = b"jpeg"
@@ -1365,17 +1364,17 @@ def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(orch1, "_resolve_action_plan", _spy_resolve1)
     assert orch1.handle_request("put 1 marshmallow in the cup") is True
     assert len(seen_targets1) == 1
-    assert seen_targets1[0][0] == [20, 200]
-    assert seen_targets1[0][1] == pytest.approx(-90.0)
+    assert seen_targets1[0][0] == [20, 320]
+    assert seen_targets1[0][1] == pytest.approx(-20.0)
 
-    # 3) Backup ordering: if pick #1 (inner_90_1) misses, lazy backup selects inner_90_2 (-90 deg) ahead of outer_20_*.
+    # 3) Backup ordering preserves Gemini order across -20 deg and -90 deg Tier-0 candidates, while unreachable candidates demote to Tier 3.
     cams2 = MagicMock()
     cams2.capture_overhead.return_value = np.zeros((10, 10, 3), dtype=np.uint8)
     cams2.encode_jpeg.return_value = b"jpeg"
     arm2 = MagicMock(home_pose_deg=home)
     arm2.execute_waypoints.side_effect = [
-        None, empty_grip,       # inner_90_1 misses
-        None, held_grip, None,  # inner_90_2 backup succeeds
+        None, empty_grip,       # outer_20_1 misses
+        None, held_grip, None,  # inner_90_1 backup succeeds
     ]
     brain2 = MagicMock()
     brain2.plan_task.return_value = PlanResponse(
@@ -1402,8 +1401,16 @@ def test_prefer_90_deg_pick_over_20_deg_pick(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(orch2, "_resolve_action_plan", _spy_resolve2)
     assert orch2.handle_request("put 1 marshmallow in the cup") is True
     assert len(seen_targets2) == 2
-    assert seen_targets2[0] == ([20, 200], pytest.approx(-90.0))
-    assert seen_targets2[1] == ([20, 165], pytest.approx(-90.0))
+    assert seen_targets2[0] == ([20, 320], pytest.approx(-20.0))
+    assert seen_targets2[1] == ([20, 200], pytest.approx(-90.0))
+
+    outer_unreachable = _mk_m(20, 480)
+    demoted = orch2._prioritize_topdown_actions(
+        [outer_unreachable, outer_20_1, inner_90_1],
+        ws,
+        limits,
+    )
+    assert [a.pick_point for a in demoted] == [[20, 320], [20, 200], [20, 480]]
 
 
 def test_speech_end_flush_tracker_waits_for_silence_and_ignores_muted_or_noise() -> None:

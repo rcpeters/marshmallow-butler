@@ -19,5 +19,5 @@ description: Workspace development, robot sync, Docker test, and git commit rule
    - Create a local `git commit` with a very short lowercase commit message (e.g. `git commit -m "short summary"`) after every verified change.
 
 4. **Preserve robot pick safety & reach policy:**
-   - Whenever both `-90 deg` top-down and `-20 deg` pitched picks are available, `-90 deg` must be chosen first (single-target IK, Gemini prompt, and orchestrator candidate sorting).
+   - Whenever both `-90 deg` top-down and `-20 deg` pitched picks are available for a target, `-90 deg` must be chosen first in single-target IK (and preferred in the Gemini prompt); orchestrator candidate sorting keeps reachable `-90 deg` and `-20 deg` picks together in Tier 0.
    - Never weaken cup/bowl safety fences (`cup_fencing`, `bowl_picking`), joint limits, or lens-cover checks.

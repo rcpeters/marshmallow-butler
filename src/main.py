@@ -2194,7 +2194,7 @@ class DrinkAssistantOrchestrator:
         obstacle_bowl_box: list[int] | None = None,
         obstacle_bowl_rim_height_mm: int | None = None,
     ) -> list[PickDropAction]:
-        """Stably prioritize -90 deg top-down candidates ahead of steep bowl and -20 deg picks."""
+        """Keep reachable -90 deg and -20 deg picks in Tier 0 ahead of steep bowl (Tier 1) and unreachable/too-wide (Tier 3) picks."""
         if len(actions) <= 1 or not bool((ws.get("pitched_reach") or {}).get("enabled", False)):
             return list(actions)
 
@@ -2233,20 +2233,20 @@ class DrinkAssistantOrchestrator:
             elif t.pick_pitch_deg <= -50.0:
                 tier = 1
             else:
-                tier = 2
+                tier = 0
             ranked.append((tier, idx, act))
 
         ranked.sort(key=lambda item: (item[0], item[1]))
         ordered = [item[2] for item in ranked]
         if [item[1] for item in ranked] != list(range(len(actions))):
             logger.info(
-                "Prioritized -90deg top-down pick candidate(s) ahead of -20deg fallback(s) (%d actions).",
+                "Prioritized reachable Tier-0 (-90/-20deg) pick candidate(s) ahead of lower-tier fallback(s) (%d actions).",
                 len(ordered),
             )
         return ordered
 
     def _prioritize_plan_topdown(self, plan: PlanResponse) -> PlanResponse:
-        """Return `plan` with `-90 deg` picks ordered ahead of `-20 deg` fallbacks."""
+        """Stably demote lower-tier candidates while keeping reachable `-90 deg` and `-20 deg` picks in Tier 0."""
         if len(plan.actions) <= 1:
             return plan
         obs_box, obs_rim = self._extract_plan_obstacle_bowl(plan)
