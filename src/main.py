@@ -27,6 +27,7 @@ from src.brain.gemini_hydrogen import (
 from src.config import load_hardware_config
 from src.hardware.arm import SafeSO101Arm
 from src.hardware.cameras import DualCameraRig, LensCoverCheckResult, detect_lens_cover
+from src.web_monitor import WebMonitorServer
 from src.skills.calibration import MatCalibration, refresh_calibration_from_frame
 from src.skills.cup_fence import (
     CupFenceViolation,
@@ -3328,6 +3329,17 @@ def main() -> None:
         action="store_true",
         help="Skip startup silent cup/bowl pre-measurement in voice mode.",
     )
+    parser.add_argument(
+        "--no-web-monitor",
+        action="store_true",
+        help="Disable the background webcam/debug HTTP monitor.",
+    )
+    parser.add_argument(
+        "--web-monitor-port",
+        type=int,
+        default=None,
+        help="Override HTTP port for the webcam/debug web monitor.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -3339,6 +3351,10 @@ def main() -> None:
         cfg.setdefault("workspace", {})["startup_premeasure"] = False
     if args.no_wrist_servo:
         cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})["enabled"] = False
+    if args.no_web_monitor:
+        cfg.setdefault("web_monitor", {})["enabled"] = False
+    if args.web_monitor_port is not None:
+        cfg.setdefault("web_monitor", {})["port"] = args.web_monitor_port
     if args.grip_check_logic is not None:
         scfg_cli = cfg.setdefault("workspace", {}).setdefault("wrist_servo", {})
         scfg_cli["grip_check_logic"] = args.grip_check_logic
@@ -3355,45 +3371,53 @@ def main() -> None:
     gatekeeper = VoiceGatekeeper(cfg["voice"]) if args.mode == "voice" else None
 
     with DualCameraRig(cfg["cameras"]) as cameras:
-        with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
-            arm.move_home()
-            if not args.dry_run and not args.skip_camera_check:
-                def _refresh_startup_cal(overhead_frame: Any) -> None:
-                    nonlocal calibration
-                    new_cal, updated, note = refresh_calibration_from_frame(
-                        overhead_frame, calibration, cfg.get("aruco")
-                    )
-                    if updated:
-                        calibration = new_cal
-                        logger.info("Startup overhead ArUco auto-calibration solved (%s).", note)
-                    elif note not in ("no_aruco_cfg", "disabled", "invalid_frame", "frame_too_small"):
-                        logger.info("Startup overhead ArUco calibration kept existing (%s).", note)
+        web_monitor: WebMonitorServer | None = None
+        if not args.dry_run and bool((cfg.get("web_monitor") or {}).get("enabled", True)):
+            web_monitor = WebMonitorServer(cameras, cfg.get("web_monitor"))
+            web_monitor.start()
+        try:
+            with SafeSO101Arm(cfg["arm"], dry_run=args.dry_run) as arm:
+                arm.move_home()
+                if not args.dry_run and not args.skip_camera_check:
+                    def _refresh_startup_cal(overhead_frame: Any) -> None:
+                        nonlocal calibration
+                        new_cal, updated, note = refresh_calibration_from_frame(
+                            overhead_frame, calibration, cfg.get("aruco")
+                        )
+                        if updated:
+                            calibration = new_cal
+                            logger.info("Startup overhead ArUco auto-calibration solved (%s).", note)
+                        elif note not in ("no_aruco_cfg", "disabled", "invalid_frame", "frame_too_small"):
+                            logger.info("Startup overhead ArUco calibration kept existing (%s).", note)
 
-                check_startup_lens_covers(
-                    cfg,
-                    cameras,
+                    check_startup_lens_covers(
+                        cfg,
+                        cameras,
+                        gatekeeper=gatekeeper,
+                        on_overhead_clear=_refresh_startup_cal,
+                    )
+                arm.relax_at_home()
+                orchestrator = DrinkAssistantOrchestrator(
+                    cfg=cfg,
+                    calibration=calibration,
+                    brain=brain,
+                    cameras=cameras,
+                    arm=arm,
                     gatekeeper=gatekeeper,
-                    on_overhead_clear=_refresh_startup_cal,
+                    verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
                 )
-            arm.relax_at_home()
-            orchestrator = DrinkAssistantOrchestrator(
-                cfg=cfg,
-                calibration=calibration,
-                brain=brain,
-                cameras=cameras,
-                arm=arm,
-                gatekeeper=gatekeeper,
-                verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
-            )
-            if args.mode == "voice":
-                assert gatekeeper is not None
-                run_voice_loop(
-                    orchestrator,
-                    gatekeeper,
-                    use_stdin=args.stdin,
-                )
-            else:
-                run_cli(orchestrator)
+                if args.mode == "voice":
+                    assert gatekeeper is not None
+                    run_voice_loop(
+                        orchestrator,
+                        gatekeeper,
+                        use_stdin=args.stdin,
+                    )
+                else:
+                    run_cli(orchestrator)
+        finally:
+            if web_monitor is not None:
+                web_monitor.stop()
 
 
 if __name__ == "__main__":

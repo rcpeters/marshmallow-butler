@@ -171,6 +171,9 @@ class DualCameraRig:
             "overhead": threading.Lock(),
             "wrist": threading.Lock(),
         }
+        self._latest_frames: dict[str, tuple[np.ndarray, float]] = {}
+        self._latest_lock = threading.Lock()
+        self._robot_busy: dict[str, int] = {"overhead": 0, "wrist": 0}
         rig_ref = weakref.ref(self)
 
         def _cleanup_on_exit() -> None:
@@ -199,6 +202,24 @@ class DualCameraRig:
         for name in list(self._locks):
             with self._locks[name]:
                 self._close_handle(name)
+
+    def _record_latest(self, name: str, frame: np.ndarray) -> None:
+        with self._latest_lock:
+            self._latest_frames[name] = (frame, time.time())
+
+    def _adjust_robot_busy(self, name: str, delta: int) -> None:
+        with self._latest_lock:
+            self._robot_busy[name] = max(0, self._robot_busy.get(name, 0) + delta)
+
+    def _is_robot_busy(self, name: str) -> bool:
+        with self._latest_lock:
+            return self._robot_busy.get(name, 0) > 0
+
+    def get_latest_frame(self, name: str) -> tuple[np.ndarray | None, float]:
+        """Return `(frame_bgr, unix_ts)` for the last cached frame without locking hardware."""
+        with self._latest_lock:
+            entry = self._latest_frames.get(name)
+            return entry if entry is not None else (None, 0.0)
 
     @staticmethod
     def _spec_from_dict(name: str, cfg: dict[str, Any]) -> CameraSpec:
@@ -264,21 +285,61 @@ class DualCameraRig:
         return _read_with_blank_retry(cap, frame, timeout_s=1.5)
 
     def _capture_persistent(self, spec: CameraSpec) -> np.ndarray:
-        if not self._persistent:
-            return self._capture_spec(spec)
+        self._adjust_robot_busy(spec.name, 1)
+        try:
+            if not self._persistent:
+                frame = self._capture_spec(spec)
+                self._record_latest(spec.name, frame)
+                return frame
+            lock = self._locks.setdefault(spec.name, threading.Lock())
+            with lock:
+                cap = self._handles.get(spec.name)
+                if cap is not None and cap.isOpened():
+                    frame = self._read_warm_handle(cap, spec)
+                    if frame is not None:
+                        self._record_latest(spec.name, frame)
+                        return frame
+                    logger.warning("Warm read failed on %s camera; reopening handle.", spec.name)
+                    self._close_handle(spec.name)
+
+                cap, frame = self._open_and_warmup_handle(spec)
+                self._handles[spec.name] = cap
+                self._record_latest(spec.name, frame)
+                return frame
+        finally:
+            self._adjust_robot_busy(spec.name, -1)
+
+    def capture_preview(self, name: str, *, allow_open: bool = True) -> np.ndarray | None:
+        """Grab one non-blocking preview frame, yielding immediately to robot captures."""
+        if name not in ("overhead", "wrist"):
+            raise ValueError(f"Unknown camera name: {name!r}")
+        spec = self.overhead if name == "overhead" else self.wrist
+        if self._is_robot_busy(spec.name):
+            return self.get_latest_frame(spec.name)[0]
         lock = self._locks.setdefault(spec.name, threading.Lock())
-        with lock:
+        if not lock.acquire(blocking=False):
+            return self.get_latest_frame(spec.name)[0]
+        try:
+            if self._is_robot_busy(spec.name):
+                return self.get_latest_frame(spec.name)[0]
             cap = self._handles.get(spec.name)
             if cap is not None and cap.isOpened():
-                frame = self._read_warm_handle(cap, spec)
-                if frame is not None:
-                    return frame
-                logger.warning("Warm read failed on %s camera; reopening handle.", spec.name)
-                self._close_handle(spec.name)
-
-            cap, frame = self._open_and_warmup_handle(spec)
-            self._handles[spec.name] = cap
-            return frame
+                ok, candidate = cap.read()
+                if ok and candidate is not None:
+                    self._record_latest(spec.name, candidate)
+                    return candidate
+                return self.get_latest_frame(spec.name)[0]
+            if allow_open and self._persistent:
+                cap, frame = self._open_and_warmup_handle(spec)
+                self._handles[spec.name] = cap
+                self._record_latest(spec.name, frame)
+                return frame
+            return self.get_latest_frame(spec.name)[0]
+        except Exception as exc:
+            logger.debug("Preview capture failed on %s (%s); serving cached frame.", spec.name, exc)
+            return self.get_latest_frame(spec.name)[0]
+        finally:
+            lock.release()
 
     @classmethod
     def _capture_spec(cls, spec: CameraSpec) -> np.ndarray:
