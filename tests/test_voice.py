@@ -483,8 +483,7 @@ def test_orchestrator_skips_cup_verification_when_brain_verify_drops_false() -> 
         mode="cocoa",
     )
     assert orch2.handle_request("put a marshmallow in the cup") is True
-    assert any("all done" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
-    assert any("at least 1 marshmallow." in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
+    assert any("will there be anything else, sir or madam?" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
     assert not any("i'll pick up" in str(call.args[0]).lower() for call in mock_gk.speak.call_args_list)
     orch2.arm.relax_at_home.assert_called_once_with()
 
@@ -575,30 +574,28 @@ def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> Non
         gatekeeper=gk,
     )
 
-    # 1) Multi-marshmallow request (2 drops) -> "I successfully had 2 drops — that was at least 2 marshmallows."
+    # 1) Multi-marshmallow request (2 drops) -> finishes with butler sign-off while tracking drop counters
     brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Enjoy!", actions=[m1, m2])
     assert orch.handle_request("put 2 marshmallows in the cup") is True
     assert orch.last_request_marshmallow_drops == 2
     assert orch.marshmallow_drops_total == 2
     spoken1 = str(gk.speak.call_args.args[0]).lower()
-    assert "i successfully had 2 drops" in spoken1
-    assert "that was at least 2 marshmallows." in spoken1
+    assert spoken1 == "will there be anything else, sir or madam?"
     exec_labels_2 = [wp.label for call in arm.execute_waypoints.call_args_list for wp in call.args[0]]
     assert exec_labels_2.count("RETURN_HOME") == 1
     assert exec_labels_2[-1] == "RETURN_HOME"
 
-    # 2) Follow-up single marshmallow -> reports only this request's drop count (no cumulative "total in the cup")
+    # 2) Follow-up single marshmallow -> updates counters cleanly and finishes with butler sign-off
     gk.speak.reset_mock()
     brain.plan_task.return_value = PlanResponse(feasible=True, spoken_reply="Here you go!", actions=[m1])
     assert orch.handle_request("one more marshmallow") is True
     assert orch.last_request_marshmallow_drops == 1
     assert orch.marshmallow_drops_total == 3
     spoken2 = str(gk.speak.call_args.args[0]).lower()
-    assert "i successfully had 1 drop" in spoken2
-    assert "at least 1 marshmallow" in spoken2
+    assert spoken2 == "will there be anything else, sir or madam?"
     assert "total in the cup" not in spoken2
 
-    # 3) Partial failure: slot 1 drops, slot 2 fails post-lift hold -> matches bowl behavior (returns True & reports the 1 drop)
+    # 3) Partial failure: slot 1 drops, slot 2 fails post-lift hold -> matches bowl behavior (returns True & finishes cleanly)
     gk.speak.reset_mock()
     arm.execute_waypoints.side_effect = [
         held_grip,  # slot 1 to_pre
@@ -614,14 +611,12 @@ def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> Non
     assert orch.last_request_marshmallow_drops == 1
     assert orch.marshmallow_drops_total == 4
     assert any(
-        "i successfully had 1 drop" in str(c.args[0]).lower()
-        and "at least 1 marshmallow" in str(c.args[0]).lower()
-        and "total in the cup" not in str(c.args[0]).lower()
+        "will there be anything else, sir or madam?" in str(c.args[0]).lower()
         for c in gk.speak.call_args_list
     )
     assert not any("couldn't get a clean grip" in str(c.args[0]).lower() for c in gk.speak.call_args_list)
 
-    # 4) Non-marshmallow item does not change marshmallow drop counts
+    # 4) Non-marshmallow item does not change marshmallow drop counts and also finishes with butler sign-off
     gk.speak.reset_mock()
     arm.execute_waypoints.side_effect = None
     arm.execute_waypoints.return_value = GripResult(contact_detected=True, final_pct=18.0, peak_load=300, peak_current_ma=80.0)
@@ -629,7 +624,7 @@ def test_explicit_marshmallow_drop_count_spoken_per_request_and_session() -> Non
     assert orch.handle_request("put the block in the cup") is True
     assert orch.last_request_marshmallow_drops == 0
     assert orch.marshmallow_drops_total == 4
-    assert "marshmallow" not in str(gk.speak.call_args.args[0]).lower()
+    assert str(gk.speak.call_args.args[0]).lower() == "will there be anything else, sir or madam?"
 
 
 def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
@@ -735,7 +730,7 @@ def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
     assert not any(m == "Right away!" for m in spoken_msgs)
     assert orch.last_request_marshmallow_drops == 5
     assert orch.marshmallow_drops_total == 5
-    assert "at least 5 marshmallows." in spoken_msgs[-1].lower()
+    assert spoken_msgs[-1].lower() == "will there be anything else, sir or madam?"
 
     eight_actions = [
         PickDropAction(
@@ -850,7 +845,7 @@ def test_more_than_five_marshmallows_declined_and_capped_to_five() -> None:
     assert orch_p.last_request_marshmallow_drops == 2
     assert arm_p.move_home.call_count == 1  # Only returns home once after final #5 empty pick (never between #1..#4)
     final_msg = str(gk_p.speak.call_args.args[0]).lower()
-    assert "i successfully had 2 drops" in final_msg
+    assert final_msg == "will there be anything else, sir or madam?"
     assert "dropped five" not in final_msg
     assert "five marshmallows" not in final_msg
 
@@ -1033,8 +1028,7 @@ def test_marshmallow_backup_candidates_lazy_ik_and_three_fail_recapture(monkeypa
     assert brain4.plan_task.call_count == 2
     assert brain4.plan_task.call_args_list[1].args[1] == "put 1 marshmallow in the cup"
     final4 = str(gk4.speak.call_args.args[0]).lower()
-    assert "i successfully had 2 drops" in final4
-    assert "at least 2 marshmallows" in final4
+    assert final4 == "will there be anything else, sir or madam?"
 
 
 def test_shortfall_replan_calls_gemini_again_and_speaks_retry_message() -> None:
@@ -1125,7 +1119,7 @@ def test_shortfall_replan_calls_gemini_again_and_speaks_retry_message() -> None:
     assert gk1.generate_item_joke.call_count == 1  # No duplicate joke on second plan
     spoken1 = [str(c.args[0]).lower() for c in gk1.speak.call_args_list]
     assert "oh dear, please let me try again." in spoken1
-    assert "all done! i successfully had 3 drops — that was at least 3 marshmallows." in spoken1[-1]
+    assert spoken1[-1] == "will there be anything else, sir or madam?"
 
     # 2) Replan returns feasible=False after 2/3 drops -> still spoke retry message & finishes cleanly reporting 2 drops
     cams2 = MagicMock()
@@ -1157,7 +1151,7 @@ def test_shortfall_replan_calls_gemini_again_and_speaks_retry_message() -> None:
     assert brain2.plan_task.call_count == 2
     spoken2 = [str(c.args[0]).lower() for c in gk2.speak.call_args_list]
     assert "oh dear, please let me try again." in spoken2
-    assert "i successfully had 2 drops — that was at least 2 marshmallows." in spoken2[-1]
+    assert spoken2[-1] == "will there be anything else, sir or madam?"
 
 
 def test_call_plan_task_retries_once_on_contradictory_feasible_empty_actions() -> None:

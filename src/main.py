@@ -76,6 +76,7 @@ _MARSHMALLOW_BACKUP_COUNT = 3
 _MAX_CONSECUTIVE_PICK_FAILS = 3
 _MAX_MARSHMALLOWS_REPLY = "Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."
 _RETRY_PLAN_REPLY = "Oh dear, please let me try again."
+_COMPLETION_REPLY = "Will there be anything else, sir or madam?"
 _NO_VALID_MARSHMALLOW_PICK_REPLY = (
     "Oh my, I can't serve any marshmallows right now. Please be a dear and add some "
     "to the bowl or place a few on the mat away from any cups or bowls."
@@ -365,23 +366,6 @@ class DrinkAssistantOrchestrator:
             self.last_request_marshmallow_drops,
             self.marshmallow_drops_total,
         )
-
-    def _format_marshmallow_count_note(self) -> str:
-        """Format spoken drop-count summary for completed marshmallow drops."""
-        n = self.last_request_marshmallow_drops
-        if n <= 0:
-            return ""
-        drop_word = "drop" if n == 1 else "drops"
-        noun = "marshmallow" if n == 1 else "marshmallows"
-        return f"I successfully had {n} {drop_word} — that was at least {n} {noun}."
-
-    def _with_marshmallow_count(self, reply: str) -> str:
-        note = self._format_marshmallow_count_note()
-        if not note:
-            return reply
-        # Never repeat Gemini's pre-execution/verify reply when marshmallows were dropped,
-        # since it can falsely claim e.g. "I dropped five marshmallows" when fewer succeeded.
-        return f"All done! {note}"
 
     def _refresh_overhead_calibration(self, frame: Any) -> bool:
         """Detect ArUco markers on an uncovered overhead frame and refresh self.calibration."""
@@ -3139,14 +3123,11 @@ class DrinkAssistantOrchestrator:
 
             if not executed:
                 if self.last_request_marshmallow_drops > 0:
-                    self._speak(self._format_marshmallow_count_note())
+                    self._speak(_COMPLETION_REPLY)
                 return False
 
             if not self.verify_drops:
-                reply = (plan.spoken_reply or "").strip()
-                if not reply or reply.lower().startswith(("i'll ", "i will ", "let me ", "i'm going to ")):
-                    reply = "There you are, all done!"
-                self._speak(self._with_marshmallow_count(reply))
+                self._speak(_COMPLETION_REPLY)
                 return True
 
             try:
@@ -3157,11 +3138,11 @@ class DrinkAssistantOrchestrator:
                 raise
             except Exception as exc:
                 logger.warning("Verification check failed: %s", exc)
-                self._speak(self._with_marshmallow_count(plan.spoken_reply or "There you are, enjoy!"))
+                self._speak(_COMPLETION_REPLY)
                 return True
 
             if verify.success:
-                self._speak(self._with_marshmallow_count(verify.spoken_reply or plan.spoken_reply))
+                self._speak(_COMPLETION_REPLY)
                 return True
 
             logger.warning("Verification failed (attempt %d): %s", attempt + 1, verify.reason)
