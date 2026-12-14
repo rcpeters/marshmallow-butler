@@ -254,13 +254,18 @@ cameras:
     device: "${CAM_WRIST_DEVICE:-/dev/video2}"
     width: 640
     height: 480
-    fps: 303
+    fps: 30
     fourcc: "MJPG"
     warmup_frames: 5
+    v4l2_controls:
+      auto_exposure: 3                 # Aperture Priority (auto)
+      exposure_dynamic_framerate: 1    # Allow longer exposure in low light (stays 30fps in daylight)
+      power_line_frequency: 2          # 60 Hz indoor lighting anti-flicker
   lens_cover_check:
     enabled: true
     poll_interval_s: 2.0
     max_dark_mean: 20.0
+    max_dark_std: 6.5
     max_dark_range: 35.0
     max_flat_std: 7.5
     max_flat_range: 26.0

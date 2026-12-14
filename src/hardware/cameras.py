@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import atexit
 import logging
+import shutil
+import subprocess
 import threading
 import time
 import weakref
@@ -40,6 +42,7 @@ def detect_lens_cover(
 
     c = cfg or {}
     max_dark_mean = float(c.get("max_dark_mean", 20.0))
+    max_dark_std = float(c.get("max_dark_std", 6.5))
     max_dark_range = float(c.get("max_dark_range", 35.0))
     max_flat_std = float(c.get("max_flat_std", 7.5))
     max_flat_range = float(c.get("max_flat_range", 26.0))
@@ -61,6 +64,7 @@ def detect_lens_cover(
 
     is_dark_cap = (
         mean_luma <= max_dark_mean
+        and std_luma <= max_dark_std
         and dynamic_range <= max_dark_range
         and laplacian_var <= max_flat_lap_var
     )
@@ -102,7 +106,7 @@ def is_frame_blank_or_washed_out(frame_bgr: np.ndarray | None) -> tuple[bool, st
     std_luma = float(np.std(gray))
     p05, p95 = np.percentile(gray, [5.0, 95.0])
     dyn_range = float(p95 - p05)
-    if mean_luma < 15.0 and dyn_range < 25.0:
+    if mean_luma < 15.0 and dyn_range < 25.0 and std_luma < 6.5:
         return True, "too_dark"
     if mean_luma > 242.0 and dyn_range < 25.0:
         return True, "overexposed"
@@ -123,6 +127,37 @@ class CameraSpec:
     fourcc: str = "MJPG"
     warmup_frames: int = 5
     flush_frames: int = 4
+    v4l2_controls: tuple[tuple[str, int], ...] = ()
+
+
+def _apply_v4l2_controls(spec: CameraSpec) -> None:
+    """Apply optional V4L2 camera controls (e.g. low-light auto-exposure) via `v4l2-ctl`."""
+    if not spec.v4l2_controls or not isinstance(spec.device, str) or not spec.device.startswith("/dev/"):
+        return
+    v4l2_bin = shutil.which("v4l2-ctl")
+    if v4l2_bin is None:
+        return
+
+    ctrl_arg = ",".join(f"{name}={val}" for name, val in spec.v4l2_controls)
+    try:
+        res = subprocess.run(
+            [v4l2_bin, "-d", spec.device, f"--set-ctrl={ctrl_arg}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode != 0 and len(spec.v4l2_controls) > 1:
+            for name, val in spec.v4l2_controls:
+                subprocess.run(
+                    [v4l2_bin, "-d", spec.device, f"--set-ctrl={name}={val}"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Skipping V4L2 controls for %s (%s)", spec.name, exc)
 
 
 def _open_capture(spec: CameraSpec) -> Any:
@@ -139,6 +174,7 @@ def _open_capture(spec: CameraSpec) -> Any:
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, spec.height)
     cap.set(cv2.CAP_PROP_FPS, spec.fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    _apply_v4l2_controls(spec)
     return cap
 
 
@@ -226,6 +262,12 @@ class DualCameraRig:
         dev: str | int = cfg["device"]
         if isinstance(dev, str) and dev.isdigit():
             dev = int(dev)
+        raw_ctrls = cfg.get("v4l2_controls")
+        v4l2_controls = (
+            tuple((str(k), int(v)) for k, v in raw_ctrls.items())
+            if isinstance(raw_ctrls, dict)
+            else ()
+        )
         return CameraSpec(
             name=name,
             device=dev,
@@ -235,6 +277,7 @@ class DualCameraRig:
             fourcc=str(cfg.get("fourcc", "MJPG")),
             warmup_frames=int(cfg.get("warmup_frames", 5)),
             flush_frames=int(cfg.get("flush_frames", 4)),
+            v4l2_controls=v4l2_controls,
         )
 
     @staticmethod

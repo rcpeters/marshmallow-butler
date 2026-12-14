@@ -815,6 +815,21 @@ def test_detect_lens_cover_dark_flat_and_clear_frames() -> None:
     assert res_clear.covered is False
     assert res_clear.reason == "ok"
 
+    # 4) Dim night-time wrist scene: dark shadowed mat with a small bright marshmallow (~4% of ROI,
+    #    above the 95th percentile so dynamic_range stays <= 35) must not falsely trigger dark_cap / too_dark
+    from src.hardware.cameras import is_frame_blank_or_washed_out
+
+    low_light_scene = rng.integers(7, 13, size=(240, 320, 3), dtype=np.uint8)
+    low_light_scene[100:138, 140:178] = 60
+    res_low_light = detect_lens_cover(low_light_scene, "wrist")
+    assert res_low_light.mean_luma <= 20.0
+    assert res_low_light.dynamic_range <= 35.0
+    assert res_low_light.laplacian_var <= 15.0
+    assert res_low_light.std_luma > 6.5
+    assert res_low_light.covered is False
+    assert res_low_light.reason == "ok"
+    assert is_frame_blank_or_washed_out(low_light_scene) == (False, "ok")
+
 
 def test_check_startup_lens_covers_polls_speaks_and_skips(monkeypatch) -> None:
     from src.main import check_startup_lens_covers
@@ -3035,3 +3050,59 @@ def test_overhead_lens_check_pass_triggers_aruco_recalibration(tmp_path) -> None
     # World (0.20, 0.05) appears at shifted pixel (610, 310)
     gx, gy, _ = orch.calibration.pixel_to_base_xyz(610.0, 310.0, z_target_m=0.0)
     assert (gx, gy) == pytest.approx((0.20, 0.05), abs=0.002)
+
+
+def test_apply_v4l2_controls_from_hardware_config(monkeypatch) -> None:
+    """Wrist camera parses 30fps + low-light V4L2 controls and applies them with per-control fallback."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from src.config import load_hardware_config
+    from src.hardware.cameras import CameraSpec, DualCameraRig, _apply_v4l2_controls
+
+    cfg = load_hardware_config("config/hardware.yaml")
+    wrist_spec = DualCameraRig._spec_from_dict("wrist", cfg["cameras"]["wrist"])
+    assert wrist_spec.fps == 30
+    assert ("exposure_dynamic_framerate", 1) in wrist_spec.v4l2_controls
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        return "/usr/bin/v4l2-ctl" if name == "v4l2-ctl" else None
+
+    monkeypatch.setattr("src.hardware.cameras.shutil.which", _fake_which)
+
+    # 1) Combined call succeeds cleanly on a single subprocess invocation
+    def _fake_run_ok(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_ok)
+    _apply_v4l2_controls(wrist_spec)
+    assert len(calls) == 1
+    assert calls[0][:3] == ["/usr/bin/v4l2-ctl", "-d", str(wrist_spec.device)]
+    assert calls[0][3].startswith("--set-ctrl=")
+    assert "exposure_dynamic_framerate=1" in calls[0][3]
+
+    # 2) Combined call failing falls back to applying each control individually
+    calls.clear()
+
+    def _fake_run_fallback(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_fallback)
+    spec = CameraSpec(
+        name="wrist",
+        device="/dev/video2",
+        width=640,
+        height=480,
+        fps=30,
+        v4l2_controls=(("auto_exposure", 3), ("exposure_dynamic_framerate", 1)),
+    )
+    _apply_v4l2_controls(spec)
+    assert calls == [
+        ["/usr/bin/v4l2-ctl", "-d", "/dev/video2", "--set-ctrl=auto_exposure=3,exposure_dynamic_framerate=1"],
+        ["/usr/bin/v4l2-ctl", "-d", "/dev/video2", "--set-ctrl=auto_exposure=3"],
+        ["/usr/bin/v4l2-ctl", "-d", "/dev/video2", "--set-ctrl=exposure_dynamic_framerate=1"],
+    ]
