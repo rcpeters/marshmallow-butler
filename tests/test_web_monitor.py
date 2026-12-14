@@ -484,3 +484,35 @@ def test_web_monitor_live_plan_and_wrist_hud_overlays(tmp_path: Path) -> None:
             assert r_idle.read() == over_ov0
     finally:
         server.stop()
+
+
+def test_web_monitor_winter_holiday_mode_markup(tmp_path: Path) -> None:
+    """Dashboard HTML includes toggleable winter-holiday theme, non-blocking frame, and snow canvas."""
+    over = np.full((60, 80, 3), (40, 120, 40), dtype=np.uint8)
+    wrist = np.full((60, 80, 3), (120, 40, 40), dtype=np.uint8)
+    server = WebMonitorServer(
+        _StubCameras(over, wrist),
+        {"enabled": True, "host": "127.0.0.1", "port": 0, "debug_dir": str(tmp_path)},
+    )
+    assert server.start() is True
+    assert server.bound_port is not None
+    base = f"http://127.0.0.1:{server.bound_port}"
+
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+        for token in (
+            'id="holidayBtn"',
+            "Holiday: OFF",
+            'id="holidayFrame"',
+            'id="snowCanvas"',
+            'id="pageTitle"',
+            "so101_holiday_mode",
+            "holiday-mode",
+            "Mr. S More",
+            "pointer-events: none;",
+            "prefers-reduced-motion",
+        ):
+            assert token in html
+    finally:
+        server.stop()

@@ -383,15 +383,162 @@ _DASHBOARD_HTML = """<!doctype html>
     }
     .modal.open { display: flex; }
     .modal img { max-width: 96vw; max-height: 92vh; border-radius: 8px; }
+
+    /* Winter-holiday theme, viewport garland frame, and snow canvas */
+    body.holiday-mode {
+      --bg: #0b1613;
+      --panel: #13231d;
+      --border: #2f4a3d;
+      --accent: #f2c14e;
+      --btn: #1b3129;
+      padding: 48px 28px 40px;
+      background:
+        radial-gradient(circle at 20% 0%, rgba(242, 193, 78, 0.09), transparent 45%),
+        radial-gradient(circle at 80% 0%, rgba(168, 218, 220, 0.08), transparent 40%),
+        #0b1613;
+    }
+    @media (max-width: 640px) {
+      body.holiday-mode { padding: 42px 14px 32px; }
+    }
+    body.holiday-mode header { border-bottom-color: rgba(242, 193, 78, 0.32); }
+    body.holiday-mode h1 { color: #fff3d1; text-shadow: 0 0 12px rgba(242, 193, 78, 0.22); }
+    body.holiday-mode .card {
+      border-color: rgba(242, 193, 78, 0.35);
+      box-shadow: 0 0 0 1px rgba(242, 193, 78, 0.08), 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+    body.holiday-mode .card-head {
+      background: rgba(27, 49, 41, 0.55);
+      border-bottom-color: rgba(242, 193, 78, 0.24);
+    }
+    body.holiday-mode h2 { color: #f6e2b3; }
+    body.holiday-mode #holidayBtn {
+      background: #5b1f24;
+      border-color: #e6b85c;
+      color: #fff6e0;
+    }
+    .holiday-frame {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 40;
+      display: none;
+      overflow: hidden;
+    }
+    body.holiday-mode .holiday-frame { display: block; }
+    .holiday-border {
+      position: absolute;
+      inset: 8px;
+      border: 2px solid rgba(242, 193, 78, 0.32);
+      border-radius: 14px;
+      box-shadow:
+        inset 0 0 36px rgba(180, 225, 255, 0.12),
+        inset 0 0 10px rgba(242, 193, 78, 0.16);
+    }
+    .holiday-garland {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 44px;
+      display: block;
+    }
+    .holiday-corner {
+      position: absolute;
+      width: 56px;
+      height: 56px;
+      display: block;
+    }
+    .holiday-corner.tl { top: 4px; left: 4px; }
+    .holiday-corner.tr { top: 4px; right: 4px; transform: scaleX(-1); }
+    .holiday-corner.bl { bottom: 4px; left: 4px; transform: scaleY(-1); }
+    .holiday-corner.br { bottom: 4px; right: 4px; transform: scale(-1, -1); }
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.98; }
+      50% { opacity: 0.42; }
+    }
+    .holiday-frame .bulb { animation: twinkle 2.8s ease-in-out infinite; }
+    .holiday-frame .b2 { animation-delay: 0.7s; }
+    .holiday-frame .b3 { animation-delay: 1.4s; }
+    .holiday-frame .b4 { animation-delay: 2.1s; }
+    #snowCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 45;
+      display: none;
+    }
+    body.holiday-mode #snowCanvas { display: block; }
+    @media (prefers-reduced-motion: reduce) {
+      .holiday-frame .bulb { animation: none; opacity: 0.95; }
+    }
   </style>
 </head>
 <body>
+  <div id="holidayFrame" class="holiday-frame" aria-hidden="true">
+    <div class="holiday-border"></div>
+    <svg class="holiday-garland" viewBox="0 0 1200 44" preserveAspectRatio="none">
+      <path d="M0,10 Q150,28 300,12 T600,12 T900,12 T1200,10" fill="none" stroke="#1b4332" stroke-width="11" stroke-linecap="round"/>
+      <path d="M0,13 Q150,31 300,15 T600,15 T900,15 T1200,13" fill="none" stroke="#2d6a4f" stroke-width="5" stroke-linecap="round" stroke-dasharray="14 8"/>
+      <path d="M0,11 Q150,30 300,14 T600,14 T900,14 T1200,11" fill="none" stroke="#8c6d2f" stroke-width="1.3" opacity="0.7"/>
+      <circle cx="70" cy="21" r="4" fill="#ffd166" class="bulb b1"/>
+      <circle cx="150" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="225" cy="20" r="4" fill="#ef476f" class="bulb b2"/>
+      <circle cx="300" cy="14" r="3.5" fill="#d62828"/>
+      <circle cx="375" cy="21" r="4" fill="#a8dadc" class="bulb b3"/>
+      <circle cx="450" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="525" cy="20" r="4" fill="#52b788" class="bulb b4"/>
+      <circle cx="600" cy="14" r="3.5" fill="#d62828"/>
+      <circle cx="675" cy="21" r="4" fill="#ffd166" class="bulb b1"/>
+      <circle cx="750" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="825" cy="20" r="4" fill="#ef476f" class="bulb b2"/>
+      <circle cx="900" cy="14" r="3.5" fill="#d62828"/>
+      <circle cx="975" cy="21" r="4" fill="#a8dadc" class="bulb b3"/>
+      <circle cx="1050" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="1130" cy="20" r="4" fill="#52b788" class="bulb b4"/>
+    </svg>
+    <svg class="holiday-corner tl" viewBox="0 0 64 64">
+      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
+      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
+      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="3.5" fill="#ffd166" class="bulb b2"/>
+    </svg>
+    <svg class="holiday-corner tr" viewBox="0 0 64 64">
+      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
+      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
+      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="3.5" fill="#ffd166" class="bulb b3"/>
+    </svg>
+    <svg class="holiday-corner bl" viewBox="0 0 64 64">
+      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
+      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
+      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="3.5" fill="#a8dadc" class="bulb b4"/>
+    </svg>
+    <svg class="holiday-corner br" viewBox="0 0 64 64">
+      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
+      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
+      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="3.5" fill="#ef476f" class="bulb b1"/>
+    </svg>
+  </div>
+  <canvas id="snowCanvas" aria-hidden="true"></canvas>
   <header>
     <div>
-      <h1>SO-101 Camera &amp; Debug Monitor</h1>
+      <h1 id="pageTitle">SO-101 Camera &amp; Debug Monitor</h1>
       <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Live preview</span></div>
     </div>
     <div class="controls">
+      <button id="holidayBtn" type="button" aria-pressed="false">Holiday: OFF</button>
       <button id="overlayBtn" type="button">Overlays: ON</button>
       <button id="toggleBtn" type="button">Pause Streams</button>
       <button id="refreshDebugBtn" type="button">Refresh Debug</button>
@@ -443,6 +590,9 @@ _DASHBOARD_HTML = """<!doctype html>
     const wristImg = document.getElementById('cam-wrist');
     const snapOver = document.getElementById('snap-overhead');
     const snapWrist = document.getElementById('snap-wrist');
+    const pageTitle = document.getElementById('pageTitle');
+    const holidayBtn = document.getElementById('holidayBtn');
+    const snowCanvas = document.getElementById('snowCanvas');
     const overlayBtn = document.getElementById('overlayBtn');
     const toggleBtn = document.getElementById('toggleBtn');
     const refreshDebugBtn = document.getElementById('refreshDebugBtn');
@@ -646,6 +796,163 @@ _DASHBOARD_HTML = """<!doctype html>
     wristImg.addEventListener('error', onStreamError);
     pollHealth();
     setInterval(pollHealth, 2000);
+
+    // Winter-holiday mode: Cozy Hot-Cocoa & Pine palette + viewport frame + gentle falling snow
+    const HOLIDAY_STORAGE_KEY = 'so101_holiday_mode';
+    const DEFAULT_TITLE = 'SO-101 Camera & Debug Monitor';
+    const HOLIDAY_TITLE = 'Mr. S More \u2014 Winter Holiday Monitor';
+    const reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+    let holidayEnabled = false;
+    try {
+      holidayEnabled = localStorage.getItem(HOLIDAY_STORAGE_KEY) === '1';
+    } catch (_err) {
+      holidayEnabled = false;
+    }
+
+    let snowRafId = null;
+    let snowLastTs = 0;
+    let snowflakes = [];
+
+    function resizeSnowCanvas() {
+      if (!snowCanvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = window.innerWidth || 800;
+      const h = window.innerHeight || 600;
+      snowCanvas.width = Math.max(1, Math.floor(w * dpr));
+      snowCanvas.height = Math.max(1, Math.floor(h * dpr));
+      const ctx = snowCanvas.getContext('2d');
+      if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function initSnowflakes() {
+      const w = window.innerWidth || 800;
+      const h = window.innerHeight || 600;
+      const count = 75;
+      snowflakes = [];
+      for (let i = 0; i < count; i++) {
+        snowflakes.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          r: 1.2 + Math.random() * 3.0,
+          vy: 22 + Math.random() * 34,
+          swayAmp: 10 + Math.random() * 18,
+          swayFreq: 0.4 + Math.random() * 0.7,
+          phase: Math.random() * Math.PI * 2,
+          alpha: 0.25 + Math.random() * 0.5,
+        });
+      }
+    }
+
+    function drawSnowFrame(dtSec, animate) {
+      if (!snowCanvas) return;
+      const ctx = snowCanvas.getContext('2d');
+      if (!ctx) return;
+      const w = window.innerWidth || 800;
+      const h = window.innerHeight || 600;
+      ctx.clearRect(0, 0, w, h);
+      for (const f of snowflakes) {
+        if (animate) {
+          f.y += f.vy * dtSec;
+          f.phase += f.swayFreq * dtSec;
+          f.x += Math.sin(f.phase) * f.swayAmp * dtSec;
+          if (f.y - f.r > h) {
+            f.y = -f.r * 2;
+            f.x = Math.random() * w;
+          }
+          if (f.x < -10) f.x = w + 10;
+          if (f.x > w + 10) f.x = -10;
+        }
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(236, 245, 255, ' + f.alpha.toFixed(2) + ')';
+        ctx.fill();
+      }
+    }
+
+    function stopSnow() {
+      if (snowRafId !== null) {
+        cancelAnimationFrame(snowRafId);
+        snowRafId = null;
+      }
+      snowLastTs = 0;
+      if (snowCanvas) {
+        const ctx = snowCanvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, window.innerWidth || 800, window.innerHeight || 600);
+      }
+    }
+
+    function snowTick(ts) {
+      if (!holidayEnabled || document.hidden) {
+        snowRafId = null;
+        return;
+      }
+      const dtSec = snowLastTs ? Math.min(0.05, Math.max(0.001, (ts - snowLastTs) / 1000)) : 0.016;
+      snowLastTs = ts;
+      drawSnowFrame(dtSec, true);
+      snowRafId = requestAnimationFrame(snowTick);
+    }
+
+    function startSnow() {
+      if (!holidayEnabled || !snowCanvas) return;
+      resizeSnowCanvas();
+      if (snowflakes.length === 0) initSnowflakes();
+      if (reducedMotionQuery && reducedMotionQuery.matches) {
+        drawSnowFrame(0, false);
+        return;
+      }
+      if (snowRafId === null && !document.hidden) {
+        snowLastTs = 0;
+        snowRafId = requestAnimationFrame(snowTick);
+      }
+    }
+
+    function applyHolidayMode(enabled) {
+      holidayEnabled = Boolean(enabled);
+      document.body.classList.toggle('holiday-mode', holidayEnabled);
+      if (holidayBtn) {
+        holidayBtn.textContent = holidayEnabled ? 'Holiday: ON' : 'Holiday: OFF';
+        holidayBtn.setAttribute('aria-pressed', holidayEnabled ? 'true' : 'false');
+      }
+      if (pageTitle) {
+        pageTitle.textContent = holidayEnabled ? HOLIDAY_TITLE : DEFAULT_TITLE;
+      }
+      if (holidayEnabled) {
+        startSnow();
+      } else {
+        stopSnow();
+      }
+    }
+
+    if (holidayBtn) {
+      holidayBtn.addEventListener('click', () => {
+        const next = !holidayEnabled;
+        try {
+          localStorage.setItem(HOLIDAY_STORAGE_KEY, next ? '1' : '0');
+        } catch (_err) {
+          // Ignore storage restrictions
+        }
+        applyHolidayMode(next);
+      });
+    }
+    window.addEventListener('resize', () => {
+      if (holidayEnabled) {
+        resizeSnowCanvas();
+        if (reducedMotionQuery && reducedMotionQuery.matches) drawSnowFrame(0, false);
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!holidayEnabled) return;
+      if (document.hidden) {
+        if (snowRafId !== null) {
+          cancelAnimationFrame(snowRafId);
+          snowRafId = null;
+        }
+      } else {
+        startSnow();
+      }
+    });
+    applyHolidayMode(holidayEnabled);
   </script>
 </body>
 </html>
