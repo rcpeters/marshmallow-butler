@@ -391,19 +391,20 @@ _DASHBOARD_HTML = """<!doctype html>
       --border: #2f4a3d;
       --accent: #f2c14e;
       --btn: #1b3129;
-      padding: 48px 28px 40px;
+      padding: 50px 30px 64px;
       background:
         radial-gradient(circle at 20% 0%, rgba(242, 193, 78, 0.09), transparent 45%),
         radial-gradient(circle at 80% 0%, rgba(168, 218, 220, 0.08), transparent 40%),
         #0b1613;
     }
     @media (max-width: 640px) {
-      body.holiday-mode { padding: 42px 14px 32px; }
+      body.holiday-mode { padding: 44px 16px 52px; }
     }
-    body.holiday-mode header { border-bottom-color: rgba(242, 193, 78, 0.32); }
+    body.holiday-mode header { border-bottom-width: 2px; border-bottom-color: rgba(242, 193, 78, 0.38); }
     body.holiday-mode h1 { color: #fff3d1; text-shadow: 0 0 12px rgba(242, 193, 78, 0.22); }
     body.holiday-mode .card {
-      border-color: rgba(242, 193, 78, 0.35);
+      border-width: 2px;
+      border-color: rgba(242, 193, 78, 0.45);
       box-shadow: 0 0 0 1px rgba(242, 193, 78, 0.08), 0 8px 24px rgba(0, 0, 0, 0.35);
     }
     body.holiday-mode .card-head {
@@ -427,31 +428,39 @@ _DASHBOARD_HTML = """<!doctype html>
     body.holiday-mode .holiday-frame { display: block; }
     .holiday-border {
       position: absolute;
-      inset: 8px;
-      border: 2px solid rgba(242, 193, 78, 0.32);
-      border-radius: 14px;
+      inset: 6px;
+      border: 5px solid rgba(242, 193, 78, 0.48);
+      border-bottom-color: rgba(236, 245, 255, 0.85);
+      border-radius: 16px;
       box-shadow:
-        inset 0 0 36px rgba(180, 225, 255, 0.12),
-        inset 0 0 10px rgba(242, 193, 78, 0.16);
+        inset 0 0 42px rgba(180, 225, 255, 0.16),
+        inset 0 0 12px rgba(242, 193, 78, 0.24),
+        0 0 0 2px rgba(27, 67, 50, 0.85);
     }
     .holiday-garland {
       position: absolute;
       top: 0;
       left: 0;
       width: 100%;
-      height: 44px;
+      height: 50px;
       display: block;
     }
     .holiday-corner {
       position: absolute;
-      width: 56px;
-      height: 56px;
+      width: 68px;
+      height: 68px;
       display: block;
     }
     .holiday-corner.tl { top: 4px; left: 4px; }
     .holiday-corner.tr { top: 4px; right: 4px; transform: scaleX(-1); }
-    .holiday-corner.bl { bottom: 4px; left: 4px; transform: scaleY(-1); }
-    .holiday-corner.br { bottom: 4px; right: 4px; transform: scale(-1, -1); }
+    .holiday-snowbank {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      height: 52px;
+      display: block;
+    }
     @keyframes twinkle {
       0%, 100% { opacity: 0.98; }
       50% { opacity: 0.42; }
@@ -478,57 +487,51 @@ _DASHBOARD_HTML = """<!doctype html>
 <body>
   <div id="holidayFrame" class="holiday-frame" aria-hidden="true">
     <div class="holiday-border"></div>
-    <svg class="holiday-garland" viewBox="0 0 1200 44" preserveAspectRatio="none">
-      <path d="M0,10 Q150,28 300,12 T600,12 T900,12 T1200,10" fill="none" stroke="#1b4332" stroke-width="11" stroke-linecap="round"/>
-      <path d="M0,13 Q150,31 300,15 T600,15 T900,15 T1200,13" fill="none" stroke="#2d6a4f" stroke-width="5" stroke-linecap="round" stroke-dasharray="14 8"/>
-      <path d="M0,11 Q150,30 300,14 T600,14 T900,14 T1200,11" fill="none" stroke="#8c6d2f" stroke-width="1.3" opacity="0.7"/>
-      <circle cx="70" cy="21" r="4" fill="#ffd166" class="bulb b1"/>
-      <circle cx="150" cy="25" r="3.5" fill="#c1121f"/>
-      <circle cx="225" cy="20" r="4" fill="#ef476f" class="bulb b2"/>
-      <circle cx="300" cy="14" r="3.5" fill="#d62828"/>
-      <circle cx="375" cy="21" r="4" fill="#a8dadc" class="bulb b3"/>
-      <circle cx="450" cy="25" r="3.5" fill="#c1121f"/>
-      <circle cx="525" cy="20" r="4" fill="#52b788" class="bulb b4"/>
-      <circle cx="600" cy="14" r="3.5" fill="#d62828"/>
-      <circle cx="675" cy="21" r="4" fill="#ffd166" class="bulb b1"/>
-      <circle cx="750" cy="25" r="3.5" fill="#c1121f"/>
-      <circle cx="825" cy="20" r="4" fill="#ef476f" class="bulb b2"/>
-      <circle cx="900" cy="14" r="3.5" fill="#d62828"/>
-      <circle cx="975" cy="21" r="4" fill="#a8dadc" class="bulb b3"/>
-      <circle cx="1050" cy="25" r="3.5" fill="#c1121f"/>
-      <circle cx="1130" cy="20" r="4" fill="#52b788" class="bulb b4"/>
+    <svg class="holiday-garland" viewBox="0 0 1200 50" preserveAspectRatio="none">
+      <path d="M0,12 Q150,32 300,14 T600,14 T900,14 T1200,12" fill="none" stroke="#1b4332" stroke-width="16" stroke-linecap="round"/>
+      <path d="M0,15 Q150,35 300,17 T600,17 T900,17 T1200,15" fill="none" stroke="#2d6a4f" stroke-width="7" stroke-linecap="round" stroke-dasharray="16 8"/>
+      <path d="M0,13 Q150,34 300,16 T600,16 T900,16 T1200,13" fill="none" stroke="#8c6d2f" stroke-width="1.6" opacity="0.75"/>
+      <circle cx="70" cy="24" r="4.5" fill="#ffd166" class="bulb b1"/>
+      <circle cx="150" cy="29" r="4.5" fill="#c1121f"/>
+      <circle cx="225" cy="23" r="4.5" fill="#ef476f" class="bulb b2"/>
+      <circle cx="300" cy="16" r="4.5" fill="#d62828"/>
+      <circle cx="375" cy="24" r="4.5" fill="#a8dadc" class="bulb b3"/>
+      <circle cx="450" cy="29" r="4.5" fill="#c1121f"/>
+      <circle cx="525" cy="23" r="4.5" fill="#52b788" class="bulb b4"/>
+      <circle cx="600" cy="16" r="4.5" fill="#d62828"/>
+      <circle cx="675" cy="24" r="4.5" fill="#ffd166" class="bulb b1"/>
+      <circle cx="750" cy="29" r="4.5" fill="#c1121f"/>
+      <circle cx="825" cy="23" r="4.5" fill="#ef476f" class="bulb b2"/>
+      <circle cx="900" cy="16" r="4.5" fill="#d62828"/>
+      <circle cx="975" cy="24" r="4.5" fill="#a8dadc" class="bulb b3"/>
+      <circle cx="1050" cy="29" r="4.5" fill="#c1121f"/>
+      <circle cx="1130" cy="23" r="4.5" fill="#52b788" class="bulb b4"/>
     </svg>
     <svg class="holiday-corner tl" viewBox="0 0 64 64">
       <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
       <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
-      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
-      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
-      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
-      <circle cx="33" cy="12" r="3.5" fill="#ffd166" class="bulb b2"/>
+      <circle cx="18" cy="18" r="4" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3.5" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="4" fill="#ffd166" class="bulb b2"/>
     </svg>
     <svg class="holiday-corner tr" viewBox="0 0 64 64">
       <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
       <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
-      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
-      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
-      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
-      <circle cx="33" cy="12" r="3.5" fill="#ffd166" class="bulb b3"/>
+      <circle cx="18" cy="18" r="4" fill="#d62828"/>
+      <circle cx="25" cy="15" r="3.5" fill="#c1121f"/>
+      <circle cx="15" cy="25" r="3.5" fill="#c1121f"/>
+      <circle cx="33" cy="12" r="4" fill="#ffd166" class="bulb b3"/>
     </svg>
-    <svg class="holiday-corner bl" viewBox="0 0 64 64">
-      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
-      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
-      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
-      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
-      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
-      <circle cx="33" cy="12" r="3.5" fill="#a8dadc" class="bulb b4"/>
-    </svg>
-    <svg class="holiday-corner br" viewBox="0 0 64 64">
-      <path d="M6,50 C10,24 24,10 50,6 C34,18 20,32 6,50 Z" fill="#1b4332"/>
-      <path d="M8,36 C16,20 26,14 42,10 C28,20 18,28 8,36 Z" fill="#2d6a4f"/>
-      <circle cx="18" cy="18" r="3.5" fill="#d62828"/>
-      <circle cx="25" cy="15" r="3" fill="#c1121f"/>
-      <circle cx="15" cy="25" r="3" fill="#c1121f"/>
-      <circle cx="33" cy="12" r="3.5" fill="#ef476f" class="bulb b1"/>
+    <svg id="holidaySnowbank" class="holiday-snowbank" viewBox="0 0 1200 52" preserveAspectRatio="none">
+      <path d="M0,26 Q130,8 270,24 T560,22 T880,25 T1200,19 L1200,52 L0,52 Z" fill="#cfe3f5" opacity="0.65"/>
+      <path d="M0,34 Q180,14 360,30 T720,26 T1040,32 T1200,24 L1200,52 L0,52 Z" fill="#e8f3fc" opacity="0.85"/>
+      <path d="M0,40 Q150,25 320,37 T650,35 T960,38 T1200,31 L1200,52 L0,52 Z" fill="#f6fbff" opacity="0.95"/>
+      <circle cx="110" cy="24" r="2.2" fill="#ffffff" opacity="0.85"/>
+      <circle cx="315" cy="31" r="2.0" fill="#ffffff" opacity="0.8"/>
+      <circle cx="520" cy="27" r="2.4" fill="#ffffff" opacity="0.9"/>
+      <circle cx="770" cy="29" r="2.0" fill="#ffffff" opacity="0.8"/>
+      <circle cx="1010" cy="26" r="2.3" fill="#ffffff" opacity="0.85"/>
     </svg>
   </div>
   <canvas id="snowCanvas" aria-hidden="true"></canvas>
@@ -828,20 +831,54 @@ _DASHBOARD_HTML = """<!doctype html>
     function initSnowflakes() {
       const w = window.innerWidth || 800;
       const h = window.innerHeight || 600;
-      const count = 75;
+      const count = 55;
       snowflakes = [];
       for (let i = 0; i < count; i++) {
         snowflakes.push({
           x: Math.random() * w,
           y: Math.random() * h,
-          r: 1.2 + Math.random() * 3.0,
-          vy: 22 + Math.random() * 34,
+          r: 4.5 + Math.random() * 6.5,
+          vy: 18 + Math.random() * 28,
           swayAmp: 10 + Math.random() * 18,
           swayFreq: 0.4 + Math.random() * 0.7,
           phase: Math.random() * Math.PI * 2,
-          alpha: 0.25 + Math.random() * 0.5,
+          angle: Math.random() * Math.PI * 2,
+          spin: (Math.random() - 0.5) * 0.9,
+          alpha: 0.30 + Math.random() * 0.45,
         });
       }
+    }
+
+    function drawSnowflake(ctx, x, y, r, angle, alpha) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.lineCap = 'round';
+      ctx.lineWidth = Math.max(0.8, r * 0.13);
+      ctx.strokeStyle = 'rgba(236, 246, 255, ' + alpha.toFixed(2) + ')';
+      ctx.fillStyle = 'rgba(236, 246, 255, ' + alpha.toFixed(2) + ')';
+      const branchPos = r * 0.62;
+      const branchLen = r * 0.38;
+      ctx.beginPath();
+      for (let arm = 0; arm < 6; arm++) {
+        const theta = (arm * Math.PI) / 3;
+        const ca = Math.cos(theta);
+        const sa = Math.sin(theta);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(ca * r, sa * r);
+        const bx = ca * branchPos;
+        const by = sa * branchPos;
+        for (const side of [-0.65, 0.65]) {
+          const bt = theta + side;
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx + Math.cos(bt) * branchLen, by + Math.sin(bt) * branchLen);
+        }
+      }
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(0.7, r * 0.14), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
 
     function drawSnowFrame(dtSec, animate) {
@@ -852,21 +889,20 @@ _DASHBOARD_HTML = """<!doctype html>
       const h = window.innerHeight || 600;
       ctx.clearRect(0, 0, w, h);
       for (const f of snowflakes) {
+        const margin = f.r + 4;
         if (animate) {
           f.y += f.vy * dtSec;
           f.phase += f.swayFreq * dtSec;
+          f.angle += f.spin * dtSec;
           f.x += Math.sin(f.phase) * f.swayAmp * dtSec;
-          if (f.y - f.r > h) {
-            f.y = -f.r * 2;
+          if (f.y - margin > h) {
+            f.y = -margin;
             f.x = Math.random() * w;
           }
-          if (f.x < -10) f.x = w + 10;
-          if (f.x > w + 10) f.x = -10;
+          if (f.x < -margin) f.x = w + margin;
+          if (f.x > w + margin) f.x = -margin;
         }
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(236, 245, 255, ' + f.alpha.toFixed(2) + ')';
-        ctx.fill();
+        drawSnowflake(ctx, f.x, f.y, f.r, f.angle, f.alpha);
       }
     }
 
