@@ -109,6 +109,7 @@ class VoiceGatekeeper:
         self._mute_lock = threading.Lock()
         self._mute_depth = 0
         self._manual_mute = False
+        self._speaker_muted = False
         self._joke_idx = 0
         self.joke_bank = KidJokeBank(voice_cfg.get("jokes_csv_path", "data/kid_jokes.csv"))
         self._audio_unmute_checked = False
@@ -131,6 +132,17 @@ class VoiceGatekeeper:
             else:
                 self._mute_event.clear()
             return self._manual_mute
+
+    @property
+    def speaker_muted(self) -> bool:
+        with self._mute_lock:
+            return self._speaker_muted
+
+    def set_speaker_muted(self, muted: bool) -> bool:
+        """Enable or disable speaker audio output (transcripts still log cleanly)."""
+        with self._mute_lock:
+            self._speaker_muted = bool(muted)
+            return self._speaker_muted
 
     @contextmanager
     def suppress_listening(self) -> Iterator[None]:
@@ -264,6 +276,8 @@ class VoiceGatekeeper:
                 self.on_speak(message)
             except Exception:
                 pass
+        if self.speaker_muted:
+            return
         if not self._audio_unmute_checked:
             self._audio_unmute_checked = True
             ensure_playback_unmuted(self.playback_device)

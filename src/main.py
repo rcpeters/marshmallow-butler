@@ -3509,6 +3509,8 @@ def main() -> None:
                             on_command=_run_web_voice_command,
                             get_mic_muted=lambda: gatekeeper.manual_muted,
                             set_mic_muted=gatekeeper.set_manual_muted,
+                            get_speaker_muted=lambda: gatekeeper.speaker_muted,
+                            set_speaker_muted=gatekeeper.set_speaker_muted,
                         )
                     else:
                         def _run_web_cli_command(cmd_text: str) -> None:

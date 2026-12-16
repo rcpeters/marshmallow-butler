@@ -356,7 +356,7 @@ _DASHBOARD_HTML = """<!doctype html>
     }
     .command-input:focus { border-color: #58a6ff; }
     button:disabled, .command-input:disabled { opacity: 0.55; cursor: not-allowed; }
-    #micBtn.muted {
+    #micBtn.muted, #speakerBtn.muted {
       background: rgba(248, 81, 73, 0.2);
       border-color: #f85149;
       color: #ffb4ae;
@@ -608,6 +608,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <span class="controls" style="gap:8px;">
         <span id="cmdStatus" class="meta">Ready</span>
         <button id="micBtn" type="button" aria-pressed="false" style="display:none;">Mic: ON</button>
+        <button id="speakerBtn" type="button" aria-pressed="false" style="display:none;">Speaker: ON</button>
       </span>
     </div>
     <div class="command-body">
@@ -648,6 +649,7 @@ _DASHBOARD_HTML = """<!doctype html>
     const transcriptLog = document.getElementById('transcriptLog');
     const cmdStatus = document.getElementById('cmdStatus');
     const micBtn = document.getElementById('micBtn');
+    const speakerBtn = document.getElementById('speakerBtn');
     const commandForm = document.getElementById('commandForm');
     const commandInput = document.getElementById('commandInput');
     const sendCmdBtn = document.getElementById('sendCmdBtn');
@@ -1044,12 +1046,16 @@ _DASHBOARD_HTML = """<!doctype html>
     let cmdEnabled = true;
     let micAvailable = false;
     let micMuted = false;
+    let speakerAvailable = false;
+    let speakerMuted = false;
 
     function renderControlStatus(data) {
       cmdEnabled = Boolean(data && data.command_enabled);
       cmdBusy = Boolean(data && data.busy);
       micAvailable = Boolean(data && data.mic_available);
       micMuted = Boolean(data && data.mic_muted);
+      speakerAvailable = Boolean(data && data.speaker_available);
+      speakerMuted = Boolean(data && data.speaker_muted);
 
       const blocked = !cmdEnabled || cmdBusy;
       if (commandInput) commandInput.disabled = blocked;
@@ -1070,6 +1076,12 @@ _DASHBOARD_HTML = """<!doctype html>
         micBtn.textContent = micMuted ? 'Mic: MUTED' : 'Mic: ON';
         micBtn.setAttribute('aria-pressed', micMuted ? 'true' : 'false');
         micBtn.classList.toggle('muted', micMuted);
+      }
+      if (speakerBtn) {
+        speakerBtn.style.display = speakerAvailable ? '' : 'none';
+        speakerBtn.textContent = speakerMuted ? 'Speaker: MUTED' : 'Speaker: ON';
+        speakerBtn.setAttribute('aria-pressed', speakerMuted ? 'true' : 'false');
+        speakerBtn.classList.toggle('muted', speakerMuted);
       }
     }
 
@@ -1100,6 +1112,8 @@ _DASHBOARD_HTML = """<!doctype html>
             busy: true,
             mic_available: micAvailable,
             mic_muted: micMuted,
+            speaker_available: speakerAvailable,
+            speaker_muted: speakerMuted,
           });
           pollTranscript();
           setTimeout(pollTranscript, 300);
@@ -1145,6 +1159,32 @@ _DASHBOARD_HTML = """<!doctype html>
             busy: cmdBusy,
             mic_available: data.mic_available,
             mic_muted: data.mic_muted,
+            speaker_available: speakerAvailable,
+            speaker_muted: speakerMuted,
+          });
+        } catch (_err) {
+          // Ignore transient failures
+        }
+      });
+    }
+    if (speakerBtn) {
+      speakerBtn.addEventListener('click', async () => {
+        if (!speakerAvailable) return;
+        try {
+          const res = await fetch('/api/speaker', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ muted: !speakerMuted }),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          renderControlStatus({
+            command_enabled: cmdEnabled,
+            busy: cmdBusy,
+            mic_available: micAvailable,
+            mic_muted: micMuted,
+            speaker_available: data.speaker_available,
+            speaker_muted: data.speaker_muted,
           });
         } catch (_err) {
           // Ignore transient failures
@@ -1213,6 +1253,8 @@ class WebMonitorServer:
         self._on_command: Any = None
         self._get_mic_muted: Any = None
         self._set_mic_muted: Any = None
+        self._get_speaker_muted: Any = None
+        self._set_speaker_muted: Any = None
 
     def configure_controls(
         self,
@@ -1220,12 +1262,16 @@ class WebMonitorServer:
         on_command: Any = None,
         get_mic_muted: Any = None,
         set_mic_muted: Any = None,
+        get_speaker_muted: Any = None,
+        set_speaker_muted: Any = None,
     ) -> None:
-        """Attach runtime command-execution and manual mic-mute callbacks."""
+        """Attach runtime command-execution, manual mic-mute, and speaker-mute callbacks."""
         with self._cmd_lock:
             self._on_command = on_command
             self._get_mic_muted = get_mic_muted
             self._set_mic_muted = set_mic_muted
+            self._get_speaker_muted = get_speaker_muted
+            self._set_speaker_muted = set_speaker_muted
 
     def try_begin_command(self, text: str = "") -> bool:
         """Mark the butler busy if currently idle; returns False if another command is active."""
@@ -1243,13 +1289,15 @@ class WebMonitorServer:
             self._cmd_active_text = ""
 
     def get_control_status(self) -> dict[str, Any]:
-        """Return web command readiness, busy state, and optional voice mic-mute status."""
+        """Return web command readiness, busy state, and optional voice mic/speaker mute status."""
         with self._cmd_lock:
             on_cmd = self._on_command
             busy = self._cmd_busy
             active_text = self._cmd_active_text
             get_mic = self._get_mic_muted
             set_mic = self._set_mic_muted
+            get_spk = self._get_speaker_muted
+            set_spk = self._set_speaker_muted
         mic_available = get_mic is not None and set_mic is not None
         mic_muted = False
         if mic_available:
@@ -1257,12 +1305,21 @@ class WebMonitorServer:
                 mic_muted = bool(get_mic())
             except Exception:
                 mic_muted = False
+        speaker_available = get_spk is not None and set_spk is not None
+        speaker_muted = False
+        if speaker_available:
+            try:
+                speaker_muted = bool(get_spk())
+            except Exception:
+                speaker_muted = False
         return {
             "command_enabled": on_cmd is not None,
             "busy": busy,
             "active_command": active_text,
             "mic_available": mic_available,
             "mic_muted": mic_muted,
+            "speaker_available": speaker_available,
+            "speaker_muted": speaker_muted,
         }
 
     def submit_command(self, text: str) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -1298,6 +1355,15 @@ class WebMonitorServer:
             return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "mic_unavailable"}
         state = bool(set_mic(bool(muted)))
         return HTTPStatus.OK, {"mic_available": True, "mic_muted": state}
+
+    def set_speaker_muted(self, muted: bool) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Toggle speaker audio output mute via configured callback."""
+        with self._cmd_lock:
+            set_spk = self._set_speaker_muted
+        if set_spk is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "speaker_unavailable"}
+        state = bool(set_spk(bool(muted)))
+        return HTTPStatus.OK, {"speaker_available": True, "speaker_muted": state}
 
     def set_plan_overlay(
         self,
@@ -1574,7 +1640,7 @@ class WebMonitorServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = urlsplit(self.path).path
-                if path not in ("/api/command", "/api/mic"):
+                if path not in ("/api/command", "/api/mic", "/api/speaker"):
                     self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
                     return
                 data = self._read_json_body()
@@ -1588,7 +1654,10 @@ class WebMonitorServer:
                 if not isinstance(data.get("muted"), bool):
                     self._send_json({"error": "invalid_muted_flag"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                status, payload = monitor.set_mic_muted(bool(data["muted"]))
+                if path == "/api/mic":
+                    status, payload = monitor.set_mic_muted(bool(data["muted"]))
+                else:
+                    status, payload = monitor.set_speaker_muted(bool(data["muted"]))
                 self._send_json(payload, status=status)
 
         return _Handler

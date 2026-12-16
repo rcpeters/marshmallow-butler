@@ -43,7 +43,7 @@ docker compose run --rm --service-ports robot-tools python3 -m src.main --mode v
 ```
 
 - Use `--mode cli` for typed commands (or `--stdin` in voice mode to pipe transcripts).
-- **Live Web Monitor (`http://<robot-host>:8080`, e.g. `http://ventuno-1-rcpeters:8080`):** Opened automatically alongside `src.main` (enabled when running with `--service-ports`) showing a 3-line butler hearing/speech log, live overhead & wrist webcam feeds with toggleable plan/HUD overlays, a text command box (with quick-tap presets and a `Mic: ON / MUTED` toggle in voice mode), auto-refreshing debug images from `data/`, automatic page reload after server restarts, and a toggleable **Winter-Holiday Mode** (festive evergreen/gold frame, snowy bottom drift, and falling snowflakes). Use `--web-monitor-port` to change the port, `--no-web-monitor` to disable, or `python3 -m src.web_monitor` to run standalone.
+- **Live Web Monitor (`http://<robot-host>:8080`, e.g. `http://ventuno-1-rcpeters:8080`):** Opened automatically alongside `src.main` (enabled when running with `--service-ports`) showing a 3-line butler hearing/speech log, live overhead & wrist webcam feeds with toggleable plan/HUD overlays, a text command box (with quick-tap presets and `Mic` & `Speaker` mute toggles in voice mode), auto-refreshing debug images from `data/`, automatic page reload after server restarts, and a toggleable **Winter-Holiday Mode** (festive evergreen/gold frame, snowy bottom drift, and falling snowflakes). Use `--web-monitor-port` to change the port, `--no-web-monitor` to disable, or `python3 -m src.web_monitor` to run standalone.
 
 ---
 

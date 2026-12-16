@@ -563,11 +563,13 @@ def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypa
             'id="commandInput"',
             'id="sendCmdBtn"',
             'id="micBtn"',
+            'id="speakerBtn"',
             "1 marshmallow",
             "2 marshmallows",
             "Mr. S More, tell me a joke",
             "/api/command",
             "/api/mic",
+            "/api/speaker",
             "/api/control-status",
         ):
             assert token in html
@@ -575,8 +577,10 @@ def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypa
             st_sa = json.loads(resp.read().decode("utf-8"))
         assert st_sa["command_enabled"] is False
         assert st_sa["mic_available"] is False
+        assert st_sa["speaker_available"] is False
         assert _post_json(f"{base_sa}/api/command", {"text": "1 marshmallow"})[0] == 503
         assert _post_json(f"{base_sa}/api/mic", {"muted": True})[0] == 503
+        assert _post_json(f"{base_sa}/api/speaker", {"muted": True})[0] == 503
     finally:
         standalone.stop()
 
@@ -691,6 +695,8 @@ def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypa
             on_command=_run_web_voice,
             get_mic_muted=lambda: gk.manual_muted,
             set_mic_muted=gk.set_manual_muted,
+            get_speaker_muted=lambda: gk.speaker_muted,
+            set_speaker_muted=gk.set_speaker_muted,
         )
 
         # Manual mic mute blocks room mic calls, while webpage command still speaks CSV joke and keeps mute ON
@@ -735,5 +741,18 @@ def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypa
         st_m0, body_m0 = _post_json(f"{base}/api/mic", {"muted": False})
         assert st_m0 == 200 and body_m0 == {"mic_available": True, "mic_muted": False}
         assert gk.manual_muted is False and gk.is_muted is False
+
+        # Speaker mute suppresses TTS HTTP/aplay calls while still logging to transcript box
+        st_s1, body_s1 = _post_json(f"{base}/api/speaker", {"muted": True})
+        assert st_s1 == 200 and body_s1 == {"speaker_available": True, "speaker_muted": True}
+        assert gk.speaker_muted is True
+        fake_client.post.reset_mock()
+        gk.speak("Silent butler note")
+        assert fake_client.post.call_count == 0
+        assert ("say", "Silent butler note") in [(e["kind"], e["text"]) for e in server.get_transcript()]
+
+        st_s0, body_s0 = _post_json(f"{base}/api/speaker", {"muted": False})
+        assert st_s0 == 200 and body_s0 == {"speaker_available": True, "speaker_muted": False}
+        assert gk.speaker_muted is False
     finally:
         server.stop()
