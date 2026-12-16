@@ -2,7 +2,7 @@
 
 This guide covers all setup, inspection, and troubleshooting utilities in `scripts/`—especially how to check every joint angle safely (with torque **OFF**) and tell whether a servo needs a **software sign flip** vs. a **physical horn/servo re-mount**.
 
-> **Safety Rule:** Every command in [scripts/check_joints.py](file:///c:/Users/info/Documents/git/so101-ventuno-q/scripts/check_joints.py) disables servo torque before reading, so you can move the arm freely by hand with zero motor motion.
+> **Safety Rule:** Every command in [scripts/check_joints.py](scripts/check_joints.py) disables servo torque before reading, so you can move the arm freely by hand with zero motor motion.
 
 ---
 
@@ -29,9 +29,12 @@ Run all utilities from the repo root on your VENTUNO Q using the `robot-tools` c
 | **Printable Workspace Mat** | `docker compose run --rm robot-tools python3 scripts/generate_workspace_print.py [--rows 3 \| --preset 457x762] [--update-config]` | Generate `data/WORKSPACE_PRINT.pdf` (`--rows 2\|3`) or `data/WORKSPACE_PRINT_457x762.pdf` (`--preset 457x762`: 3×3 10"×6" sheets, 0 mm rear base clearance, 1 ArUco pair/row) |
 | **Mat Verify & Calibrate (Arm)** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --arm-calibrate` | Move/jog arm over reachable markers to align & calibrate the mat |
 | **Verify Single Marker** | `docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --verify-marker 1` | Move closed gripper tip over marker `1` to verify alignment |
-| **Gemini Pre-Grasp Test** | `docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp [--toy-mode]` | Point with `gemini-4-hydrogen` and hover 5 cm above target item |
+| **Gemini Pre-Grasp Test** | `docker compose run --rm robot-tools python3 scripts/test_gemini_point.py --move-pregrasp` | Point with `gemini-4-hydrogen` and hover 5 cm above target item |
 | **Locate Marshmallow XYZ** | `docker compose run --rm robot-tools python3 scripts/locate_marshmallow.py [--loop]` | Capture overhead frame, ask Gemini for marshmallow `(x, y, z)` (`0` arm motion, no cup needed), and save `data/locate_marshmallow_debug.png` |
-| **Voice Stack Startup & Run** | `docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts && docker compose run --rm robot-tools python3 -m src.main --mode voice` | Start local Gemma, Whisper ASR, and Kokoro (`bm_george`) and run Mr. S More (`--stdin`, `--toy-mode`, `--dry-run`) |
+| **Bowl Probe Debug** | `docker compose run --rm robot-tools python3 scripts/test_bowl_probe.py` | Dry-run / bench test in-bowl step-down probing and arm load/stall thresholds |
+| **Live Web Monitor (Standalone)** | `docker compose run --rm --service-ports robot-tools python3 -m src.web_monitor` | Serve MJPEG overhead/wrist streams, overlays, debug images, and holiday theme on `:8080` |
+| **Voice Stack Startup & Run** | `docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts && docker compose run --rm --service-ports robot-tools python3 -m src.main --mode voice` | Start local Gemma, Whisper ASR, Kokoro (`bm_george`), and Web Monitor (`:8080`); supports `--stdin`, `--dry-run`, `--no-verify`, `--no-wrist-servo`, `--grip-check-logic`, `--skip-camera-check`, `--no-premeasure`, `--web-monitor-port`, `--no-web-monitor` |
+| **Sync to Robot (Windows)** | `powershell -ExecutionPolicy Bypass -File scripts/sync_to_robot.ps1 [<paths...>]` | Compress and push local Windows edits to `arduino@ventuno-1-rcpeters:~/so101-ventuno-q` |
 
 ---
 
@@ -78,7 +81,7 @@ There are **two different kinds** of "installed backwards" on an SO-101—only o
   ```bash
   docker compose run --rm robot-tools python3 scripts/check_joints.py --check-signs
   ```
-  Follow the prompts one joint at a time. At the end it prints the exact `joint_signs:` block to paste into [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) under `kinematics:`.
+  Follow the prompts one joint at a time. At the end it prints the exact `joint_signs:` block to paste into [config/hardware.yaml](config/hardware.yaml) under `kinematics:`.
 
 ---
 
@@ -101,7 +104,7 @@ When running `--live` from the **straight upright** pose (`0°` everywhere, grip
 
 Once all 6 joints pass `check_joints.py` (`[OK]` margins + verified `joint_signs`):
 1. Run `python3 scripts/calibrate_arm.py` starting from the **straight upright flagpole pose**.
-2. Verify `kinematics` link lengths (`base_height_m`, `upper_arm_m`, `forearm_m`, `wrist_to_tip_m`) in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) match ruler measurements on your arm.
+2. Verify `kinematics` link lengths (`base_height_m`, `upper_arm_m`, `forearm_m`, `wrist_to_tip_m`) in [config/hardware.yaml](config/hardware.yaml) match ruler measurements on your arm.
 3. Run `python3 scripts/test_gemini_point.py --move-pregrasp` to confirm a clean **5 cm** hover above the target before descending to grasp.
 
 ---
@@ -114,4 +117,4 @@ Linux `/dev/ttyACM*`, `/dev/video*`, and ALSA card indices can renumber across r
 - **ALSA mic & speaker:** use card ID names (e.g. `plughw:CARD=Array,DEV=0` for reSpeaker capture and `plughw:CARD=Device,DEV=0` for the USB speaker; list with `arecord -l && aplay -l`)
 
 For gripper tuning on new objects:
-- Use `--test-grip --threshold 260 --delta 55` (or `delta=40`, `cap=250` for soft plushies) to inspect `load`, `mA`, and `lag` steps before adjusting `workspace.gripper_profiles.contact_detection` (and `toy_soft_profile`) in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml).
+- Use `--test-grip --threshold 260 --delta 55` (or `delta=40`, `cap=250` for soft plushies) to inspect `load`, `mA`, and `lag` steps before adjusting `workspace.gripper_profiles.contact_detection` (and `toy_soft_profile`) in [config/hardware.yaml](config/hardware.yaml).

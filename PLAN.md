@@ -1,7 +1,7 @@
 # SO-101 + Arduino VENTUNO Q + Gemini Robotics — Project Plan & Setup Guide
 
-> **Status:** Milestone 1 Implemented & Verified on Hardware — **Mr. S More** (Cocoa Butler + Toy Mode)  
-> **Primary Goal:** Let people ask **Mr. S More** out loud for a **marshmallow**, **sugar cube**, or (in Toy Mode) small tabletop object and have the **SO-101** pick it up, tell an item-specific joke while moving, and drop it into a **cup — with zero training**.  
+> **Status:** Milestone 1 Implemented & Verified on Hardware — **Mr. S More** (Unified Treat & Tabletop Toy Butler + Live Web Monitor)  
+> **Primary Goal:** Let people ask **Mr. S More** out loud for a **marshmallow**, **sugar cube**, or small tabletop object (mat or tall supply bowl) and have the **SO-101** pick it up, crack an instant kid-friendly joke while planning, and drop it cleanly into a **cup — with zero training**.  
 > **Hardware:** Arduino VENTUNO Q + SO-101 Follower (+ optional Leader) Arm + 2× USB Webcams + `reSpeaker XVF3800` Mic + USB Speaker  
 > **AI Stack:** **Local Edge Voice Front-End** (`docker-compose.yml` running NPU-optimized Whisper ASR `audio-analytics:1.0.5`, **Gemma 4 E2B** `llamacpp-npu-runner:0.13.2`, & Kokoro TTS `bm_george`) -> **Milestone 1 Cloud Spatial Brain** (**Gemini 4 Hydrogen**, `gemini-4-hydrogen`, + SO-101 IK) | **Milestone 2 (Optional Hybrid Upgrade):** Local LeRobot VLA on the VENTUNO Q's 40-TOPS Hexagon NPU.
 
@@ -10,21 +10,21 @@
 ## 1. Milestone 1 — Zero-Shot Sugar Cube & Marshmallow Assistant
 
 ### User Experience Flow (Local Voice Front-End + Cloud Spatial Brain)
-1. **Startup & Always-On Listening (Edge Containers):** On startup, `llamacpp-models-runner` (`gemma-4-E2B_q4_0-it`) and `kokoro-tts` (`bm_george`, `en-gb`) warm up and **Mr. S More** announces himself aloud. `Whisper ASR` (`audio-analytics-runner`, `whisper-small-quantized`) streams continuously from `plughw:CARD=Array,DEV=0`.
-2. **Deterministic Gate + Local Gemma (`llamacpp-models-runner`):**
-   - Background small talk is ignored (`reply=""`) unless the speaker addresses **Mr. S More** (or ASR variants like `"Mr. S'more"`, `"Mr. More"`) or asks for an item/mode switch.
-   - Explicit phrases (*"More marshmallow"*, *"Mr S More marshmallow"*, *"switch to toy mode"*) match via a `<1 ms` fast path; natural sentences, jokes, and conversation route to local **Gemma 4 E2B**.
-   - On dispatch, a concise confirmation (*"Right away!"*) plays via **Kokoro TTS** (`plughw:CARD=Device,DEV=0`) **in parallel** with overhead camera capture and **Gemini 4 Hydrogen** planning. *(Mic intake stays muted with re-entrant reference counting while TTS speaks and servos move.)*
-3. **Visual Reasoning & Planning (Cloud):** The **overhead webcam** captures the workspace and sends the image + request to **Gemini 4 Hydrogen** (`gemini-4-hydrogen`, via `google-genai`):
-   - Enforces mode safety (**Cocoa Mode** for edible drink treats only; **Toy Mode** via `--toy-mode` or *"switch to toy mode"* for small tabletop items) and speaks aloud if the cup or item isn't visible or is too wide/out of reach.
-   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, `cup_point`, `cup_box` (cup + handle footprint), and `cup_height_mm`. Prompts prefer items clear of the cup walls/handle (`>= ~10 cm` from the rim) and ignore items crossed out with a red `X`.
-4. **Motion, Cup Fencing, Item Joke & Tactile Grip (Edge):**
-   - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) lens-undistorted (`lens_k1`) ArUco homography** + dynamic height parallax, the VENTUNO Q plans **two-angle (`-90°` primary / `-20°` extended fallback) trajectories** for picking (plus steep `-85°..-35°` inner-cup pitch rescue when tall close-in mugs clip `wrist_flex` at `-90°` while `-20°` hits the shoulder). Both pick angles position `PRE_GRASP` directly over the target (with `-20°` `grip_pocket_inset_m` `+R` and `fixed_jaw_clearance_m` `+Y_grip` offsets), descend in pure **`-Z` Cartesian `8 mm` micro-steps**, and lift via **`+Z` Cartesian steps (`LIFT_VERTICAL`)**.
-   - **3D Cup Fencing & Alternate-Pick Fallback (`src/skills/cup_fence.py`):** Before any servo moves, every cosine-interpolated transition (`HOME -> pick -> cup -> RETURN_HOME`) and runtime wrist-servo nudge is sampled against the cup keep-out cylinder (derived from `cup_box` with `default_cup_radius_m` fallback + `cup_margin_xy_m: 12 mm`, `cup_margin_z_m: 15 mm`). `SO101Kinematics.solve_link_geometry` checks 3D `upper_arm`, `forearm`, and `gripper` (width-interpolated by `gripper_pct`) capsules plus the dorsal `wrist_camera` sphere (`along=0.045 m, up=0.035 m, r=0.032 m`), allowing mouth entry only above `cup_rim_z` during drop moves and injecting `CUP_DETOUR_*` / `HOME_DETOUR_*` overfly or pan-around waypoints if any sweep clips the fence. If an item itself sits inside the fence or out of reach, `DrinkAssistantOrchestrator` crosses it out (`X:FENCE` / `X:REACH`) on the same overhead frame, draws the ground keep-out ring on `data/last_plan_debug.png`, and re-asks Gemini for another clear treat (up to `max_alternate_picks: 2`) before failing politely.
-   - At `PRE_GRASP` (`-90°` via `wrist_servo`), local OpenCV (`src/skills/wrist_vision.py`) runs a fence-guarded closed-loop centering nudge (`prefer_bright` Cocoa seam guard ignores dark mat borders) followed by a closed-jaw pocket check (`check_pocket_occupied`) at `LIFT_CLEAR`, retrying once from overhead if the jaws closed empty.
-   - While the arm moves, a background thread generates and speaks a kid-friendly **item-specific joke** (e.g., a fox joke when grabbing a toy fox, a marshmallow joke for marshmallows).
-   - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and soft items/marshmallows (`toy_soft_profile` in both Cocoa and Toy modes) use STS3215 load/current/stall tactile contact sensing.
-5. **Verification & Spoken Wrap-Up:** An optional post-drop camera check (`brain.verify_drops: true`, skipped when `brain.verify_drops: false` or `--no-verify`) lets Gemini 4 Hydrogen confirm success, and Kokoro TTS delivers the final wrap-up.
+1. **Startup, Lens Check & Always-On Listening (Edge Containers):** On startup, `llamacpp-models-runner` (`gemma-4-E2B_q4_0-it`), `kokoro-tts` (`bm_george`, `en-gb`), and `WebMonitorServer` (`:8080`) start cleanly, overhead/wrist lens-cover checks verify clear lenses (with `max_dark_std: 6.5` + wrist V4L2 `exposure_dynamic_framerate: 1` low-light auto-exposure, plus automatic overhead ArUco homography refresh via `aruco.auto_recalibrate: true`), and `startup_premeasure: true` overlaps Whisper ASR initialization (`audio-analytics-runner`, `whisper-small-quantized` on `plughw:CARD=Array,DEV=0`) with silent cup/bowl side measurement before **Mr. S More** greets the room.
+2. **Deterministic Gate + Local Gemma + CSV Jokes:**
+   - Background small talk is ignored (`reply=""`) unless the speaker addresses **Mr. S More** (or ASR variants like `"Mr. S'more"`, `"Mr. S'mores"`, `"Mr. More"`) or asks for an item.
+   - Explicit marshmallow phrases (*"More marshmallow"*, *"Mr S More marshmallow"*) match via a `<1 ms` fast path; direct voice joke requests (*"Mr. S More, tell me a joke"*) serve instantaneously from `data/kid_jokes.csv`; natural sentences, greetings, and Q&A route to local **Gemma 4 E2B**.
+   - On dispatch, a concise confirmation (*"Right away!"*) followed immediately by a kid-friendly item joke from `data/kid_jokes.csv` plays via **Kokoro TTS** (`plughw:CARD=Device,DEV=0`) **concurrently** while `plan_task` runs. *(Mic intake stays muted with re-entrant reference counting while TTS speaks and servos move.)*
+3. **Visual Reasoning & Planning (Cloud):** The **overhead webcam** captures the workspace (checking `detect_lens_cover` and refreshing ArUco homography via `refresh_calibration_from_frame`) and sends the image + request to **Gemini 4 Hydrogen** (`gemini-4-hydrogen`, via `google-genai`):
+   - Plans unified tabletop picks across treats (`marshmallow`, `sugar_cube`) and small desk objects (`rigid_object`), preferring loose mat treats first and using a visible supply bowl (`bowl_box`, `bowl_rim_height_mm`, `item_center_z_mm`) when requested or when mat treats are absent. Speaks aloud if the cup or item isn't visible or is too wide/out of reach.
+   - Returns structured JSON (`PlanResponse`): `item_type` (`sugar_cube`, `marshmallow`, `rigid_object`), `pick_point`, `pick_box`, `grasp_p1`/`grasp_p2`, `estimated_height_mm`, `cup_point`, `cup_box` (cup + handle footprint), and `cup_height_mm` (plus bowl fields when present). Prompts prefer items clear of cup/bowl walls (`>= ~10 cm` from rim) and ignore items crossed out with a red `X`.
+4. **Motion, 3D Cup/Bowl Fencing, Wrist Vision & Tactile Grip (Edge):**
+   - Using **6-marker (`ID 1–6`, `4+` occlusion-tolerant) lens-undistorted (`lens_k1`) ArUco homography** + dynamic height parallax, the VENTUNO Q solves **two-angle (`-90°` primary / `-20°` outer fallback) trajectories** for mat picking (keeping reachable `-90°` and `-20°` picks together in Tier 0 during candidate sorting, plus steep `-85°..-55°` rescue for bowls and `-85°..-35°` rescue for tall close-in mugs). Both `-90°` and `-20°` mat picks apply `fixed_jaw_clearance_m` (`+Y_grip`), outer `-20°` picks add `grip_pocket_inset_m` (`+R`) + `pick_z_offset_m` (`+8 mm`), non-marshmallows (`rigid_object`, `sugar_cube`) add `item_pick_radial_offset_m` (`+3 mm` `+R`), and all picks descend/lift along pure **`±Z` `10 mm` (`z_step_m: 0.010`) continuous S-curve Cartesian steps**.
+   - **3D Cup & Bowl Fencing (`src/skills/cup_fence.py`):** Before any servo moves, every cosine-interpolated transition (`HOME -> pick -> cup`, direct drop-to-next-pick sweeps, final `RETURN_HOME`, and runtime wrist-servo nudges) is sampled against both the cup cylinder (`cup_margin_xy_m: 12 mm`, `cup_margin_z_m: 15 mm`) and any visible supply bowl (solid keep-out obstacle on mat picks; tight `bowl_margin_xy_m: 2 mm` / `wall_thickness_m: 4 mm` hollow-mouth rim fence on bowl picks). `SO101Kinematics.solve_link_geometry` checks `upper_arm`, `forearm`, and `gripper` capsules plus the dorsal `wrist_camera` sphere (`along=0.045 m, up=0.035 m, r=0.032 m`), injecting `CUP_DETOUR_*` / `HOME_DETOUR_*` detours or crossing out fenced/unreachable items (`X:FENCE` / `X:REACH`, `data/last_plan_debug.png`) to re-query Gemini (up to `max_alternate_picks: 2`).
+   - At `PRE_GRASP`, **marshmallows** (`nudge_item_types: ["marshmallow"]`) run up to 2 fence-guarded bright-mode wrist-camera centering nudges (both `-90°` and `-20°` via `pitched_20.enabled: true`), followed at `LIFT_CLEAR` (or clear-mat `POCKET_CHECK` for bowl picks) by `wrist_only` closed-jaw pocket verification (`recheck_after_lift: false`). **Non-marshmallows** skip wrist centering and closed-pocket aborts (`non_marshmallow_grip_check_logic: "none"`).
+   - **One-Time Side Measurement (`CUP_INSPECT` / `BOWL_INSPECT`):** When a cup or bowl is uncached (or moved `> 4.5 cm` / visually swapped), silent wrist-camera side measurement caches exact `cup_height_mm`/`cup_diameter_mm` and `bowl_rim_height_mm`/`bowl_diameter_mm` (pipelining `measure_cup` behind Action 1 when possible).
+   - **Gripper Control:** Hard items (`rigid_object`, `sugar_cube`) and soft items/marshmallows (`toy_soft_profile`) use STS3215 load/current/stall tactile contact sensing during `GRASP`.
+5. **Verification, Web Monitor & Spoken Wrap-Up:** Post-drop overhead verification defaults off (`brain.verify_drops: false`; enable in YAML or omit `--no-verify`), multi-pick batches reuse misses/backups with `max_consecutive_fails: 3` overhead recapture + one-time shortfall replanning, and completed requests sign off with *"Will there be anything else, sir or madam?"*. All camera feeds, live plan/HUD overlays, 3-line transcript logs, and `data/` debug images stream to the `:8080` Web Monitor (with auto-reload on restarts and toggleable Winter-Holiday mode).
 
 ### Physical & Workspace Design Tips (Important for Sugar Cubes & Marshmallows!)
 - **Workspace Reach Sweet Spot:** Keep the sugar cubes, marshmallows, and cup zone within a **15–28 cm radius** directly in front of the SO-101 Follower base (SO-101 max reach is ~500 mm; staying well inside ~300 mm keeps 6-DOF IK smooth and well within joint/torque limits).
@@ -81,11 +81,13 @@ flowchart TB
 
         subgraph CTRL["robot-controller / robot-tools (Python 3.12 ARM64)"]
             MIC["AlsaMicCapture\n(arecord 16kHz S16_LE)"]
-            GATE["VoiceGatekeeper\n(Small-Talk Filter, Fast Path,\nItem Jokes & Re-Entrant Mute)"]
-            ORCH["DrinkAssistantOrchestrator\n(Parallel Pre-Speak + Plan,\nConcurrent Joke Thread)"]
-            IK["Calibration & IK Planner\n(ArUco Homography + Parallax,\nWrist Roll, Far-Pick Clearances)"]
-            ARM["SafeSO101Arm + FeetechBus\n(Joint Clamps + STS3215\nLoad/Stall Contact Detection)"]
-            CAM["DualCameraRig\n(OpenCV V4L2 MJPG)"]
+            GATE["VoiceGatekeeper\n(Small-Talk Filter, Fast Path,\nCSV Jokes & Re-Entrant Mute)"]
+            JOKES["data/kid_jokes.csv\n(Instant Kid Joke Bank)"]
+            ORCH["DrinkAssistantOrchestrator\n(Pre-Measure, Concurrent Joke,\nFenced Pick/Drop & Recovery)"]
+            IK["Calibration & IK Planner\n(Auto ArUco Homography, Parallax,\nBowl/Cup Fences & -90/-20 Offsets)"]
+            ARM["SafeSO101Arm + FeetechBus\n(Joint Clamps + STS3215\nLoad/Stall Contact & Idle Torque Off)"]
+            CAM["DualCameraRig\n(OpenCV V4L2 MJPG + Low-Light Ctrl)"]
+            WEB["WebMonitorServer :8080\n(MJPEG Streams, Overlays,\n3-Line Log & Holiday Mode)"]
         end
     end
 
@@ -101,10 +103,15 @@ flowchart TB
     MIC --> ASR
     ASR -- "transcript.text.done" --> GATE
     GATE -- "small talk ignored" --> SILENT["Silent (0 ms LLM)"]
-    GATE -- "chat / jokes" --> GEMMA --> TTS
+    GATE -- "chat / Q&A" --> GEMMA --> TTS
+    JOKES --> GATE
+    JOKES --> ORCH
+    GATE -- "direct joke" --> TTS
     GATE -- "fast path or Gemma dispatch" --> ORCH
     ORCH -- "pre-speak + item joke" --> TTS --> SPK --> USER
     CAM1 & CAM2 --> CAM --> ORCH
+    CAM --> WEB
+    ORCH -- "plan/HUD + transcripts" --> WEB
     ORCH <-- "google-genai HTTPS" --> H4
     ORCH --> IK --> ARM
     ARM <-- "1 Mbps STS3215 bus" --> FOLLOWER
@@ -248,12 +255,13 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
    - Run Arduino App Lab's voice assistant once on a fresh board if the base images/models aren't pulled yet, then launch with:
      ```bash
      docker compose up -d llamacpp-models-runner audio-analytics-runner kokoro-tts
-     docker compose run --rm robot-tools python3 -m src.main --mode voice
+     docker compose run --rm --service-ports robot-tools python3 -m src.main --mode voice
      ```
-   - **Mr. S More Gatekeeping & Anti-Loop Muting:** `should_evaluate_transcript` + local Gemma ignore room small talk unless addressed as **Mr. S More** or requesting an item/mode switch; `fast_match_transcript` bypasses Gemma for common triggers; `suppress_listening()` uses re-entrant depth tracking so mic intake stays muted during speech and servo motion.
+   - **Mr. S More Gatekeeping, CSV Jokes & Anti-Loop Muting:** `should_evaluate_transcript` + local Gemma ignore room small talk unless addressed as **Mr. S More** or requesting an item; `fast_match_transcript` bypasses Gemma for common marshmallow phrases; `KidJokeBank` serves direct and concurrent item jokes from `data/kid_jokes.csv`; `suppress_listening()` uses re-entrant depth tracking so mic intake stays muted during speech and servo motion.
+   - **Live Web Monitor (`:8080`):** Started automatically alongside `src.main` (`src/web_monitor.py`) with live Overhead/Wrist MJPEG streams, toggleable plan/HUD overlays, 3-line `Butler Hearing & Speech` log, auto-refreshing `data/` debug images, server-restart auto-reload, and toggleable Winter-Holiday mode.
 3. **Structured Gemini 4 Hydrogen (`gemini-4-hydrogen`) On-Demand Spatial Plan Contract (Called Only on Dispatch):**
-   - **Call 1 (Plan & Locate):** Capture one stationary overhead frame (downscaled `max_width=800` JPEG for Gemini; full `1280×720` kept for calibration/debug) + `request_text` while confirmation TTS (*"Right away!"*) runs concurrently.
-   - Set `thinking_level` to `"low"`, `media_resolution` to `"medium"` (and `"low"` / `max_width=640` for verification), disable unused `automatic_function_calling`, and use structured JSON output (`PlanResponse`):
+   - **Call 1 (Plan & Locate):** Capture one stationary overhead frame (downscaled `max_width=800` JPEG for Gemini; full `1280×720` kept for calibration/debug) + `request_text` while confirmation TTS (*"Right away!"*) + concurrent CSV item joke play.
+   - Set `thinking_level` to `"low"`, `media_resolution` to `"medium"` (and `"low"` / `max_width=640` for measurement/verification), disable unused `automatic_function_calling`, and use structured JSON output (`PlanResponse`):
      ```json
      {
        "feasible": true,
@@ -273,10 +281,10 @@ With **2× USB webcams + SO-101 Follower (+ optional Leader) + USB Mic & Speaker
        ]
      }
      ```
-     *(Every action passes 3D link + wrist-camera cup-fence validation before servo motion; fenced/unreachable picks trigger up to 2 red-`X` alternate re-queries on the same overhead frame, and if no clear treat fits, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
-4. **Cup-Safe Pick-and-Drop Sequence (per action, with concurrent item joke):**
-   - Optional `CUP_DETOUR_*` -> `PRE_GRASP` (fence-guarded `-90°` wrist centering or calibrated `-20°` pocket/fixed-jaw offset) -> Cartesian `-Z` `DESCEND_TO_ITEM` -> `GRASP` (STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and marshmallows/plushies via `toy_soft_profile` in both Cocoa and Toy modes) -> Cartesian `+Z` `LIFT_VERTICAL` -> `LIFT_CLEAR` (plus `check_pocket_occupied` retry if empty) -> optional `CUP_DETOUR_*` -> `TRANSIT_OVER_CUP` (`-90°`, `-20°`, or steep `-85°..-35°` inner-cup rescue) -> `DESCEND_TO_CUP_DROP` (`+14 mm` above rim) -> `RELEASE_IN_CUP` -> `RETRACT_ABOVE_CUP` -> optional `HOME_DETOUR_*` -> `RETURN_HOME`.
-5. **Visual Verification & Spoken Wrap-Up:** Optionally capture a fresh overhead frame and ask Gemini 4 Hydrogen whether the item landed in the cup (disabled via `brain.verify_drops: false` in `config/hardware.yaml` or `--no-verify` for faster consecutive servings), then speak the final result via Kokoro TTS.
+     *(Every action passes 3D link + wrist-camera cup/bowl-fence validation before servo motion; fenced/unreachable picks trigger up to 2 red-`X` alternate re-queries on the same overhead frame, and if no clear treat fits, Mr. S More speaks the reason aloud via Kokoro TTS and keeps listening.)*
+4. **Cup-Safe Pick-and-Drop Sequence (per action, with concurrent CSV joke):**
+   - Optional `CUP_DETOUR_*` / `BOWL_DETOUR_*` -> `PRE_GRASP` (fence-guarded bright-mode wrist centering for marshmallows; overhead + fixed-jaw/`+3 mm` `+R` offset for non-marshmallows) -> continuous `10 mm` Cartesian `-Z` `DESCEND_STEP_* -> DESCEND_TO_ITEM` -> `GRASP` (STS3215 load/stall tactile stop for `rigid_object`, `sugar_cube`, and marshmallows via `toy_soft_profile`) -> `10 mm` Cartesian `+Z` `LIFT_VERTICAL` -> `LIFT_CLEAR` (plus clear-mat `POCKET_CHECK` / `wrist_only` check for marshmallows; skipped for non-marshmallows) -> optional `CUP_DETOUR_*` -> `TRANSIT_OVER_CUP` (`-90°`, `-20°`, or steep `-85°..-35°` inner-cup rescue) -> `DESCEND_TO_CUP_DROP` (`+14 mm` above rim) -> `RELEASE_IN_CUP` -> `RETRACT_ABOVE_CUP` -> direct fence-checked sweep to next pick, or `RETURN_HOME` once all picks finish.
+5. **Visual Verification & Spoken Wrap-Up:** Post-drop Gemini verification defaults off (`brain.verify_drops: false`), and completed requests finish via Kokoro TTS with *"Will there be anything else, sir or madam?"*.
 
 ---
 
@@ -302,12 +310,15 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 ```text
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
-├── PICKUPOVERVIEW.md         # Brief 5-stage walkthrough of a marshmallow pick-and-drop
+├── PICKUPOVERVIEW.md         # End-to-end walkthrough of mat & tall supply-bowl pick-and-drop
 ├── CALIBRATION.md            # Step-by-step zero-to-production arm, mat & wrist calibration guide
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
+├── SPEEDUP_TASK.md           # Latency benchmark & ranked speedup tracker (transcript -> first grasp)
 ├── UTILITIES.md              # Servo, PID, XYZ jog, gripper, camera & audio diagnostics guide
 ├── TODO.md                   # Deferred enhancements & completed hardware follow-ups
+├── arduinoBrick/
+│   └── mr-smores-ventuno-backend/ # Optional Arduino App Lab LLM backend config (`arduino:llm` on :9999)
 ├── docker-compose.yml        # Local voice NPU containers + robot-controller + robot-tools
 ├── Dockerfile                # Lean ARM64 Python 3.12 image + BuildKit pip cache
 ├── requirements.txt          # Python runtime & test dependencies
@@ -316,45 +327,51 @@ so101-ventuno-q/
 ├── .env.example              # GEMINI_API_KEY, by-id ports, ALSA CARD= & voice URL template
 ├── .gitignore
 ├── config/
-│   ├── hardware.yaml         # Serial ports, camera paths, ALSA/voice, gripper, dual wrist_servo & IK profiles
+│   ├── hardware.yaml         # Serial ports, camera/V4L2 paths, ALSA/voice, gripper, dual wrist_servo & IK profiles
 │   ├── arm_calibration.yaml  # Saved SO-101 Follower joint midpoints & tick bounds (generated)
 │   └── calibration.yaml      # Saved ArUco homography & camera height (generated)
 ├── data/
-│   └── WORKSPACE_PRINT.pdf   # Printable 9-sheet 8.5x11 mat (90/90-20/20 green zones + #462020 margins, 1:1 foot, 10cm ticks & 6 markers)
+│   ├── WORKSPACE_PRINT.pdf   # Printable 9-sheet 8.5x11 mat (90/90-20/20 green zones + #462020 margins, 1:1 foot, 10cm ticks & 6 markers)
+│   ├── WORKSPACE_PRINT_457x762.pdf # Compact 457x762mm (3x3 10"x6") mat preset with 0mm rear base clearance
+│   └── kid_jokes.csv         # Categorized kid-friendly joke bank used for instant butler & item jokes
 ├── src/
 │   ├── config.py             # Hardware YAML loader + comment-preserving YAML numeric updater
+│   ├── web_monitor.py        # Non-interfering HTTP dashboard (:8080 streams, overlays, 3-line log, holiday mode)
 │   ├── voice/
 │   │   ├── audio_pipeline.py # ALSA capture (`arecord`) & Whisper WebSocket client
-│   │   ├── prompts.py        # Mr. S More prompts, small-talk guard, fast-path & joke helpers
+│   │   ├── prompts.py        # Mr. S More prompts, small-talk guard, fast-path & KidJokeBank helpers
 │   │   └── gatekeeper.py     # Gemma NPU client, Kokoro TTS + ALSA unmute guard & re-entrant mic mute lock
 │   ├── hardware/
 │   │   ├── feetech_bus.py    # Pure-Python Feetech STS3215 serial bus driver (load/current/torque + EEPROM PID)
-│   │   ├── arm.py            # Safety-clamped SO-101 controller + close_gripper_until_contact()
-│   │   └── cameras.py        # Dual USB webcam MJPEG reader + resized JPEG encoder (overhead + wrist)
+│   │   ├── arm.py            # Safety-clamped SO-101 controller + close_gripper_until_contact() + idle torque relax
+│   │   └── cameras.py        # Dual USB webcam MJPEG reader, preview cache, V4L2 low-light ctrls & lens-cover guard
 │   ├── brain/
-│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (Cocoa/Toy planning, cup_height_mm & verify)
+│   │   └── gemini_hydrogen.py # Gemini 4 Hydrogen client (plan_task, measure_cup, measure_bowl & verify_drop)
 │   ├── skills/
-│   │   ├── calibration.py    # 6-marker ArUco homography (4+ fit, lens_k1 undistort), dynamic parallax & pixel back-projection
-│   │   ├── cup_fence.py      # 3D multi-link + wrist-camera cup cylinder SDF validation & automatic detour synthesis
+│   │   ├── calibration.py    # 6-marker ArUco homography (4+ fit, auto-recalibrate, lens_k1 undistort) & parallax
+│   │   ├── cup_fence.py      # 3D multi-link + wrist-camera cup & bowl SDF validation + automatic detour synthesis
 │   │   ├── ik_controller.py  # SO-101 IK/FK (+ solve_link_geometry), radial sag/reach comp, Cartesian Z steps & cup-safe plans
-│   │   ├── pick_planner.py   # Action target resolution, -20 deg pocket/jaw offsets, ground fence overlays & red-X replan masks
-│   │   └── wrist_vision.py   # Dual-angle wrist_servo centering (Cocoa bright-treat seam guard) & pocket verification
-│   └── main.py               # Orchestrator bridging Mr. S More -> Gemini 4 Hydrogen -> Wrist Vision -> SO-101
+│   │   ├── pick_planner.py   # Action target resolution, -90/-20 fixed-jaw & radial offsets, fence overlays & red-X masks
+│   │   └── wrist_vision.py   # Dual-angle wrist_servo centering (marshmallow bright-treat guard) & pocket verification
+│   └── main.py               # Orchestrator bridging Mr. S More -> Gemini 4 Hydrogen -> Wrist Vision -> SO-101 & Web Monitor
 ├── scripts/
 │   ├── find_port.py          # Interactive USB serial port finder
 │   ├── setup_motors.py       # Assign STS3215 motor IDs (1..6) & 1 Mbps baudrate
 │   ├── calibrate_arm.py      # Interactive SO-101 Follower midpoint & range calibration
 │   ├── calibrate_mat.py      # Interactive 6-marker ArUco & dual-pitch wrist-servo calibration helper
-│   ├── generate_workspace_print.py # Generate 6/9-sheet WORKSPACE_PRINT.pdf (90/90-20/20 green zones + #462020 margins, ticks & 6 markers)
+│   ├── generate_workspace_print.py # Generate WORKSPACE_PRINT.pdf (`--rows 2|3`) or `--preset 457x762` compact mat
 │   ├── check_joints.py       # Torque-off audit, --pid EEPROM tuner, --live, --capture-home, --calibrate-gripper, --test-grip, --xyz
 │   ├── measure_base_height.py # Torque-OFF sample -> home -> under-torque 1mm Z trim for base_height_m
-│   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates marshmallow (no arm motion)
-│   └── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
+│   ├── locate_marshmallow.py  # Print base-frame (x, y, z) where Gemini locates item (no arm motion)
+│   ├── test_bowl_probe.py    # Dry-run / bench tester for in-bowl step-down probing thresholds
+│   ├── test_gemini_point.py  # Smoke-test Gemini pointing & overlay points on webcam frame
+│   └── sync_to_robot.ps1     # Windows -> VENTUNO Q single-transfer SSH/tar file sync helper
 └── tests/
-    ├── test_calibration_ik.py # ArUco calibration, parallax math, IK/FK, cup fencing/detours, alternate pick & PDF mat tests
+    ├── test_calibration_ik.py # ArUco calibration, auto-recalibrate, parallax, IK/FK, cup/bowl fencing & mat PDF tests
     ├── test_hardware.py       # Feetech servo, EEPROM PID parser/writer, gripper, tactile profile & YAML tests
-    ├── test_voice.py          # Mr. S More gating, Whisper/Kokoro protocols & mute tests
-    └── test_wrist_vision.py   # Dual-pitch wrist servo, Cocoa seam guard & pocket verification tests
+    ├── test_voice.py          # Mr. S More gating, KidJokeBank, Whisper/Kokoro protocols, Tier 0 sort & mute tests
+    ├── test_web_monitor.py    # WebMonitorServer MJPEG routes, debug polling, 3-line transcript, overlays & holiday mode tests
+    └── test_wrist_vision.py   # Dual-pitch wrist servo, low-light lens check, V4L2 ctrls, bowl & pocket verification tests
 ```
 
 ---

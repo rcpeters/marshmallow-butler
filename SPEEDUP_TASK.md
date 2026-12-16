@@ -58,3 +58,10 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 ## Expected Impact Summary
 - **With `#1 + #2 + #4 + #5` (always-live planning, moved cup):** `17.7 s -> ~7–9 s` (warm cup: `~5–6 s`) from transcript to `GRASP_MARSHMALLOW`.
 - **With `#3` (stationary tabletop pre-plan cache hit):** `17.7 s -> ~1.5–2.5 s` from transcript to `GRASP_MARSHMALLOW`.
+
+---
+
+## Additional Non-Gemini Latency Wins (Done)
+- [x] **Local CSV joke bank (`data/kid_jokes.csv`):** Instant category-matched direct jokes (zero Gemma latency) and immediate concurrent item jokes played right after `"Right away!"` while `plan_task` runs.
+- [x] **Startup ASR + cup/bowl pre-measure overlap (`workspace.startup_premeasure: true`):** Caches stationary cup and bowl dimensions silently in parallel with Whisper ASR initialization before voice listening starts.
+- [x] **Low-light wrist capture retry fix (`is_frame_blank_or_washed_out` `std_luma < 6.5`):** Eliminates unnecessary 1.5 s blank-frame retry stalls on dim shadowed wrist frames (paired with V4L2 `exposure_dynamic_framerate: 1`).

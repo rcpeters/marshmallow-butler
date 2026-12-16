@@ -10,7 +10,7 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   ```bash
   docker compose run --rm robot-tools python3 scripts/find_port.py
   ```
-  Confirm `arm.port` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) matches (default `/dev/so101_follower` via `SO101_FOLLOWER_PORT`).
+  Confirm `arm.port` in [config/hardware.yaml](config/hardware.yaml) matches (default `/dev/so101_follower` via `SO101_FOLLOWER_PORT`).
 - [ ] **0.2 Program motor IDs `1–6` *(only needed on brand-new/unconfigured servos)***
   ```bash
   docker compose run --rm robot-tools python3 scripts/setup_motors.py --port /dev/ttyACM0
@@ -28,8 +28,10 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
 - [ ] **1.1 Generate the mat PDF and sync ArUco marker coordinates (`1–6`) to config**
   ```bash
   docker compose run --rm --no-deps robot-tools python3 scripts/generate_workspace_print.py --rows 3 --update-config
+  # Or for the compact 457x762 mm workspace mat (0 mm rear base clearance):
+  docker compose run --rm --no-deps robot-tools python3 scripts/generate_workspace_print.py --preset 457x762 --update-config
   ```
-  This creates `data/WORKSPACE_PRINT.pdf` (`3x3 = 9` Landscape 8.5×11 sheets) with ArUco IDs `1–6` and labeled `10 cm × 30°` polar ticks.
+  This creates `data/WORKSPACE_PRINT.pdf` (`3x3 = 9` Landscape 8.5×11 sheets) or `data/WORKSPACE_PRINT_457x762.pdf` (`3x3` 10"×6" sheets) with ArUco IDs `1–6` and labeled `10 cm × 30°` polar ticks.
 - [ ] **1.2 Print at `100%` (Actual Size — no "Fit to Page") and tape seams**
   - Verify the **`10.0 cm SCALE CHECK`** ruler on sheet `R3C2` measures **exact `10.0 cm`**.
   - Tape outside the `90` / `90/20` / `20` reach zones (over the `#462020` out-of-bounds margins) with matte tape so overhead/wrist cameras don't see glare.
@@ -37,7 +39,7 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   - Align the robot base onto the **1:1 CAD foot outline** with the **Motor 1 (`shoulder_pan`) horn** centered on `(0, 0)` and pointing `+X` along the `0deg` ray.
 - [ ] **1.4 Measure overhead camera lens position `(X, Y, Z)` in base frame**
   - Measure where the overhead camera **lens** sits in 3D space relative to Motor 1 horn `(0, 0, 0)` on the mat (`+X` forward, `+Y` left, `+Z` up — tilt/pointing angle does *not* change this).
-  - Set `aruco.camera_position_m` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml#L187).
+  - Set `aruco.camera_position_m` in [config/hardware.yaml](config/hardware.yaml) (for example `[0.03, 0.0, 0.57]`). Note that `aruco.auto_recalibrate: true` automatically re-solves the homography whenever an overhead lens-cover check passes.
 
 ---
 
@@ -59,12 +61,12 @@ Follow these steps in order from a blank/uncalibrated setup using the **6-marker
   ```bash
   docker compose run --rm robot-tools python3 scripts/check_joints.py --check-signs
   ```
-  Update `kinematics.joint_signs` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) if any direction flipped.
+  Update `kinematics.joint_signs` in [config/hardware.yaml](config/hardware.yaml) if any direction flipped.
 - [ ] **2.4 Capture folded resting home pose**
   ```bash
   docker compose run --rm robot-tools python3 scripts/check_joints.py --capture-home
   ```
-  Fold the arm clear of the overhead camera view (back-left) and confirm updating `arm.home_pose_deg`.
+  Fold the arm clear of the overhead camera view (back-left) and confirm updating `arm.home_pose_deg` (e.g., `shoulder_lift: -106.5` inside `joint_limits_deg.shoulder_lift: [-108.0, 95.0]` so `relax_at_home()` cleanly disables torque while idle).
 - [ ] **2.5 *(Optional)* Check STS3215 EEPROM PID gains & hold stiffness**
   ```bash
   docker compose run --rm robot-tools python3 scripts/check_joints.py --pid
@@ -129,7 +131,7 @@ Use the micro-jog CLI (`0.001` m default step; `1`/`5`/`10` toggles `0.001 / 0.0
   Jump to:
   - `0.260 0.150 0.010` (`30cm, +30°`) and `0.260 -0.150 0.010` (`30cm, -30°`)
   - `0.346 0.200 0.010` (`40cm, +30°`) and `0.346 -0.200 0.010` (`40cm, -30°`)
-- [ ] **6.3 Dial in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) `kinematics` from the observed `dx / dy / dz` adjustments**
+- [ ] **6.3 Dial in [config/hardware.yaml](config/hardware.yaml) `kinematics` from the observed `dx / dy / dz` adjustments**
   - **Left/right rotation error (`+Y` or `-Y` consistent with angle):** adjust `kinematics.joint_offsets_deg.shoulder_pan` (`+1°` rotates toward `-Y` right; `-1°` toward `+Y` left).
   - **Too short or too far radially along every ray:** adjust `kinematics.shoulder_offset_x_m` (smaller value extends reach `+r`; larger value pulls back `-r`).
   - **Uniform height error at `r = 0.20 m`:** adjust `kinematics.base_height_m`.
@@ -160,7 +162,7 @@ Because shoulder/base flex and servo droop shift smoothly from leaning backward 
    - **`radial_reach_comp_m_per_m`** *(for `r >= 0.20 m`)*:
      $$\text{slope}_{r} = \frac{dx_{0.40}}{0.40 - 0.20}$$
      *(Example: `+3.0 mm` outward extension needed at `0.40 m` -> `+0.003 / +0.20 = 0.015`.)*
-4. **Update [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml#L45-L49) and re-check *without* `--no-comp`:**
+4. **Update [config/hardware.yaml](config/hardware.yaml) and re-check *without* `--no-comp`:**
    Ensure `kinematics.min_z_m` (`-0.009`) gives headroom below `0.000 m` for the negative inner-zone offset, then re-run `0.12`, `0.20`, `0.30`, and `0.40 m` without `--no-comp` — `dz` and `dx` should read `~0.0 mm` across the entire mat.
 
 ---
@@ -172,13 +174,13 @@ Because shoulder/base flex and servo droop shift smoothly from leaning backward 
   docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --calibrate-wrist --pitch -90
   ```
   - Place a bright mini marshmallow directly under the closed gripper tip when prompted.
-  - Inspect `data/wrist_calib_ref.jpg`, `data/wrist_calib_x.jpg`, `data/wrist_calib_y.jpg`, check `abs(dot) < 0.45`, and update `pinch_uv`, `mm_per_px`, `u_axis_to_grip`, `v_axis_to_grip` under `workspace.wrist_servo` in [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml).
+  - Inspect `data/wrist_calib_ref.jpg`, `data/wrist_calib_x.jpg`, `data/wrist_calib_y.jpg`, check `abs(dot) < 0.45`, and update `pinch_uv`, `mm_per_px`, `u_axis_to_grip`, `v_axis_to_grip` under `workspace.wrist_servo` in [config/hardware.yaml](config/hardware.yaml).
   - *(Fixed-jaw clearance rule: shift `pinch_uv[0]` toward the open moving jaw so the fixed jaw descends beside the marshmallow rather than on top of it.)*
 - [ ] **7.2 Calibrate `-20°` outer-reach wrist servo profile (`workspace.wrist_servo.pitched_20`) *(optional)***
   ```bash
   docker compose run --rm robot-tools python3 scripts/calibrate_mat.py --calibrate-wrist --pitch -20
   ```
-  Place the target under the closed tip; the script automatically shifts the printed `pinch_uv` into the TPU gripping pocket (`workspace.pitched_reach.grip_pocket_inset_m: 0.012` m, `~11 mm` along `+R`) so the jaw tips extend to the far edge of the marshmallow instead of pinching short. Keep `pitched_20.enabled: false` if your lighting/mat seam causes fixed-jaw shadow false locks — outer `-20°` picks already apply `grip_pocket_inset_m` (`+R` pocket) and `fixed_jaw_clearance_m: 0.012` (`+Y_grip` CCW non-moving jaw clearance) automatically on top of the undistorted overhead homography.
+  Place the target under the closed tip; the script automatically shifts `pinch_uv` into the TPU gripping pocket (`workspace.pitched_reach.grip_pocket_inset_m: 0.0152`, `~14.3 mm` along `+R`) so the jaw tips extend cleanly around the treat. `pitched_20.enabled: true` runs bright-mode marshmallow centering (`nudge_item_types: ["marshmallow"]`) at `-20°` as well as `-90°`; `fixed_jaw_clearance_m: 0.012` (`+Y_grip` non-moving jaw clearance) applies to **both `-90°` and `-20°`** mat picks, while non-marshmallows (`rigid_object`, `sugar_cube`) skip wrist centering and add `+3 mm` along `+R` (`item_pick_radial_offset_m: 0.003`).
 
 ---
 
@@ -206,7 +208,7 @@ Because shoulder/base flex and servo droop shift smoothly from leaning backward 
 
 ## Verification
 
-Use these standalone checks anytime after moving the mat, bumping a camera, or adjusting [config/hardware.yaml](file:///c:/Users/info/Documents/git/so101-ventuno-q/config/hardware.yaml) to confirm every subsystem agrees:
+Use these standalone checks anytime after moving the mat, bumping a camera, or adjusting [config/hardware.yaml](config/hardware.yaml) to confirm every subsystem agrees:
 
 - [ ] **Overhead Marshmallow Coordinate Check (`0` arm motion, no cup needed)**
   Place a marshmallow on a known printed `(x, y)` tick (e.g., `(0.200, 0.000)` or `(0.100, -0.173)`) and compare printed coordinates against Gemini + undistorted homography + parallax:
@@ -252,7 +254,7 @@ Use these standalone checks anytime after moving the mat, bumping a camera, or a
   ```bash
   printf "put a marshmallow in the cup\nquit\n" | docker compose run --rm -T robot-tools python3 -m src.main --mode cli
   ```
-  Confirm `data/last_plan_debug.png` dots center cleanly, `data/wrist_servo_trim_debug.jpg` aligns `+` onto the treat, and `data/wrist_pocket_debug.jpg` reports `HOLD` when grasped (`>= 0.45` in Cocoa mode).
+  Confirm `data/last_plan_debug.png` dots center cleanly, `data/wrist_servo_trim_debug.jpg` aligns `+` onto the treat, and `data/wrist_pocket_debug.jpg` reports `HOLD` for marshmallows (`pocket_fill_threshold: 0.14` in bright mode; non-marshmallows use `non_marshmallow_grip_check_logic: "none"`).
 
 - [ ] **Offline Software & Vision Regression Suite**
   ```bash
