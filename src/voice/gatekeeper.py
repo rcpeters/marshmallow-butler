@@ -108,6 +108,7 @@ class VoiceGatekeeper:
         self._mute_event = threading.Event()
         self._mute_lock = threading.Lock()
         self._mute_depth = 0
+        self._manual_mute = False
         self._joke_idx = 0
         self.joke_bank = KidJokeBank(voice_cfg.get("jokes_csv_path", "data/kid_jokes.csv"))
         self._audio_unmute_checked = False
@@ -115,6 +116,21 @@ class VoiceGatekeeper:
     @property
     def is_muted(self) -> bool:
         return self._mute_event.is_set()
+
+    @property
+    def manual_muted(self) -> bool:
+        with self._mute_lock:
+            return self._manual_mute
+
+    def set_manual_muted(self, muted: bool) -> bool:
+        """Enable or disable persistent manual mic mute (survives suppress_listening)."""
+        with self._mute_lock:
+            self._manual_mute = bool(muted)
+            if self._manual_mute or self._mute_depth > 0:
+                self._mute_event.set()
+            else:
+                self._mute_event.clear()
+            return self._manual_mute
 
     @contextmanager
     def suppress_listening(self) -> Iterator[None]:
@@ -128,14 +144,14 @@ class VoiceGatekeeper:
             should_pad = False
             with self._mute_lock:
                 self._mute_depth = max(0, self._mute_depth - 1)
-                should_pad = self._mute_depth == 0
+                should_pad = self._mute_depth == 0 and not self._manual_mute
             if should_pad:
                 if self.mute_padding_s > 0:
                     import time
 
                     time.sleep(self.mute_padding_s)
                 with self._mute_lock:
-                    if self._mute_depth == 0:
+                    if self._mute_depth == 0 and not self._manual_mute:
                         self._mute_event.clear()
 
     def get_csv_joke(self, category: str | None = None) -> str:

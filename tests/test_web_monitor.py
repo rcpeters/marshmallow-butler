@@ -519,3 +519,221 @@ def test_web_monitor_winter_holiday_mode_markup(tmp_path: Path) -> None:
             assert token in html
     finally:
         server.stop()
+
+
+def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypatch) -> None:
+    """Command box runs voice pipeline verbatim, returns 409 while busy, and persists mic mute."""
+    import threading
+    import urllib.error
+    from unittest.mock import MagicMock
+    from src.main import DrinkAssistantOrchestrator, handle_voice_transcript
+    from src.skills.calibration import MatCalibration
+    from src.voice.gatekeeper import VoiceGatekeeper
+
+    over = np.full((60, 80, 3), (40, 120, 40), dtype=np.uint8)
+    wrist = np.full((60, 80, 3), (120, 40, 40), dtype=np.uint8)
+    cams = _StubCameras(over, wrist)
+
+    def _post_json(url: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    # 1) Standalone server reports commands/mic unavailable (503) and HTML renders box + presets
+    standalone = WebMonitorServer(
+        cams,
+        {"enabled": True, "host": "127.0.0.1", "port": 0, "debug_dir": str(tmp_path)},
+    )
+    assert standalone.start() is True
+    assert standalone.bound_port is not None
+    base_sa = f"http://127.0.0.1:{standalone.bound_port}"
+    try:
+        with urllib.request.urlopen(f"{base_sa}/", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+        for token in (
+            'id="commandForm"',
+            'id="commandInput"',
+            'id="sendCmdBtn"',
+            'id="micBtn"',
+            "1 marshmallow",
+            "2 marshmallows",
+            "Mr. S More, tell me a joke",
+            "/api/command",
+            "/api/mic",
+            "/api/control-status",
+        ):
+            assert token in html
+        with urllib.request.urlopen(f"{base_sa}/api/control-status", timeout=3.0) as resp:
+            st_sa = json.loads(resp.read().decode("utf-8"))
+        assert st_sa["command_enabled"] is False
+        assert st_sa["mic_available"] is False
+        assert _post_json(f"{base_sa}/api/command", {"text": "1 marshmallow"})[0] == 503
+        assert _post_json(f"{base_sa}/api/mic", {"muted": True})[0] == 503
+    finally:
+        standalone.stop()
+
+    # 2) Wired server enforces 400 on empty, 202 + 409 busy lock on active command
+    gate = threading.Event()
+    started = threading.Event()
+    seen_cmds: list[str] = []
+
+    def _blocking_cmd(cmd_text: str) -> None:
+        seen_cmds.append(cmd_text)
+        started.set()
+        gate.wait(timeout=3.0)
+
+    server = WebMonitorServer(
+        cams,
+        {"enabled": True, "host": "127.0.0.1", "port": 0, "debug_dir": str(tmp_path)},
+    )
+    server.configure_controls(on_command=_blocking_cmd)
+    assert server.start() is True
+    assert server.bound_port is not None
+    base = f"http://127.0.0.1:{server.bound_port}"
+    try:
+        assert _post_json(f"{base}/api/command", {"text": "   "})[0] == 400
+
+        st1, body1 = _post_json(f"{base}/api/command", {"text": "1 marshmallow"})
+        assert st1 == 202 and body1["busy"] is True
+        assert started.wait(timeout=2.0) is True
+
+        st_conflict, body_conflict = _post_json(f"{base}/api/command", {"text": "2 marshmallows"})
+        assert st_conflict == 409
+        assert body_conflict["error"] == "busy"
+
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(f"{base}/api/control-status", timeout=3.0) as resp:
+                st_done = json.loads(resp.read().decode("utf-8"))
+            if not st_done["busy"]:
+                break
+            time.sleep(0.02)
+        assert st_done["busy"] is False
+        assert seen_cmds == ["1 marshmallow"]
+
+        # 3) Verbatim voice pipeline + persistent manual mic mute with VoiceGatekeeper
+        monkeypatch.setattr("src.voice.gatekeeper.ensure_playback_unmuted", lambda _d: None)
+        fake_resp = MagicMock(content=b"RIFFdata")
+        fake_resp.raise_for_status.return_value = None
+        fake_client = MagicMock()
+        fake_client.post.return_value = fake_resp
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        monkeypatch.setattr("src.voice.gatekeeper.httpx.Client", lambda **_kw: fake_client)
+        monkeypatch.setattr(
+            "src.voice.gatekeeper.subprocess.run",
+            lambda *_a, **_kw: MagicMock(returncode=0, stderr=""),
+        )
+
+        gk = VoiceGatekeeper(
+            {
+                "gemma_api_url": "http://127.0.0.1:9999/v1/chat/completions",
+                "gemma_model": "gemma-4-E2B_q4_0-it",
+                "tts_api_url": "http://127.0.0.1:9100/speak",
+                "playback_device": "",
+                "mute_padding_s": 0.0,
+            },
+            on_speak=server.record_say,
+        )
+        cal = MatCalibration(
+            homography=np.diag([0.001, 0.001, 1.0]),
+            camera_position_m=(0.03, 0.0, 0.57),
+            image_width=1280,
+            image_height=720,
+            reprojection_error_m=0.0,
+        )
+        arm = MagicMock()
+        arm.home_pose_deg = {j: 0.0 for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")}
+        orch = DrinkAssistantOrchestrator(
+            cfg={
+                "kinematics": {
+                    "base_height_m": 0.115,
+                    "shoulder_offset_x_m": 0.030,
+                    "upper_arm_m": 0.116,
+                    "forearm_m": 0.135,
+                    "wrist_to_tip_m": 0.095,
+                    "workspace_radius_min_m": 0.12,
+                    "workspace_radius_max_m": 0.32,
+                    "min_z_m": 0.008,
+                },
+                "workspace": {
+                    "pre_grasp_offset_m": 0.065,
+                    "item_pick_z_m": {"marshmallow": 0.015},
+                    "cup_rim_z_m": 0.088,
+                    "transit_z_m": 0.110,
+                    "cup_drop_z_m": 0.102,
+                    "gripper_profiles": {"open_pct": 75.0, "marshmallow": {"close_pct": 0.0}},
+                },
+            },
+            calibration=cal,
+            brain=None,
+            cameras=cams,
+            arm=arm,
+            gatekeeper=gk,
+            verify_drops=False,
+            web_monitor=server,
+        )
+
+        def _run_web_voice(cmd_text: str) -> None:
+            with gk.suppress_listening():
+                handle_voice_transcript(orch, gk, cmd_text, ignore_mute=True)
+
+        server.configure_controls(
+            on_command=_run_web_voice,
+            get_mic_muted=lambda: gk.manual_muted,
+            set_mic_muted=gk.set_manual_muted,
+        )
+
+        # Manual mic mute blocks room mic calls, while webpage command still speaks CSV joke and keeps mute ON
+        st_m1, body_m1 = _post_json(f"{base}/api/mic", {"muted": True})
+        assert st_m1 == 200 and body_m1 == {"mic_available": True, "mic_muted": True}
+        assert gk.manual_muted is True and gk.is_muted is True
+        assert handle_voice_transcript(orch, gk, "Mr. S More, tell me a joke") is False
+
+        st_j, _ = _post_json(f"{base}/api/command", {"text": "Mr. S More, tell me a joke"})
+        assert st_j == 202
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(f"{base}/api/control-status", timeout=3.0) as resp:
+                if not json.loads(resp.read().decode("utf-8"))["busy"]:
+                    break
+            time.sleep(0.02)
+        assert gk.manual_muted is True and gk.is_muted is True
+        entries = server.get_transcript()
+        assert ("heard", "Mr. S More, tell me a joke") in [(e["kind"], e["text"]) for e in entries]
+        assert entries[-1]["kind"] == "say" and len(entries[-1]["text"]) > 0
+
+        # Verbatim voice behavior: "tell me a joke" without "Mr. S More" is ignored without speaking
+        say_before = sum(1 for e in entries if e["kind"] == "say")
+        fake_gemma_resp = MagicMock()
+        fake_gemma_resp.status_code = 200
+        fake_gemma_resp.raise_for_status.return_value = None
+        fake_gemma_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"dispatch": false, "reply": "", "request_text": ""}'}}]
+        }
+        fake_client.post.return_value = fake_gemma_resp
+        assert _post_json(f"{base}/api/command", {"text": "tell me a joke"})[0] == 202
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(f"{base}/api/control-status", timeout=3.0) as resp:
+                if not json.loads(resp.read().decode("utf-8"))["busy"]:
+                    break
+            time.sleep(0.02)
+        say_after = sum(1 for e in server.get_transcript() if e["kind"] == "say")
+        assert say_after == say_before
+
+        # Unmuting restores live mic listening
+        st_m0, body_m0 = _post_json(f"{base}/api/mic", {"muted": False})
+        assert st_m0 == 200 and body_m0 == {"mic_available": True, "mic_muted": False}
+        assert gk.manual_muted is False and gk.is_muted is False
+    finally:
+        server.stop()

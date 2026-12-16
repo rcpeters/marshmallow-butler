@@ -340,6 +340,27 @@ _DASHBOARD_HTML = """<!doctype html>
       cursor: zoom-in;
     }
     .empty { color: var(--muted); padding: 24px; font-size: 0.9rem; }
+    .command-card { margin-top: 14px; }
+    .command-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .command-form { display: flex; gap: 8px; flex-wrap: wrap; }
+    .command-input {
+      flex: 1 1 240px;
+      background: #090c10;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 11px;
+      font-size: 0.9rem;
+      outline: none;
+    }
+    .command-input:focus { border-color: #58a6ff; }
+    button:disabled, .command-input:disabled { opacity: 0.55; cursor: not-allowed; }
+    #micBtn.muted {
+      background: rgba(248, 81, 73, 0.2);
+      border-color: #f85149;
+      color: #ffb4ae;
+    }
     .transcript-card { margin-bottom: 14px; }
     .transcript-log {
       background: #090c10;
@@ -417,6 +438,8 @@ _DASHBOARD_HTML = """<!doctype html>
       border-color: #e6b85c;
       color: #fff6e0;
     }
+    body.holiday-mode .command-input { border-color: rgba(242, 193, 78, 0.35); }
+    body.holiday-mode .command-input:focus { border-color: #f2c14e; }
     .holiday-frame {
       position: fixed;
       inset: 0;
@@ -579,6 +602,27 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
   </section>
 
+  <section id="commandCard" class="card command-card">
+    <div class="card-head">
+      <span>Send Command to Mr. S More</span>
+      <span class="controls" style="gap:8px;">
+        <span id="cmdStatus" class="meta">Ready</span>
+        <button id="micBtn" type="button" aria-pressed="false" style="display:none;">Mic: ON</button>
+      </span>
+    </div>
+    <div class="command-body">
+      <div class="preset-row">
+        <button type="button" class="preset-btn" data-cmd="1 marshmallow">1 Marshmallow</button>
+        <button type="button" class="preset-btn" data-cmd="2 marshmallows">2 Marshmallows</button>
+        <button type="button" class="preset-btn" data-cmd="Mr. S More, tell me a joke">Mr. S More, tell me a joke</button>
+      </div>
+      <form id="commandForm" class="command-form">
+        <input id="commandInput" class="command-input" type="text" placeholder="Type a command (e.g. '2 marshmallows' or 'Mr. S More, tell me a joke')..." autocomplete="off" />
+        <button id="sendCmdBtn" type="submit">Send</button>
+      </form>
+    </div>
+  </section>
+
   <h2>Latest Debug Images</h2>
   <section id="debugGrid" class="grid-debug">
     <div class="empty">Waiting for debug images...</div>
@@ -602,6 +646,12 @@ _DASHBOARD_HTML = """<!doctype html>
     const statusDot = document.getElementById('statusDot');
     const statusText = document.getElementById('statusText');
     const transcriptLog = document.getElementById('transcriptLog');
+    const cmdStatus = document.getElementById('cmdStatus');
+    const micBtn = document.getElementById('micBtn');
+    const commandForm = document.getElementById('commandForm');
+    const commandInput = document.getElementById('commandInput');
+    const sendCmdBtn = document.getElementById('sendCmdBtn');
+    const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
     const debugGrid = document.getElementById('debugGrid');
     const modal = document.getElementById('modal');
     const modalImg = document.getElementById('modalImg');
@@ -989,6 +1039,120 @@ _DASHBOARD_HTML = """<!doctype html>
       }
     });
     applyHolidayMode(holidayEnabled);
+
+    let cmdBusy = false;
+    let cmdEnabled = true;
+    let micAvailable = false;
+    let micMuted = false;
+
+    function renderControlStatus(data) {
+      cmdEnabled = Boolean(data && data.command_enabled);
+      cmdBusy = Boolean(data && data.busy);
+      micAvailable = Boolean(data && data.mic_available);
+      micMuted = Boolean(data && data.mic_muted);
+
+      const blocked = !cmdEnabled || cmdBusy;
+      if (commandInput) commandInput.disabled = blocked;
+      if (sendCmdBtn) sendCmdBtn.disabled = blocked;
+      for (const btn of presetBtns) btn.disabled = blocked;
+
+      if (cmdStatus) {
+        if (!cmdEnabled) {
+          cmdStatus.textContent = 'Commands unavailable (standalone)';
+        } else if (cmdBusy) {
+          cmdStatus.textContent = 'Busy...';
+        } else {
+          cmdStatus.textContent = 'Ready';
+        }
+      }
+      if (micBtn) {
+        micBtn.style.display = micAvailable ? '' : 'none';
+        micBtn.textContent = micMuted ? 'Mic: MUTED' : 'Mic: ON';
+        micBtn.setAttribute('aria-pressed', micMuted ? 'true' : 'false');
+        micBtn.classList.toggle('muted', micMuted);
+      }
+    }
+
+    async function pollControlStatus() {
+      try {
+        const res = await fetch('/api/control-status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        renderControlStatus(data);
+      } catch (_err) {
+        // Ignore transient polling failures
+      }
+    }
+
+    async function sendCommand(rawText, clearInput) {
+      const text = String(rawText || '').trim();
+      if (!text || cmdBusy || !cmdEnabled) return;
+      try {
+        const res = await fetch('/api/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        });
+        if (res.status === 202) {
+          if (clearInput && commandInput) commandInput.value = '';
+          renderControlStatus({
+            command_enabled: true,
+            busy: true,
+            mic_available: micAvailable,
+            mic_muted: micMuted,
+          });
+          pollTranscript();
+          setTimeout(pollTranscript, 300);
+          setTimeout(pollControlStatus, 300);
+          return;
+        }
+        if (res.status === 409) {
+          if (cmdStatus) cmdStatus.textContent = 'Busy \u2014 waiting for current command...';
+          pollControlStatus();
+          return;
+        }
+        const errData = await res.json().catch(() => ({}));
+        if (cmdStatus) cmdStatus.textContent = errData.error || ('Command error (' + res.status + ')');
+      } catch (_err) {
+        if (cmdStatus) cmdStatus.textContent = 'Failed to reach server';
+      }
+    }
+
+    if (commandForm) {
+      commandForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        sendCommand(commandInput ? commandInput.value : '', true);
+      });
+    }
+    for (const btn of presetBtns) {
+      btn.addEventListener('click', () => {
+        sendCommand(btn.getAttribute('data-cmd') || btn.textContent || '', false);
+      });
+    }
+    if (micBtn) {
+      micBtn.addEventListener('click', async () => {
+        if (!micAvailable) return;
+        try {
+          const res = await fetch('/api/mic', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ muted: !micMuted }),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          renderControlStatus({
+            command_enabled: cmdEnabled,
+            busy: cmdBusy,
+            mic_available: data.mic_available,
+            mic_muted: data.mic_muted,
+          });
+        } catch (_err) {
+          // Ignore transient failures
+        }
+      });
+    }
+    pollControlStatus();
+    setInterval(pollControlStatus, 1000);
   </script>
 </body>
 </html>
@@ -1043,6 +1207,97 @@ class WebMonitorServer:
             "centroid_uv": None,
             "centroid_ts": 0.0,
         }
+        self._cmd_lock = threading.Lock()
+        self._cmd_busy = False
+        self._cmd_active_text = ""
+        self._on_command: Any = None
+        self._get_mic_muted: Any = None
+        self._set_mic_muted: Any = None
+
+    def configure_controls(
+        self,
+        *,
+        on_command: Any = None,
+        get_mic_muted: Any = None,
+        set_mic_muted: Any = None,
+    ) -> None:
+        """Attach runtime command-execution and manual mic-mute callbacks."""
+        with self._cmd_lock:
+            self._on_command = on_command
+            self._get_mic_muted = get_mic_muted
+            self._set_mic_muted = set_mic_muted
+
+    def try_begin_command(self, text: str = "") -> bool:
+        """Mark the butler busy if currently idle; returns False if another command is active."""
+        with self._cmd_lock:
+            if self._cmd_busy:
+                return False
+            self._cmd_busy = True
+            self._cmd_active_text = str(text).strip()[:120]
+            return True
+
+    def end_command(self) -> None:
+        """Release the busy lock when the active command completes."""
+        with self._cmd_lock:
+            self._cmd_busy = False
+            self._cmd_active_text = ""
+
+    def get_control_status(self) -> dict[str, Any]:
+        """Return web command readiness, busy state, and optional voice mic-mute status."""
+        with self._cmd_lock:
+            on_cmd = self._on_command
+            busy = self._cmd_busy
+            active_text = self._cmd_active_text
+            get_mic = self._get_mic_muted
+            set_mic = self._set_mic_muted
+        mic_available = get_mic is not None and set_mic is not None
+        mic_muted = False
+        if mic_available:
+            try:
+                mic_muted = bool(get_mic())
+            except Exception:
+                mic_muted = False
+        return {
+            "command_enabled": on_cmd is not None,
+            "busy": busy,
+            "active_command": active_text,
+            "mic_available": mic_available,
+            "mic_muted": mic_muted,
+        }
+
+    def submit_command(self, text: str) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Dispatch one web text command on a daemon worker unless busy or unconfigured."""
+        clean = str(text).strip()
+        if not clean:
+            return HTTPStatus.BAD_REQUEST, {"error": "empty_command"}
+        with self._cmd_lock:
+            on_cmd = self._on_command
+            if on_cmd is None:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "commands_disabled"}
+            if self._cmd_busy:
+                return HTTPStatus.CONFLICT, {"error": "busy", "active_command": self._cmd_active_text}
+            self._cmd_busy = True
+            self._cmd_active_text = clean[:120]
+
+        def _worker() -> None:
+            try:
+                on_cmd(clean)
+            except Exception:
+                logger.exception("Web command execution failed for %r", clean)
+            finally:
+                self.end_command()
+
+        threading.Thread(target=_worker, name="web-command-exec", daemon=True).start()
+        return HTTPStatus.ACCEPTED, {"status": "accepted", "text": clean, "busy": True}
+
+    def set_mic_muted(self, muted: bool) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Toggle persistent room mic mute via configured callback."""
+        with self._cmd_lock:
+            set_mic = self._set_mic_muted
+        if set_mic is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "mic_unavailable"}
+        state = bool(set_mic(bool(muted)))
+        return HTTPStatus.OK, {"mic_available": True, "mic_muted": state}
 
     def set_plan_overlay(
         self,
@@ -1198,6 +1453,23 @@ class WebMonitorServer:
                 raw = json.dumps(payload).encode("utf-8")
                 self._send_bytes(raw, status=status, content_type="application/json")
 
+            def _read_json_body(self, max_bytes: int = 4096) -> dict[str, Any] | None:
+                raw_len = self.headers.get("Content-Length", "").strip()
+                if not raw_len:
+                    return {}
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    return None
+                if length < 0 or length > max_bytes:
+                    return None
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return None
+                return parsed if isinstance(parsed, dict) else None
+
             def _serve_debug_file(self, raw_rel: str) -> None:
                 name = unquote(raw_rel)
                 if not name or "/" in name or "\\" in name or ".." in name or Path(name).name != name:
@@ -1274,6 +1546,9 @@ class WebMonitorServer:
                 if path == "/api/transcript":
                     self._send_json({"entries": monitor.get_transcript()})
                     return
+                if path == "/api/control-status":
+                    self._send_json(monitor.get_control_status())
+                    return
                 if path.startswith("/debug/"):
                     self._serve_debug_file(path[len("/debug/") :])
                     return
@@ -1296,6 +1571,25 @@ class WebMonitorServer:
                     self._serve_stream(cam, overlay=overlay)
                     return
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urlsplit(self.path).path
+                if path not in ("/api/command", "/api/mic"):
+                    self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                data = self._read_json_body()
+                if data is None:
+                    self._send_json({"error": "invalid_json"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if path == "/api/command":
+                    status, payload = monitor.submit_command(str(data.get("text", "")))
+                    self._send_json(payload, status=status)
+                    return
+                if not isinstance(data.get("muted"), bool):
+                    self._send_json({"error": "invalid_muted_flag"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                status, payload = monitor.set_mic_muted(bool(data["muted"]))
+                self._send_json(payload, status=status)
 
         return _Handler
 

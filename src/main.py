@@ -3174,6 +3174,7 @@ class DrinkAssistantOrchestrator:
 def run_cli(orchestrator: DrinkAssistantOrchestrator) -> None:
     """Interactive text CLI loop for tabletop pick-and-place requests."""
     print("SO-101 Marshmallow Butler CLI ready. Type a request or 'quit'.")
+    web_monitor = orchestrator.web_monitor
     while True:
         try:
             text = input("\nRequest> ").strip()
@@ -3182,18 +3183,27 @@ def run_cli(orchestrator: DrinkAssistantOrchestrator) -> None:
         low = text.lower()
         if not text or low in {"q", "quit", "exit"}:
             break
-        orchestrator.record_heard(text)
-        orchestrator.handle_request(text)
+        if web_monitor is not None and not web_monitor.try_begin_command(text):
+            print("[BUSY] A web monitor command is currently running; please wait.")
+            continue
+        try:
+            orchestrator.record_heard(text)
+            orchestrator.handle_request(text)
+        finally:
+            if web_monitor is not None:
+                web_monitor.end_command()
 
 
 def handle_voice_transcript(
     orchestrator: DrinkAssistantOrchestrator,
     gatekeeper: VoiceGatekeeper,
     transcript: str,
+    *,
+    ignore_mute: bool = False,
 ) -> bool:
     """Evaluate one transcript with local Gemma and dispatch if actionable. Returns True if handled."""
     text = transcript.strip()
-    if not text or gatekeeper.is_muted:
+    if not text or (not ignore_mute and gatekeeper.is_muted):
         return False
 
     logger.info("Heard transcript: %s", text)
@@ -3255,6 +3265,7 @@ def run_voice_loop(
         print(f"[ROBOT] {ready_greeting}")
         gatekeeper.speak(ready_greeting)
 
+    web_monitor = orchestrator.web_monitor
     if use_stdin:
         print("Voice gatekeeper active (stdin mode). Waiting for transcripts...")
         while True:
@@ -3262,7 +3273,14 @@ def run_voice_loop(
                 transcript = input().strip()
             except (EOFError, KeyboardInterrupt):
                 break
-            handle_voice_transcript(orchestrator, gatekeeper, transcript)
+            if web_monitor is not None:
+                while not web_monitor.try_begin_command(transcript):
+                    time.sleep(0.1)
+            try:
+                handle_voice_transcript(orchestrator, gatekeeper, transcript)
+            finally:
+                if web_monitor is not None:
+                    web_monitor.end_command()
         return
 
     print(
@@ -3276,7 +3294,14 @@ def run_voice_loop(
                 transcript = asr_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            handle_voice_transcript(orchestrator, gatekeeper, transcript)
+            if web_monitor is not None and not web_monitor.try_begin_command(transcript):
+                logger.debug("Skipping mic transcript while busy with web command: %s", transcript)
+                continue
+            try:
+                handle_voice_transcript(orchestrator, gatekeeper, transcript)
+            finally:
+                if web_monitor is not None:
+                    web_monitor.end_command()
     except KeyboardInterrupt:
         pass
     finally:
@@ -3474,6 +3499,23 @@ def main() -> None:
                     verify_drops=bool(brain_cfg.get("verify_drops", True)) and not args.no_verify,
                     web_monitor=web_monitor,
                 )
+                if web_monitor is not None:
+                    if args.mode == "voice" and gatekeeper is not None:
+                        def _run_web_voice_command(cmd_text: str) -> None:
+                            with gatekeeper.suppress_listening():
+                                handle_voice_transcript(orchestrator, gatekeeper, cmd_text, ignore_mute=True)
+
+                        web_monitor.configure_controls(
+                            on_command=_run_web_voice_command,
+                            get_mic_muted=lambda: gatekeeper.manual_muted,
+                            set_mic_muted=gatekeeper.set_manual_muted,
+                        )
+                    else:
+                        def _run_web_cli_command(cmd_text: str) -> None:
+                            orchestrator.record_heard(cmd_text)
+                            orchestrator.handle_request(cmd_text)
+
+                        web_monitor.configure_controls(on_command=_run_web_cli_command)
                 if args.mode == "voice":
                     assert gatekeeper is not None
                     run_voice_loop(
