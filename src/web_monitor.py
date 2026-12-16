@@ -361,7 +361,7 @@ _DASHBOARD_HTML = """<!doctype html>
       border-color: #f85149;
       color: #ffb4ae;
     }
-    .transcript-card { margin-bottom: 14px; }
+    .transcript-card { margin-top: 14px; }
     .transcript-log {
       background: #090c10;
       padding: 8px 12px;
@@ -571,16 +571,6 @@ _DASHBOARD_HTML = """<!doctype html>
     </div>
   </header>
 
-  <section class="card transcript-card">
-    <div class="card-head">
-      <span>Butler Hearing &amp; Speech</span>
-      <span class="meta"><span class="badge heard">HEARD</span> <span class="badge say">SAYS</span></span>
-    </div>
-    <div id="transcriptLog" class="transcript-log">
-      <div class="empty" style="padding:4px 0;">Waiting for speech or commands...</div>
-    </div>
-  </section>
-
   <section class="grid-cams">
     <div class="card">
       <div class="card-head">
@@ -599,6 +589,16 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="frame-wrap">
         <img id="cam-wrist" src="/stream/wrist?overlay=1" alt="Wrist camera feed" />
       </div>
+    </div>
+  </section>
+
+  <section class="card transcript-card">
+    <div class="card-head">
+      <span>Butler Hearing &amp; Speech</span>
+      <span class="meta"><span class="badge heard">HEARD</span> <span class="badge say">SAYS</span></span>
+    </div>
+    <div id="transcriptLog" class="transcript-log">
+      <div class="empty" style="padding:4px 0;">Waiting for speech or commands...</div>
     </div>
   </section>
 

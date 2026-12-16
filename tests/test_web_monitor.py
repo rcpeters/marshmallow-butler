@@ -517,6 +517,7 @@ def test_web_monitor_winter_holiday_mode_markup(tmp_path: Path) -> None:
             "prefers-reduced-motion",
         ):
             assert token in html
+        assert html.index('class="grid-cams"') < html.index('id="transcriptLog"') < html.index('id="commandCard"')
     finally:
         server.stop()
 
@@ -573,6 +574,7 @@ def test_web_monitor_command_box_busy_lock_and_mic_mute(tmp_path: Path, monkeypa
             "/api/control-status",
         ):
             assert token in html
+        assert html.index('class="grid-cams"') < html.index('id="transcriptLog"') < html.index('id="commandCard"')
         with urllib.request.urlopen(f"{base_sa}/api/control-status", timeout=3.0) as resp:
             st_sa = json.loads(resp.read().decode("utf-8"))
         assert st_sa["command_enabled"] is False
