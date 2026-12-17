@@ -55,10 +55,10 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 - [ ] **#2 — Cut `plan_task` latency via compact schema + lower resolution/backups/thinking** *(est. `~4–6 s` saved on EVERY request)*
   - **Where:** `PlanResponse` / `PickDropAction` / `GeminiHydrogenBrain` ([src/brain/gemini_hydrogen.py](src/brain/gemini_hydrogen.py)) and `brain` / `workspace` ([config/hardware.yaml](config/hardware.yaml))
   - **Change:**
-    1. Hoist shared scene fields (`cup_point`, `cup_box`, `cup_height_mm`, `bowl_box`, `bowl_rim_height_mm`, `item_center_z_mm`) to top-level defaults on `PlanResponse` (keeping optional per-action overrides) so `7` actions don't repeat identical cup/bowl JSON 7×.
-    2. Make `grasp_p1`/`grasp_p2` optional for round symmetric `marshmallow` picks (already `roll=0.0deg` with width from `pick_box`).
-    3. Trim `marshmallow_backup_candidates` (`3 -> 1` or `2`, especially on `3–5` marshmallow requests so asking for `4` emits `5` actions instead of `7`).
-    4. Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` (or `thinking_budget=0` if supported by `gemini-4-hydrogen`) on the robot.
+    - [x] `2.1` Hoist shared scene fields (`cup_point`, `cup_box`, `cup_height_mm`, `bowl_box`, `bowl_rim_height_mm`, `item_center_z_mm`) to top-level defaults on `PlanResponse` (keeping optional per-action overrides) so `7` actions don't repeat identical cup/bowl JSON 7×.
+    - [x] `2.2` Make `grasp_p1`/`grasp_p2` optional for round symmetric `marshmallow` picks (already `roll=0.0deg` with width from `pick_box`).
+    - [ ] `2.3` Trim `marshmallow_backup_candidates` (`3 -> 1` or `2`, especially on `3–5` marshmallow requests so asking for `4` emits `5` actions instead of `7`).
+    - [ ] `2.4` Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` (or `thinking_budget=0` if supported by `gemini-4-hydrogen`) on the robot.
 
 - [ ] **#3 — Idle overhead scene pre-plan cache with pixel-diff invalidation** *(est. `~8–10 s` saved when tabletop is stationary — `< 2 s` to first pick)*
   - **Where:** `DrinkAssistantOrchestrator` ([src/main.py](src/main.py)) & `DualCameraRig` ([src/hardware/cameras.py](src/hardware/cameras.py))

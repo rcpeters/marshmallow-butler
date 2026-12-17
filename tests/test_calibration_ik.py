@@ -2092,3 +2092,143 @@ def test_refresh_calibration_from_frame_detects_and_solves_shifted_camera() -> N
     cal_blank, upd_blank, _ = refresh_calibration_from_frame(blank, stale_cal, aruco_cfg)
     assert upd_blank is False
     assert cal_blank is stale_cal
+
+
+def test_compact_plan_schema_hoists_cup_bowl_and_omits_marshmallow_grasp_axes() -> None:
+    """Speedup #2.1 & #2.2: shared cup/bowl fields hydrate onto actions and marshmallows omit grasp_p1/p2."""
+    import cv2
+    import numpy as np
+    from pydantic import ValidationError
+
+    from src.brain.gemini_hydrogen import PickDropAction, PlanResponse
+    from src.config import load_hardware_config
+    from src.skills.calibration import MatCalibration
+    from src.skills.pick_planner import annotate_action_overlay, compute_action_targets
+
+    plan = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        cup_point=[360, 210],
+        cup_box=[315, 165, 405, 255],
+        cup_height_mm=95,
+        bowl_box=[80, 160, 180, 260],
+        bowl_rim_height_mm=65,
+        item_center_z_mm=22,
+        actions=[
+            # Loose mat pick explicitly marked in_bowl=False (omits grasp_p1/p2 & cup_*/bowl_*)
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[250, 150],
+                pick_box=[242, 142, 258, 158],
+                estimated_height_mm=15,
+                in_bowl=False,
+            ),
+            # Bowl pick explicitly marked in_bowl=True (inherits bowl_box, bowl_rim_height_mm, item_center_z_mm)
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[130, 210],
+                pick_box=[122, 202, 138, 218],
+                estimated_height_mm=15,
+                in_bowl=True,
+            ),
+            # Omitted in_bowl with pick_point inside plan.bowl_box infers bowl membership
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[140, 220],
+                pick_box=[132, 212, 148, 228],
+                estimated_height_mm=15,
+            ),
+            # Omitted in_bowl with pick_point outside plan.bowl_box stays a loose mat pick
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[300, 120],
+                pick_box=[292, 112, 308, 128],
+                estimated_height_mm=15,
+            ),
+        ],
+    )
+
+    assert plan.obstacle_bowl_box == [80, 160, 180, 260]
+    assert plan.obstacle_bowl_rim_height_mm == 65
+
+    mat_explicit, bowl_explicit, bowl_inferred, mat_inferred = plan.actions
+    for act in plan.actions:
+        assert act.cup_point == [360, 210]
+        assert act.cup_box == [315, 165, 405, 255]
+        assert act.cup_height_mm == 95
+
+    assert mat_explicit.bowl_box is None and mat_explicit.bowl_rim_height_mm is None
+    assert mat_inferred.bowl_box is None and mat_inferred.bowl_rim_height_mm is None
+    for b_act in (bowl_explicit, bowl_inferred):
+        assert b_act.in_bowl is True
+        assert b_act.bowl_box == [80, 160, 180, 260]
+        assert b_act.bowl_rim_height_mm == 65
+        assert b_act.item_center_z_mm == 22
+
+    # Legacy obstacle_bowl_box-only plan does NOT promote loose mat actions to bowl picks
+    legacy_obs_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        cup_point=[360, 210],
+        obstacle_bowl_box=[80, 160, 180, 260],
+        obstacle_bowl_rim_height_mm=65,
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[130, 210],
+                pick_box=[122, 202, 138, 218],
+                estimated_height_mm=15,
+            ),
+        ],
+    )
+    assert legacy_obs_plan.actions[0].bowl_box is None
+    assert legacy_obs_plan.actions[0].in_bowl is None
+
+    # feasible=True with missing cup_point everywhere raises ValidationError
+    with pytest.raises(ValidationError):
+        PlanResponse(
+            feasible=True,
+            spoken_reply="All done!",
+            actions=[
+                PickDropAction(
+                    item_type="marshmallow",
+                    pick_point=[250, 150],
+                    pick_box=[242, 142, 258, 158],
+                    estimated_height_mm=15,
+                ),
+            ],
+        )
+
+    # compute_action_targets and annotate_action_overlay handle grasp_p1=None, grasp_p2=None
+    cfg = load_hardware_config("config/hardware.yaml")
+    cal = MatCalibration(
+        homography=np.array([[0.0, -0.001, 0.35], [-0.001, 0.0, 0.25], [0.0, 0.0, 1.0]]),
+        camera_position_m=(0.0, 0.0, 0.56),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    targets = compute_action_targets(
+        cfg,
+        cal,
+        mat_explicit,
+        obstacle_bowl_box=plan.obstacle_bowl_box,
+        obstacle_bowl_rim_height_mm=plan.obstacle_bowl_rim_height_mm,
+    )
+    assert targets.width_m > 0.01
+    assert targets.wrist_roll_deg == pytest.approx(0.0)
+    assert targets.is_bowl_pick is False
+    assert targets.bowl_fence_xy is not None
+
+    canvas = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    annotate_action_overlay(
+        canvas,
+        1,
+        mat_explicit,
+        targets.width_m * 1000.0,
+        1000,
+        1000,
+        calibration=cal,
+        targets=targets,
+    )
+    assert int(canvas.sum()) > 0

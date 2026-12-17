@@ -6,7 +6,7 @@ from typing import Literal
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class PickDropAction(BaseModel):
@@ -28,33 +28,42 @@ class PickDropAction(BaseModel):
         max_length=4,
         description="Normalized [ymin, xmin, ymax, xmax] (0-1000) tight bounding box around the target item.",
     )
-    grasp_p1: list[int] = Field(
+    grasp_p1: list[int] | None = Field(
+        default=None,
         min_length=2,
         max_length=2,
-        description="Normalized [y, x] (0-1000) on one outer edge of the item's narrowest grasp axis.",
+        description=(
+            "Optional normalized [y, x] (0-1000) on one outer edge of the item's narrowest grasp axis "
+            "(required for 'rigid_object'/'sugar_cube'; omit/null for round 'marshmallow' picks)."
+        ),
     )
-    grasp_p2: list[int] = Field(
+    grasp_p2: list[int] | None = Field(
+        default=None,
         min_length=2,
         max_length=2,
-        description="Normalized [y, x] (0-1000) on the opposite outer edge of the narrowest grasp axis.",
+        description=(
+            "Optional normalized [y, x] (0-1000) on the opposite outer edge of the narrowest grasp axis "
+            "(required for 'rigid_object'/'sugar_cube'; omit/null for round 'marshmallow' picks)."
+        ),
     )
     estimated_height_mm: int = Field(
         ge=1,
         le=120,
         description="Estimated physical height of the target item above the mat in millimeters (e.g. 15 for mini marshmallow, 10 for Lego brick, 2 for coin).",
     )
-    cup_point: list[int] = Field(
+    cup_point: list[int] | None = Field(
+        default=None,
         min_length=2,
         max_length=2,
-        description="Normalized [y, x] (0-1000) center of the cup opening.",
+        description="Optional per-action normalized [y, x] (0-1000) center of the cup opening (inherits top-level PlanResponse.cup_point if omitted).",
     )
     cup_box: list[int] | None = Field(
         default=None,
         min_length=4,
         max_length=4,
         description=(
-            "Optional normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing the full "
-            "cup rim, body, and handle so arm clearance can fence the cup footprint."
+            "Optional per-action override normalized [ymin, xmin, ymax, xmax] (0-1000) enclosing the cup "
+            "(inherits top-level PlanResponse.cup_box if omitted)."
         ),
     )
     cup_height_mm: int | None = Field(
@@ -62,8 +71,15 @@ class PickDropAction(BaseModel):
         ge=30,
         le=160,
         description=(
-            "Estimated physical height of the target cup from the tabletop mat to its open top rim "
-            "in millimeters (e.g. 78 for short mug/paper cup, 95 for standard mug, 120 for tall tumbler)."
+            "Optional per-action override for target cup rim height in millimeters "
+            "(inherits top-level PlanResponse.cup_height_mm if omitted)."
+        ),
+    )
+    in_bowl: bool | None = Field(
+        default=None,
+        description=(
+            "Set true ONLY if this target item sits inside the supply bowl (inherits top-level "
+            "bowl_box, bowl_rim_height_mm, item_center_z_mm); false/null for loose mat items."
         ),
     )
     bowl_box: list[int] | None = Field(
@@ -71,8 +87,8 @@ class PickDropAction(BaseModel):
         min_length=4,
         max_length=4,
         description=(
-            "Optional normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing the supply bowl "
-            "ONLY when the target item sits inside a bowl or raised container; null/omit for loose mat items."
+            "Optional per-action override normalized [ymin, xmin, ymax, xmax] (0-1000) enclosing the supply bowl "
+            "ONLY when the target item sits inside a bowl; null/omit otherwise."
         ),
     )
     bowl_rim_height_mm: int | None = Field(
@@ -80,8 +96,8 @@ class PickDropAction(BaseModel):
         ge=20,
         le=160,
         description=(
-            "Estimated physical height of the supply bowl's open top rim above the tabletop mat in millimeters "
-            "(ONLY when the target item sits inside a bowl; null/omit for loose mat items)."
+            "Optional per-action override for supply bowl rim height in millimeters "
+            "(inherits top-level PlanResponse.bowl_rim_height_mm when in_bowl=true; null/omit for loose mat items)."
         ),
     )
     item_center_z_mm: int | None = Field(
@@ -89,15 +105,16 @@ class PickDropAction(BaseModel):
         ge=5,
         le=150,
         description=(
-            "Estimated physical height of the 3D CENTER of the target item above the tabletop mat in millimeters "
-            "(provide when picking from a bowl or stack, e.g. 60 near the top layer of an 85mm tall bowl or 20 near the bottom; "
-            "null/omit for loose single-layer mat items)."
+            "Optional per-action override for 3D center height above the mat in millimeters "
+            "(inherits top-level PlanResponse.item_center_z_mm when in_bowl=true; null/omit for loose mat items)."
         ),
     )
 
     @field_validator("pick_point", "grasp_p1", "grasp_p2", "cup_point")
     @classmethod
-    def _validate_normalized_point(cls, pts: list[int]) -> list[int]:
+    def _validate_normalized_point(cls, pts: list[int] | None) -> list[int] | None:
+        if pts is None:
+            return None
         y, x = pts
         if not (0 <= y <= 1000 and 0 <= x <= 1000):
             raise ValueError(f"Point {pts} must be in normalized [0, 1000] range.")
@@ -133,6 +150,45 @@ class PlanResponse(BaseModel):
             "if feasible=false, explain what is missing."
         )
     )
+    cup_point: list[int] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description="Shared normalized [y, x] (0-1000) center of the target cup opening (inherited by all actions).",
+    )
+    cup_box: list[int] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description="Shared normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing the target cup rim, body, and handle.",
+    )
+    cup_height_mm: int | None = Field(
+        default=None,
+        ge=30,
+        le=160,
+        description="Shared estimated physical height of the target cup rim above the mat in millimeters.",
+    )
+    bowl_box: list[int] | None = Field(
+        default=None,
+        min_length=4,
+        max_length=4,
+        description=(
+            "Shared normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box enclosing any visible supply bowl "
+            "(inherited by actions with in_bowl=true and used to fence the bowl for loose mat picks)."
+        ),
+    )
+    bowl_rim_height_mm: int | None = Field(
+        default=None,
+        ge=20,
+        le=160,
+        description="Shared estimated physical height of the supply bowl rim above the mat in millimeters.",
+    )
+    item_center_z_mm: int | None = Field(
+        default=None,
+        ge=5,
+        le=150,
+        description="Shared estimated 3D center height above the mat (mm) for items inside the supply bowl.",
+    )
     obstacle_bowl_box: list[int] | None = Field(
         default=None,
         min_length=4,
@@ -152,10 +208,66 @@ class PlanResponse(BaseModel):
         ),
     )
 
-    @field_validator("obstacle_bowl_box")
+    @field_validator("cup_point")
     @classmethod
-    def _validate_obstacle_bowl_box(cls, box: list[int] | None) -> list[int] | None:
+    def _validate_plan_cup_point(cls, pts: list[int] | None) -> list[int] | None:
+        return PickDropAction._validate_normalized_point(pts)
+
+    @field_validator("cup_box", "bowl_box", "obstacle_bowl_box")
+    @classmethod
+    def _validate_plan_boxes(cls, box: list[int] | None) -> list[int] | None:
         return PickDropAction._validate_normalized_box(box)
+
+    @model_validator(mode="after")
+    def _hydrate_action_defaults(self) -> PlanResponse:
+        """Propagate shared cup/bowl fields from top-level PlanResponse defaults onto actions."""
+        if self.bowl_box is not None and self.obstacle_bowl_box is None:
+            self.obstacle_bowl_box = list(self.bowl_box)
+        if self.bowl_rim_height_mm is not None and self.obstacle_bowl_rim_height_mm is None:
+            self.obstacle_bowl_rim_height_mm = self.bowl_rim_height_mm
+
+        bowl_box_default = self.bowl_box or self.obstacle_bowl_box
+        bowl_rim_default = (
+            self.bowl_rim_height_mm
+            if self.bowl_rim_height_mm is not None
+            else self.obstacle_bowl_rim_height_mm
+        )
+
+        for act in self.actions:
+            if act.cup_point is None and self.cup_point is not None:
+                act.cup_point = list(self.cup_point)
+            if act.cup_box is None and self.cup_box is not None:
+                act.cup_box = list(self.cup_box)
+            if act.cup_height_mm is None and self.cup_height_mm is not None:
+                act.cup_height_mm = self.cup_height_mm
+
+            explicit_bowl = (
+                (act.in_bowl is True)
+                or (act.bowl_box is not None)
+                or (act.bowl_rim_height_mm is not None)
+            )
+            inferred_bowl = (
+                (not explicit_bowl)
+                and (act.in_bowl is None)
+                and (self.bowl_box is not None)
+                and (self.bowl_box[0] <= act.pick_point[0] <= self.bowl_box[2])
+                and (self.bowl_box[1] <= act.pick_point[1] <= self.bowl_box[3])
+            )
+            if explicit_bowl or inferred_bowl:
+                if act.in_bowl is None:
+                    act.in_bowl = True
+                if act.bowl_box is None and bowl_box_default is not None:
+                    act.bowl_box = list(bowl_box_default)
+                if act.bowl_rim_height_mm is None and bowl_rim_default is not None:
+                    act.bowl_rim_height_mm = bowl_rim_default
+                if act.item_center_z_mm is None and self.item_center_z_mm is not None:
+                    act.item_center_z_mm = self.item_center_z_mm
+
+            if self.feasible and act.cup_point is None:
+                raise ValueError(
+                    "Each action requires cup_point (set per-action or top-level on PlanResponse)."
+                )
+        return self
 
 
 class VerificationResponse(BaseModel):
@@ -251,16 +363,21 @@ Given an overhead camera image of the workspace and a user's request:
    - 'marshmallow' for marshmallows or soft, squishy, foam, plush, or delicate items
    - 'sugar_cube' for sugar cubes or small crisp cubes/candies
    - 'rigid_object' for solid/rigid items (Lego bricks, wooden blocks, erasers, dice, coins, pens, bottle caps, small toys)
-4. Otherwise set feasible=true and output one action per requested item (or up to requested + 3 best-first distinct backup candidates if extra marshmallow backups are requested; max 5 delivered per run) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]). NEVER return feasible=true with an empty actions=[] list; if you cannot localize at least one valid pick_point and cup_point, set feasible=false:
-   - pick_point: exact center of mass / grasp center of the item.
-   - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
-   - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis (so the gripper rotates its wrist to pinch the narrow side of rectangular objects).
-   - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 15 for mini marshmallow, 25 for tall block).
-   - cup_point: center of the open top rim of the target cup.
-   - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
-   - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
-   - bowl_box, bowl_rim_height_mm, item_center_z_mm: ONLY if the chosen item sits inside a supply bowl/container, set bowl_box=[ymin, xmin, ymax, xmax] around the bowl, bowl_rim_height_mm to the bowl rim height above the mat, and item_center_z_mm to the height of the 3D center of that item above the mat (a typical bowl base is only ~3-5 mm thick, so a single bottom layer of ~15 mm mini marshmallows has center height ~11-14 mm, and 2 layers ~20-25 mm); leave all three null for loose items on the flat mat.
-   - obstacle_bowl_box, obstacle_bowl_rim_height_mm (top-level on PlanResponse): ALWAYS set these whenever any supply bowl/container is visible anywhere on the workspace mat (even when all actions pick loose items on the flat mat), so the arm fences and detours around the bowl cleanly; leave them null ONLY if no bowl is visible.
+4. Otherwise set feasible=true and output shared cup/bowl fields ONCE at top level on PlanResponse plus one PickDropAction per requested item (or up to requested + 3 best-first distinct backup candidates if extra marshmallow backups are requested; max 5 delivered per run) using normalized [y, x] coordinates on a 0..1000 scale (top-left is [0, 0], bottom-right is [1000, 1000]). NEVER return feasible=true with an empty actions=[] list; if you cannot localize at least one valid pick_point and cup_point, set feasible=false:
+   - Top-level PlanResponse cup fields (set ONCE at top level; leave per-action cup_* null unless overriding):
+     - cup_point: [y, x] center of the open top rim of the target cup.
+     - cup_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing the cup rim, body, and any handle.
+     - cup_height_mm: approximate physical height of the cup from the mat to its top rim in millimeters (e.g. 78 for short cup, 95 for mug, 120 for tall tumbler).
+   - Top-level PlanResponse bowl fields (ALWAYS set whenever any supply bowl/container is visible anywhere on the workspace mat, even when all actions pick loose items on the flat mat, so the arm fences and detours cleanly; leave them null ONLY if no bowl is visible):
+     - bowl_box: [ymin, xmin, ymax, xmax] enclosing the visible supply bowl.
+     - bowl_rim_height_mm: approximate physical height of the visible bowl's open top rim above the mat in millimeters.
+     - item_center_z_mm: when picking from the bowl, height of the 3D center of the chosen top-layer treats above the mat (a typical bowl base is only ~3-5 mm thick, so a single bottom layer of ~15 mm mini marshmallows has center height ~11-14 mm, and 2 layers ~20-25 mm); leave null if no bowl picks are planned.
+   - Per-action fields on each PickDropAction:
+     - pick_point: exact center of mass / grasp center of the item.
+     - pick_box: tight [ymin, xmin, ymax, xmax] bounding box enclosing only the target item.
+     - grasp_p1, grasp_p2: two opposite outer edges across the item's narrowest pinch axis for 'rigid_object' or 'sugar_cube' items; omit/null for round 'marshmallow' picks.
+     - estimated_height_mm: approximate physical height in millimeters above the mat (e.g. 2 for coin, 10 for Lego brick, 15 for mini marshmallow, 25 for tall block).
+     - in_bowl: set true ONLY if this item sits inside the supply bowl (inherits top-level bowl_box, bowl_rim_height_mm, item_center_z_mm); set false or null for loose mat items. Leave per-action cup_*/bowl_* null unless an action needs an explicit override.
 5. When choosing among multiple identical visible items:
    - Always prefer loose items sitting directly on the flat mat first, using a bowl/container ONLY when no clear loose mat items are available or the user specifically asks for the bowl.
    - Always prefer closer items inside the inner top-down (-90 deg) reach zone (roughly within ~25 cm of the robot base) BEFORE farther items in the outer angled (-20 deg) reach zone, using outer far-reach items only when no clear closer items are available.

@@ -273,6 +273,8 @@ def compute_action_targets(
     profiles = ws["gripper_profiles"]
     toy_cfg = ws.get("toy_mode", {})
 
+    if action.cup_point is None:
+        raise ValueError("PickDropAction.cup_point is required.")
     u_pick, v_pick = norm_yx_to_pixel(action.pick_point, calibration.image_width, calibration.image_height)
     u_cup, v_cup = norm_yx_to_pixel(action.cup_point, calibration.image_width, calibration.image_height)
 
@@ -387,9 +389,12 @@ def compute_action_targets(
     cup_fence_radius_m = cup_radius_m + float(fcfg.get("cup_margin_xy_m", 0.025))
     cup_fence_height_m = cup_rim_z + float(fcfg.get("cup_margin_z_m", 0.025))
 
-    pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
-        calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
-    )
+    if action.grasp_p1 is not None and action.grasp_p2 is not None:
+        pinch_w_m, pinch_angle_rad = estimate_grasp_span_and_angle_rad(
+            calibration, action.grasp_p1, action.grasp_p2, z_visual_m=z_visual
+        )
+    else:
+        pinch_w_m, pinch_angle_rad = 0.0, None
     box_w_m, box_l_m = estimate_box_dimensions_m(calibration, action.pick_box, z_visual_m=z_visual)
     width_m = pinch_w_m if pinch_w_m > 0.002 else box_w_m
     length_m = max(width_m, box_l_m)
@@ -424,7 +429,7 @@ def compute_action_targets(
 
     wrist_roll_deg = (
         compute_wrist_roll_deg(pinch_angle_rad, (px_cmd, py_cmd), kin_cfg, toy_cfg)
-        if toy_cfg.get("use_wrist_roll", True)
+        if (toy_cfg.get("use_wrist_roll", True) and pinch_angle_rad is not None)
         else 0.0
     )
 
@@ -591,12 +596,12 @@ def annotate_action_overlay(
 
     u0, v0, u1, v1 = norm_box_to_pixels(action.pick_box, width_px, height_px)
     u_pick, v_pick = norm_yx_to_pixel(action.pick_point, width_px, height_px)
-    u_g1, v_g1 = norm_yx_to_pixel(action.grasp_p1, width_px, height_px)
-    u_g2, v_g2 = norm_yx_to_pixel(action.grasp_p2, width_px, height_px)
-    u_cup, v_cup = norm_yx_to_pixel(action.cup_point, width_px, height_px)
 
     cv2.rectangle(annotated, (int(u0), int(v0)), (int(u1), int(v1)), (0, 255, 0), 2)
-    cv2.line(annotated, (int(u_g1), int(v_g1)), (int(u_g2), int(v_g2)), (255, 255, 0), 2)
+    if action.grasp_p1 is not None and action.grasp_p2 is not None:
+        u_g1, v_g1 = norm_yx_to_pixel(action.grasp_p1, width_px, height_px)
+        u_g2, v_g2 = norm_yx_to_pixel(action.grasp_p2, width_px, height_px)
+        cv2.line(annotated, (int(u_g1), int(v_g1)), (int(u_g2), int(v_g2)), (255, 255, 0), 2)
     cv2.circle(annotated, (int(u_pick), int(v_pick)), 5, (0, 255, 0), -1)
     size_tag = f" ({width_mm:.0f}mm)" if width_mm is not None else ""
     cv2.putText(
@@ -679,17 +684,19 @@ def annotate_action_overlay(
         except (TypeError, ValueError, AttributeError):
             pass
 
-    cv2.circle(annotated, (int(u_cup), int(v_cup)), 12, (255, 165, 0), 2)
-    cup_tag = f"{idx}:cup" + (f" [{fence_status}]" if fence_status else "")
-    cv2.putText(
-        annotated,
-        cup_tag,
-        (int(u_cup) + 12, int(v_cup)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
-        (0, 0, 255) if fence_status == "BLOCKED" else (255, 165, 0),
-        2,
-    )
+    if action.cup_point is not None:
+        u_cup, v_cup = norm_yx_to_pixel(action.cup_point, width_px, height_px)
+        cv2.circle(annotated, (int(u_cup), int(v_cup)), 12, (255, 165, 0), 2)
+        cup_tag = f"{idx}:cup" + (f" [{fence_status}]" if fence_status else "")
+        cv2.putText(
+            annotated,
+            cup_tag,
+            (int(u_cup) + 12, int(v_cup)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 255) if fence_status == "BLOCKED" else (255, 165, 0),
+            2,
+        )
 
 
 def mark_rejected_pick_overlay(
