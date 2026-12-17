@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
@@ -444,11 +444,13 @@ class GeminiHydrogenBrain:
         )
         self.media_resolution = self._resolve_media_resolution(media_resolution)
         self.verify_media_resolution = self._resolve_media_resolution(verify_media_resolution)
+        self.last_usage_metadata: Any = None
         self.client = genai.Client(api_key=api_key) if api_key else genai.Client()
 
     @staticmethod
     def _resolve_thinking_level(level: str) -> types.ThinkingLevel:
         mapping = {
+            "minimal": types.ThinkingLevel.MINIMAL,
             "low": types.ThinkingLevel.LOW,
             "medium": types.ThinkingLevel.MEDIUM,
             "high": types.ThinkingLevel.HIGH,
@@ -511,6 +513,7 @@ class GeminiHydrogenBrain:
             contents=parts,
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
+        self.last_usage_metadata = getattr(response, "usage_metadata", None)
         if response.parsed is None:
             raise RuntimeError(f"Gemini returned unparsed response: {response.text}")
         return response.parsed

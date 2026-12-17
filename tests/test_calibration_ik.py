@@ -2232,3 +2232,47 @@ def test_compact_plan_schema_hoists_cup_bowl_and_omits_marshmallow_grasp_axes() 
         targets=targets,
     )
     assert int(canvas.sum()) > 0
+
+
+def test_gemini_brain_resolves_minimal_thinking_level_and_tracks_usage() -> None:
+    """Speedup #2.4b: 'minimal' maps to ThinkingLevel.MINIMAL and usage_metadata is recorded."""
+    from types import SimpleNamespace
+    from google.genai import types
+
+    from src.brain.gemini_hydrogen import GeminiHydrogenBrain, PickDropAction, PlanResponse
+
+    assert GeminiHydrogenBrain._resolve_thinking_level("minimal") == types.ThinkingLevel.MINIMAL
+
+    brain = GeminiHydrogenBrain(thinking_level="minimal", api_key="test-key")
+    assert brain.thinking_level == types.ThinkingLevel.MINIMAL
+    assert brain.last_usage_metadata is None
+
+    fake_plan = PlanResponse(
+        feasible=True,
+        spoken_reply="All done!",
+        cup_point=[360, 210],
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[250, 150],
+                pick_box=[242, 142, 258, 158],
+                estimated_height_mm=15,
+            )
+        ],
+    )
+    usage_obj = SimpleNamespace(thoughts_token_count=12, candidates_token_count=64)
+
+    class _FakeModels:
+        def __init__(self) -> None:
+            self.last_config = None
+
+        def generate_content(self, *, model, contents, config):  # noqa: ARG002
+            self.last_config = config
+            return SimpleNamespace(parsed=fake_plan, usage_metadata=usage_obj, text="{}")
+
+    fake_models = _FakeModels()
+    brain.client = SimpleNamespace(models=fake_models)  # type: ignore[assignment]
+    res = brain.plan_task(b"jpg-bytes", "put a marshmallow in the cup")
+    assert res is fake_plan
+    assert brain.last_usage_metadata is usage_obj
+    assert fake_models.last_config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
