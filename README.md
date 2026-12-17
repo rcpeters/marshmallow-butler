@@ -2,7 +2,7 @@
 
 A tabletop robotics project powered by an **Arduino VENTUNO Q** and a **LeRobot SO-101** arm. Ask **Mr. S More** out loud for a marshmallow, sugar cube, or small desk toy/object (Lego, die, duck, etc.), and he filters out room small talk, spots the item and cup, cracks an instant kid-friendly joke from `data/kid_jokes.csv` in a British butler voice while planning and picking it up, and drops it cleanly over the rim.
 
-[![Watch a video](https://img.youtube.com/vi/PHbg4TAIscQ/default.jpg)](https://youtu.be/PHbg4TAIscQ)
+[![Watch a video](https://img.youtube.com/vi/1OIz3m-Z878/default.jpg)](https://youtube.com/shorts/1OIz3m-Z878)
 
 ---
 
