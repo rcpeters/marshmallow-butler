@@ -1971,3 +1971,62 @@ def test_kid_jokes_csv_intercepts_direct_and_item_jokes_without_calling_gemma(mo
 
     fox_joke = gk.generate_item_joke("put the fox in the cup", item_type="rigid_object")
     assert "fox" in fox_joke.lower()
+
+
+def test_marshmallow_reach_block_speaks_out_of_reach_reply(tmp_path) -> None:
+    """When marshmallow picks fail with a REACH block after alternates, butler asks to move them closer."""
+    from src.brain.gemini_hydrogen import PickDropAction
+
+    cal = MatCalibration(
+        homography=np.diag([0.001, 0.001, 1.0]),
+        camera_position_m=(0.03, 0.0, 0.57),
+        image_width=1000,
+        image_height=1000,
+        reprojection_error_m=0.0,
+    )
+    unreachable_marsh = PlanResponse(
+        feasible=True,
+        spoken_reply="Here we go!",
+        actions=[
+            PickDropAction(
+                item_type="marshmallow",
+                pick_point=[450, 450],  # y=450, x=450 -> (0.45, 0.45) well past 0.32m reach
+                pick_box=[440, 440, 460, 460],
+                grasp_p1=[440, 450],
+                grasp_p2=[460, 450],
+                estimated_height_mm=15,
+                cup_point=[200, 100],   # (0.10, 0.20) comfortably inside reach
+                cup_box=[150, 50, 250, 150],
+                cup_height_mm=90,
+            )
+        ],
+    )
+    mock_brain = MagicMock()
+    mock_brain.plan_task.return_value = PlanResponse(feasible=False, spoken_reply="", actions=[])
+    mock_gk = MagicMock()
+    ws = {
+        **_sample_workspace_cfg(),
+        "max_alternate_picks": 1,
+        "wrist_servo": {"enabled": False, "debug_dir": str(tmp_path)},
+        "cup_fencing": {"enabled": False},
+    }
+    orch = DrinkAssistantOrchestrator(
+        cfg={"kinematics": _sample_kin_cfg(), "workspace": ws, "brain": {"max_retries": 0}},
+        calibration=cal,
+        brain=mock_brain,
+        cameras=MagicMock(),
+        arm=MagicMock(home_pose_deg={"shoulder_pan": 0.0}),
+        gatekeeper=mock_gk,
+        verify_drops=False,
+    )
+
+    ok = orch._execute_plan(
+        unreachable_marsh,
+        request_text="put 1 marshmallow in the cup",
+        frame=np.zeros((1000, 1000, 3), dtype=np.uint8),
+    )
+    assert ok is False
+    mock_gk.speak.assert_called_once_with(
+        "I do beg your pardon, but the marshmallows appear to be just beyond my reach. "
+        "Might I trouble you to place them a little closer, and well clear of the cups?"
+    )

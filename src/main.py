@@ -81,6 +81,10 @@ _NO_VALID_MARSHMALLOW_PICK_REPLY = (
     "Oh my, I can't serve any marshmallows right now. Please be a dear and add some "
     "to the bowl or place a few on the mat away from any cups or bowls."
 )
+_MARSHMALLOW_OUT_OF_REACH_REPLY = (
+    "I do beg your pardon, but the marshmallows appear to be just beyond my reach. "
+    "Might I trouble you to place them a little closer, and well clear of the cups?"
+)
 _NUM_WORDS_GT_FIVE: dict[str, int] = {
     "six": 6,
     "seven": 7,
@@ -2653,7 +2657,10 @@ class DrinkAssistantOrchestrator:
                     _is_marshmallow_request(request_text, plan.actions)
                     and "cup looks slightly out of reach" not in (last_speak_error or "").lower()
                 ):
-                    self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
+                    if any(r_tag == "REACH" for _, _, r_tag, _ in rejected):
+                        self._speak(_MARSHMALLOW_OUT_OF_REACH_REPLY)
+                    else:
+                        self._speak(_NO_VALID_MARSHMALLOW_PICK_REPLY)
                 else:
                     self._speak(
                         last_speak_error
