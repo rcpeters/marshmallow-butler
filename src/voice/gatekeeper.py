@@ -14,6 +14,7 @@ from typing import Any, Iterator
 import httpx
 
 from src.voice.prompts import (
+    _BUTLER_HOW_TO_REPLY,
     _BUTLER_INTRO_REPLY,
     GatekeeperDecision,
     KidJokeBank,
@@ -22,6 +23,7 @@ from src.voice.prompts import (
     extract_joke_subject,
     fallback_item_joke,
     fast_match_transcript,
+    match_how_to_request,
     match_intro_request,
     match_joke_request,
     parse_gatekeeper_json,
@@ -223,6 +225,12 @@ class VoiceGatekeeper:
             return GatekeeperDecision(
                 dispatch=False,
                 reply=_BUTLER_INTRO_REPLY,
+                request_text="",
+            )
+        if match_how_to_request(text):
+            return GatekeeperDecision(
+                dispatch=False,
+                reply=_BUTLER_HOW_TO_REPLY,
                 request_text="",
             )
 

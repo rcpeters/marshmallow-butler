@@ -448,6 +448,36 @@ def match_intro_request(transcript: str) -> bool:
     return True
 
 
+_BUTLER_HOW_TO_REPLY = (
+    "Oh, do be a dear and place your cup upon the table, and I shall most "
+    "happily serve you marshmallows or play with small toys!"
+)
+
+_HOW_TO_REQUEST_RE = re.compile(
+    r"\bwhat\s+(?:do|should)\s+i\s+do\b"
+    r"|\bwhat\s+am\s+i\s+supposed\s+to\s+do\b"
+    r"|\bhow\s+do\s+i\s+(?:use|start|begin|play|work)\b"
+    r"|\bhow\s+does\s+(?:this|it)\s+work\b"
+    r"|\bwhere\s+do\s+i\s+put\b"
+)
+
+
+def match_how_to_request(transcript: str) -> bool:
+    """Match addressed user how-to questions (e.g. 'Mr More what do I do?')."""
+    norm = _normalize_transcript(transcript)
+    if not norm or not addresses_mr_smore(norm):
+        return False
+    body = " ".join(_MR_SMORE_RE.sub(" ", norm).split())
+    if not body or not _HOW_TO_REQUEST_RE.search(body):
+        return False
+    if (
+        _PICK_ACTION_IN_JOKE_RE.search(body)
+        and not re.search(r"\bwhere\s+do\s+i\s+put\b", body)
+    ) or _JOKE_REQUEST_RE.search(body):
+        return False
+    return True
+
+
 class KidJokeBank:
     """Thread-safe non-repeating joke deck loaded from `data/kid_jokes.csv`."""
 

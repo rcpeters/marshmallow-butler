@@ -2033,9 +2033,14 @@ def test_marshmallow_reach_block_speaks_out_of_reach_reply(tmp_path) -> None:
 
 
 def test_intro_question_returns_verbose_british_butler_reply_without_gemma(monkeypatch) -> None:
-    """Addressed capability/intro questions reply in British butler style mentioning cup, marshmallows, and small toys."""
+    """Addressed capability/intro and user how-to questions reply in British butler style."""
     import httpx
-    from src.voice.prompts import _BUTLER_INTRO_REPLY, match_intro_request
+    from src.voice.prompts import (
+        _BUTLER_HOW_TO_REPLY,
+        _BUTLER_INTRO_REPLY,
+        match_how_to_request,
+        match_intro_request,
+    )
 
     assert match_intro_request("Mr More what do you do?") is True
     assert match_intro_request("Mr. S'mores, what can you do?") is True
@@ -2044,8 +2049,15 @@ def test_intro_question_returns_verbose_british_butler_reply_without_gemma(monke
     assert match_intro_request("What do you do?") is False
     assert match_intro_request("Mr. S More, tell me a joke") is False
 
+    assert match_how_to_request("Mr More what do I do?") is True
+    assert match_how_to_request("Mr. S More, what should I do?") is True
+    assert match_how_to_request("Mr. S More, where do I put my cup?") is True
+    assert match_how_to_request("Mr. S More, how does this work?") is True
+    assert match_how_to_request("What do I do?") is False
+    assert match_how_to_request("Mr. S More, put a marshmallow in my cup") is False
+
     def _fail_http(*_args, **_kwargs):
-        raise AssertionError("Gemma HTTP client must not be called for intro questions")
+        raise AssertionError("Gemma HTTP client must not be called for intro or how-to questions")
 
     monkeypatch.setattr(httpx, "Client", _fail_http)
 
@@ -2061,3 +2073,13 @@ def test_intro_question_returns_verbose_british_butler_reply_without_gemma(monke
     assert dec.reply == _BUTLER_INTRO_REPLY
     low = dec.reply.lower()
     assert "cup" in low and "marshmallow" in low and "small toys" in low
+
+    how_to_dec = gk.evaluate_transcript("Mr More what do I do?")
+    assert how_to_dec.dispatch is False
+    assert how_to_dec.request_text == ""
+    assert how_to_dec.reply == _BUTLER_HOW_TO_REPLY
+    how_to_low = how_to_dec.reply.lower()
+    assert "dear" in how_to_low
+    assert "cup" in how_to_low
+    assert "marshmallow" in how_to_low
+    assert "small toys" in how_to_low
