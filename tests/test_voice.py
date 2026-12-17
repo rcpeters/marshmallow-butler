@@ -1513,6 +1513,55 @@ def test_fast_match_transcript_handles_counted_plural_and_asr_homophones() -> No
     orch.handle_request.assert_called_once_with("put 5 marshmallows in the cup", pre_speak="Right away!")
 
 
+def test_marshmallow_serving_portion_helping_ration_aliases() -> None:
+    """'serving(s)', 'portion(s)', 'helping(s)', and 'ration(s)' resolve to marshmallows."""
+    from src.main import _prepare_marshmallow_request, handle_voice_transcript
+    from src.voice.gatekeeper import fast_match_transcript
+    from src.voice.prompts import normalize_marshmallow_aliases
+
+    fast_cases = [
+        ("mr more 2 servings", "put 2 marshmallows in the cup"),
+        ("Mr. S More, a helping please", "put a marshmallow in the cup"),
+        ("Three portions from the bowl", "put 3 marshmallows from the bowl in the cup"),
+        ("Mr More some rations", "put marshmallows in the cup"),
+        ("2 servings of marshmallows", "put 2 marshmallows in the cup"),
+        ("Mr More one ration", "put a marshmallow in the cup"),
+    ]
+    for phrase, expected_req in fast_cases:
+        dec = fast_match_transcript(phrase)
+        assert dec is not None, f"Expected fast match for {phrase!r}"
+        assert dec.dispatch is True
+        assert dec.reply == "Right away!"
+        assert dec.request_text == expected_req
+
+    non_matches = [
+        "helping",
+        "serving",
+        "portion",
+        "ration",
+        "Mr More 2 servings of lego",
+        "No servings please",
+        "I am helping my friend",
+    ]
+    for phrase in non_matches:
+        assert fast_match_transcript(phrase) is None, f"Unexpected fast match for {phrase!r}"
+
+    orch = MagicMock()
+    gk = MagicMock()
+    gk.is_muted = False
+    assert handle_voice_transcript(orch, gk, "mr more 2 servings") is True
+    gk.evaluate_transcript.assert_not_called()
+    orch.handle_request.assert_called_once_with("put 2 marshmallows in the cup", pre_speak="Right away!")
+
+    clean_req, _plan_req, target_drops, was_capped = _prepare_marshmallow_request("7 portions")
+    assert was_capped is True
+    assert target_drops == 5
+    assert "5 marshmallows" in clean_req.lower()
+
+    assert normalize_marshmallow_aliases("2 servings of sugar cubes") == "2 servings of sugar cubes"
+    assert normalize_marshmallow_aliases("2 servings") == "2 marshmallows"
+
+
 def test_startup_overlaps_asr_init_and_premeasures_cup_and_bowl(tmp_path, monkeypatch) -> None:
     """Speedup #5: ASR starts in background while warming up, greeting, and silently pre-measuring cup/bowl."""
     from contextlib import contextmanager

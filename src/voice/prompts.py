@@ -22,7 +22,7 @@ Given a transcript heard from the room microphone, respond ONLY with valid JSON 
 {{"dispatch": boolean, "reply": string, "request_text": string}}
 Rules:
 - Keep every non-empty `reply` natural and concise (1-3 spoken sentences for chat/questions/jokes; ONLY 2-4 words like "Right away!" or "Certainly!" when `dispatch=true`), charming and unmistakably British butler tone ("splendid", "delighted", "at your service"), plain text only (NO asterisks, markdown, quotes, or stage directions).
-- If it IS a pick-and-place request—including short phrases like "Mr S More lego", "Mr More marshmallow please", "More marshmallow", "another marshmallow", "put the red lego in the cup", "clean up the block", or "two sugar cubes please"—set dispatch=true, write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text keeping any requested quantity/count (e.g. "red lego", "8 marshmallows", or "marshmallow").
+- If it IS a pick-and-place request—including short phrases like "Mr S More lego", "Mr More marshmallow please", "More marshmallow", "another marshmallow", "put the red lego in the cup", "clean up the block", or "two sugar cubes please"—set dispatch=true, write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text keeping any requested quantity/count (e.g. "red lego", "8 marshmallows", or "marshmallow"). Phrases asking for "serving(s)", "portion(s)", "helping(s)", or "ration(s)" with no other item named always refer to marshmallows—do NOT ask a clarifying question; set dispatch=true, reply "Right away!", and write "marshmallow" or "<N> marshmallows" in request_text.
 - If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, capability/intro questions, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, request_text="", and reply in warm, proper British butler style (2-3 sentences when explaining what you do: mention placing a cup on the table and being delighted to serve marshmallows or pop small toys into it; if they ask for a joke, always tell an actual short pun or joke!).
 - CRITICAL: If the speaker NEITHER addresses Mr. S More (or a name variation) NOR asks for a pick (e.g. "So I went to the store", background chatter), set dispatch=false, reply="", request_text="". Do NOT reply to background conversation."""
 
@@ -146,6 +146,26 @@ _FAST_COUNT_WORDS: dict[str, int] = {
 
 _FAST_MANY_QUANTIFIERS = frozenset({"all", "every", "lots", "bunch"})
 
+_MARSHMALLOW_ALIAS_RE = re.compile(
+    r"\b(?P<alias>servings?|portions?|helpings?|rations?)"
+    r"(?:\s+of\s+(?:(?:white|mini|small|little)\s+)*marshmallows?)?\b"
+    r"(?!\s+of\b)",
+    flags=re.IGNORECASE,
+)
+
+
+def normalize_marshmallow_aliases(text: str) -> str:
+    """Rewrite standalone serving/portion/helping/ration aliases into marshmallow(s)."""
+    if not text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        alias = match.group("alias").lower()
+        return "marshmallows" if alias.endswith("s") else "marshmallow"
+
+    return _MARSHMALLOW_ALIAS_RE.sub(_repl, text)
+
+
 _COUNT_WORDS_ALT = "|".join(sorted(_FAST_COUNT_WORDS, key=len, reverse=True))
 _MARSHMALLOW_FAST_RE = re.compile(
     rf"^(?:(?:hey|hi|hello|ok|okay)\s+)?"
@@ -157,7 +177,7 @@ _MARSHMALLOW_FAST_RE = re.compile(
     rf"(?:(?:put|place|drop|give|get|fetch|grab|add|serve|pass|bring)(?:\s+me)?\s+)?"
     rf"(?:(?P<qty>\d+|{_COUNT_WORDS_ALT}|all(?:\s+the)?|every|lots(?:\s+of)?|(?:a\s+)?bunch(?:\s+of)?|(?:a\s+)?few|some|more)\s+)?"
     rf"(?:of\s+)?(?:the\s+)?(?:more\s+)?(?:(?:white|mini|small|little)\s+)*"
-    rf"(?P<noun>marshmallows?)"
+    rf"(?P<noun>marshmallows?|(?:servings?|portions?|helpings?|rations?)(?:\s+of\s+(?:(?:white|mini|small|little)\s+)*marshmallows?)?)"
     rf"(?P<src_pre>\s+from\s+(?:the\s+)?(?:bowl|mat|table))?"
     rf"(?:\s+(?:in|into)\s+(?:(?:the|my|this|that)\s+)?(?:cup|mug))?"
     rf"(?P<src_post>\s+from\s+(?:the\s+)?(?:bowl|mat|table))?"
@@ -257,6 +277,9 @@ def fast_match_transcript(
 
     qty_raw = (match.group("qty") or "").strip()
     noun = match.group("noun")
+    noun_head = noun.split()[0]
+    if noun_head not in ("marshmallow", "marshmallows") and norm == noun_head:
+        return None
     src_raw = (match.group("src_pre") or match.group("src_post") or "").strip()
     src_clause = f" from the {src_raw.split()[-1]}" if src_raw else ""
 
@@ -279,7 +302,7 @@ def fast_match_transcript(
             req = f"put {count} marshmallows{src_clause} in the cup"
     elif many:
         req = f"put all the marshmallows{src_clause} in the cup"
-    elif noun == "marshmallows":
+    elif noun_head.endswith("s"):
         req = f"put marshmallows{src_clause} in the cup"
     else:
         req = f"put a marshmallow{src_clause} in the cup"

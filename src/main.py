@@ -67,6 +67,7 @@ from src.skills.wrist_vision import (
 )
 from src.voice.audio_pipeline import WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
+from src.voice.prompts import normalize_marshmallow_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +198,8 @@ def _prepare_marshmallow_request(
     backup_extra: int = _MARSHMALLOW_BACKUP_COUNT,
 ) -> tuple[str, str, int | None, bool]:
     """Parse marshmallow request, returning `(clean_req, plan_query, target_drops, was_capped)`."""
-    clean_req, capped = _cap_marshmallow_request(request_text, max_count=max_count)
+    normalized_req = normalize_marshmallow_aliases(request_text)
+    clean_req, capped = _cap_marshmallow_request(normalized_req, max_count=max_count)
     low = clean_req.lower()
     if "marshmallow" not in low:
         return clean_req, clean_req, None, False
