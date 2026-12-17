@@ -290,7 +290,17 @@ def check_pocket_occupied(
             core_fg = np.ones(core_l.shape, dtype=bool)
         else:
             core_fg = fg_mask[r0:r1, c0:c1] | ((core_l >= 195.0) & (chroma_c <= 20.0))
-        min_fill_l = float(scfg.get("pocket_shaded_l_min", 62.0))
+        base_min_fill_l = float(scfg.get("pocket_shaded_l_min", 62.0))
+        low_light_ref_l = float(scfg.get("pocket_low_light_ref_l", 60.0))
+        low_light_floor_l = float(scfg.get("pocket_low_light_l_floor", 32.0))
+        frame_mean_l = float(np.mean(full_lab[..., 0]))
+        if low_light_ref_l > 0.0 and frame_mean_l < low_light_ref_l:
+            min_fill_l = max(
+                min(low_light_floor_l, base_min_fill_l),
+                base_min_fill_l * (frame_mean_l / low_light_ref_l),
+            )
+        else:
+            min_fill_l = base_min_fill_l
         fill_ratio = float(np.mean(core_fg & (core_l >= min_fill_l) & (chroma_c <= 30.0)))
         thresh = max(thresh, 0.45)
     else:

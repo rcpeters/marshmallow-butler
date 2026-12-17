@@ -424,6 +424,37 @@ def test_cocoa_pocket_check_rejects_shiny_empty_tpu_jaws() -> None:
     assert res_side.fill_ratio >= 0.85
 
 
+def test_cocoa_pocket_check_adapts_threshold_only_in_low_light() -> None:
+    """In dim frames (mean L < 60), shaded white treats pass; bright frames keep L>=62 guard."""
+    from src.skills.wrist_vision import check_pocket_occupied
+
+    cfg = _sample_wrist_cfg()
+    cfg["wrist_servo"]["pocket_uv"] = [262, 315]
+    cfg["wrist_servo"]["pocket_half_size_px"] = [28, 28]
+
+    # 1) Bright-light guard: dark L~52 patch (sRGB 50) between jaws over bright mat stays EMPTY (min_fill_l stays 62)
+    bright_frame = np.full((480, 640, 3), (170, 175, 170), dtype=np.uint8)
+    cv2.rectangle(bright_frame, (236, 288), (259, 343), (15, 15, 15), -1)
+    cv2.rectangle(bright_frame, (264, 288), (288, 343), (20, 20, 20), -1)
+    cv2.rectangle(bright_frame, (254, 290), (270, 340), (50, 50, 52), -1)
+    res_bright, _ = check_pocket_occupied(bright_frame, cfg, prefer_bright=True)
+    assert res_bright.occupied is False
+
+    # 2) Night/dim frame (sRGB 20 mat -> mean Lab L ~ 16 < 60): empty jaws still EMPTY
+    dim_empty = np.full((480, 640, 3), (20, 22, 20), dtype=np.uint8)
+    cv2.rectangle(dim_empty, (236, 288), (259, 343), (8, 8, 8), -1)
+    cv2.rectangle(dim_empty, (264, 288), (288, 343), (10, 10, 10), -1)
+    res_dim_empty, _ = check_pocket_occupied(dim_empty, cfg, prefer_bright=True)
+    assert res_dim_empty.occupied is False
+
+    # 3) Same dim frame with shaded marshmallow (sRGB 48 -> Lab L ~ 51 < 62) reports HOLD
+    dim_held = dim_empty.copy()
+    cv2.circle(dim_held, (262, 315), 20, (48, 48, 50), -1)
+    res_dim_held, _ = check_pocket_occupied(dim_held, cfg, prefer_bright=True)
+    assert res_dim_held.occupied is True
+    assert res_dim_held.fill_ratio >= 0.45
+
+
 def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp_path, monkeypatch) -> None:
     """On empty pocket, retry clears arm home, captures fresh overhead frame to locate moved marshmallow, and aborts instead of pretending to drop if retry still misses."""
     monkeypatch.setattr("src.main.save_debug_overlay", lambda *args, **kwargs: None)
