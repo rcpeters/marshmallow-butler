@@ -50,6 +50,7 @@ docker compose run --rm --service-ports robot-tools python3 -m src.main --mode v
 ## Deep Docs & Guides
 
 - **[PICKUPOVERVIEW.md](PICKUPOVERVIEW.md):** End-to-end walkthrough of mat and tall supply-bowl pick-and-drop (overhead planning, ArUco auto-recalibration, 3D cup/bowl fencing, wrist centering/hold checks, and cup release)
+- **[VOICEFLOW.md](VOICEFLOW.md):** User prompt routing, wake-name variations, fast-path/CSV joke triggers, and complete butler reply reference
 - **[PLAN.md](PLAN.md):** Detailed system architecture, full container/hardware flowchart, two-angle `-90°` / `-20°` IK flow, schemas, and phased setup
 - **[UTILITIES.md](UTILITIES.md):** Servo/arm calibration, `--pid` EEPROM tuning, `--xyz` micro-jog, gripper tactile tuning, ArUco mat alignment, and device pinning
 - **[config/hardware.yaml](config/hardware.yaml):** Link geometry, home pose, gripper profiles, and voice/ALSA settings

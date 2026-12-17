@@ -311,6 +311,7 @@ Install `pip install arduino-router-bridge` (`from arduino.router_bridge import 
 so101-ventuno-q/
 ├── README.md                 # Project overview & quick-run commands
 ├── PICKUPOVERVIEW.md         # End-to-end walkthrough of mat & tall supply-bowl pick-and-drop
+├── VOICEFLOW.md              # User prompt triggers, routing flowchart & complete butler reply reference
 ├── CALIBRATION.md            # Step-by-step zero-to-production arm, mat & wrist calibration guide
 ├── CAMERASETUP.md            # Ideal overhead/wrist camera mounting, FOV height, lighting & pinning
 ├── PLAN.md                   # Architecture & phased bring-up plan
