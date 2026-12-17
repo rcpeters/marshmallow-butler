@@ -231,6 +231,7 @@ workspace:
     non_marshmallow_grip_check_logic: "none"  # Skip post-lift abort on non-marshmallow toys (still uses tactile close on GRASP)
     max_regrab_attempts: 1
     debug_dir: "data"
+    pocket_history_max: 100   # Keep last 100 Closed-Jaw Pocket Check images in data/pocket_history/
     # -20 deg wrist servo calibrated via `calibrate_mat.py --calibrate-wrist --pitch -20` (dot=+0.07)
     pitched_20:
       enabled: true

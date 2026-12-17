@@ -3166,3 +3166,37 @@ def test_apply_v4l2_controls_from_hardware_config(monkeypatch) -> None:
         ["/usr/bin/v4l2-ctl", "-d", "/dev/video2", "--set-ctrl=auto_exposure=3"],
         ["/usr/bin/v4l2-ctl", "-d", "/dev/video2", "--set-ctrl=exposure_dynamic_framerate=1"],
     ]
+
+
+def test_save_pocket_debug_image_keeps_rolling_history(tmp_path) -> None:
+    """save_pocket_debug_image writes wrist_pocket_debug.jpg and retains only the newest max_history archive files."""
+    from src.config import load_hardware_config
+    from src.skills.wrist_vision import save_pocket_debug_image
+
+    img = np.full((64, 64, 3), 120, dtype=np.uint8)
+    saved_paths = []
+    for idx in range(5):
+        out = save_pocket_debug_image(
+            tmp_path,
+            img,
+            occupied=(idx % 2 == 0),
+            fill_ratio=0.1 * (idx + 1),
+            max_history=3,
+        )
+        assert out is not None
+        saved_paths.append(out)
+
+    assert (tmp_path / "wrist_pocket_debug.jpg").is_file()
+    hist_dir = tmp_path / "pocket_history"
+    remaining = sorted(hist_dir.glob("*.jpg"))
+    assert len(remaining) == 3
+    assert [p.name for p in remaining] == [p.name for p in saved_paths[-3:]]
+    assert "_HOLD_fill" in remaining[0].name or "_EMPTY_fill" in remaining[0].name
+
+    # max_history=0 skips archiving while still updating the latest wrist_pocket_debug.jpg
+    disabled_out = save_pocket_debug_image(tmp_path, img, occupied=True, fill_ratio=0.9, max_history=0)
+    assert disabled_out is None
+    assert len(list(hist_dir.glob("*.jpg"))) == 3
+
+    hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
+    assert hw_wrist["pocket_history_max"] == 100

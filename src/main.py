@@ -64,6 +64,7 @@ from src.skills.wrist_vision import (
     detect_target_in_wrist_frame,
     grip_delta_to_base_xy,
     resolve_wrist_servo_cfg,
+    save_pocket_debug_image,
 )
 from src.voice.audio_pipeline import WhisperASRClient
 from src.voice.gatekeeper import VoiceGatekeeper, fast_match_transcript
@@ -1741,8 +1742,15 @@ class DrinkAssistantOrchestrator:
             reference_open_bgr=open_frame,
             prefer_bright=(item_type is None or item_type == "marshmallow"),
         )
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_chk)
+        scfg = resolve_wrist_servo_cfg(self.cfg)
+        max_history = max(0, int(scfg.get("pocket_history_max", 100)))
+        save_pocket_debug_image(
+            debug_dir,
+            vis_chk,
+            occupied=chk.occupied,
+            fill_ratio=chk.fill_ratio,
+            max_history=max_history,
+        )
 
         if logic == "wrist_only" or not use_tactile:
             held = bool(chk.occupied)

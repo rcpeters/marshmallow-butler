@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -338,3 +340,36 @@ def check_pocket_occupied(
         2,
     )
     return WristGripCheck(occupied, fill_ratio, mean_ref_diff, "ok"), vis
+
+
+def save_pocket_debug_image(
+    debug_dir: Path,
+    vis_bgr: np.ndarray,
+    *,
+    occupied: bool,
+    fill_ratio: float,
+    max_history: int = 100,
+) -> Path | None:
+    """Write latest `wrist_pocket_debug.jpg` and keep a rolling archive of `max_history` images."""
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(debug_dir / "wrist_pocket_debug.jpg"), vis_bgr)
+    if max_history <= 0:
+        return None
+
+    hist_dir = debug_dir / "pocket_history"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    verdict = "HOLD" if occupied else "EMPTY"
+    base = f"{stamp}_{verdict}_fill{fill_ratio:.2f}"
+    out_path = hist_dir / f"{base}.jpg"
+    suffix = 1
+    while out_path.exists():
+        out_path = hist_dir / f"{base}_{suffix}.jpg"
+        suffix += 1
+    cv2.imwrite(str(out_path), vis_bgr)
+
+    hist_files = sorted(hist_dir.glob("*.jpg"))
+    if len(hist_files) > max_history:
+        for old_path in hist_files[:-max_history]:
+            old_path.unlink(missing_ok=True)
+    return out_path
