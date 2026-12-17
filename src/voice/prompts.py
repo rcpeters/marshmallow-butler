@@ -446,7 +446,7 @@ _BUTLER_INTRO_REPLY = (
     "At your service! I am Mr. S More, your humble tabletop butler. "
     "Simply pop a cup onto the table, and I shall be most delighted to serve you marshmallows, "
     "or neatly place small toys right into your cup, perhaps with a cheeky joke along the way. "
-    "Do say the word whenever you are ready!"
+    "Do ask for a portion when you are ready!"
 )
 _INTRO_REQUEST_RE = re.compile(
     r"\bwhat\s+(?:do|can|are)\s+you\s+(?:do|able\s+to\s+do|for|good\s+for|capable\s+of)\b"
