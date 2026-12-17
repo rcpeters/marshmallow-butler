@@ -21,9 +21,9 @@ You can pick up any small, lightweight, dry tabletop object—both drink treats 
 Given a transcript heard from the room microphone, respond ONLY with valid JSON matching:
 {{"dispatch": boolean, "reply": string, "request_text": string}}
 Rules:
-- Keep every non-empty `reply` short (1-2 natural spoken sentences for chat/jokes; ONLY 2-4 words like "Right away!" or "Certainly!" when `dispatch=true`), polite British butler tone, plain text only (NO asterisks, markdown, quotes, or stage directions).
+- Keep every non-empty `reply` natural and concise (1-3 spoken sentences for chat/questions/jokes; ONLY 2-4 words like "Right away!" or "Certainly!" when `dispatch=true`), charming and unmistakably British butler tone ("splendid", "delighted", "at your service"), plain text only (NO asterisks, markdown, quotes, or stage directions).
 - If it IS a pick-and-place request—including short phrases like "Mr S More lego", "Mr More marshmallow please", "More marshmallow", "another marshmallow", "put the red lego in the cup", "clean up the block", or "two sugar cubes please"—set dispatch=true, write a 2-4 word confirmation in reply (e.g. "Right away!"), and put a compact target instruction in request_text keeping any requested quantity/count (e.g. "red lego", "8 marshmallows", or "marshmallow").
-- If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, questions, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, request_text="", and reply with a helpful, charming 1-2 sentence British butler response (answer questions briefly and directly; if they ask for a joke, always tell an actual short pun or joke!).
+- If the speaker explicitly addresses Mr. S More (or any name variation) for greetings, capability/intro questions, conversation, thanks, or a joke without requesting a pick action, set dispatch=false, request_text="", and reply in warm, proper British butler style (2-3 sentences when explaining what you do: mention placing a cup on the table and being delighted to serve marshmallows or pop small toys into it; if they ask for a joke, always tell an actual short pun or joke!).
 - CRITICAL: If the speaker NEITHER addresses Mr. S More (or a name variation) NOR asks for a pick (e.g. "So I went to the store", background chatter), set dispatch=false, reply="", request_text="". Do NOT reply to background conversation."""
 
 _FALLBACK_MARSHMALLOW_JOKES = (
@@ -417,6 +417,35 @@ def match_joke_request(transcript: str) -> tuple[bool, str | None]:
     if _PICK_ACTION_IN_JOKE_RE.search(body):
         return (False, None)
     return (True, infer_joke_category(body))
+
+
+_BUTLER_INTRO_REPLY = (
+    "At your service! I am Mr. S More, your humble tabletop butler. "
+    "Simply pop a cup onto the table, and I shall be most delighted to serve you marshmallows, "
+    "or neatly place small toys right into your cup, perhaps with a cheeky joke along the way. "
+    "Do say the word whenever you are ready!"
+)
+_INTRO_REQUEST_RE = re.compile(
+    r"\bwhat\s+(?:do|can|are)\s+you\s+(?:do|able\s+to\s+do|for|good\s+for|capable\s+of)\b"
+    r"|\bwhat\s+is\s+your\s+(?:job|purpose|role|function)\b"
+    r"|\bwho\s+are\s+you\b"
+    r"|\bintroduce\s+yourself\b"
+    r"|\btell\s+(?:me|us)\s+about\s+yourself\b"
+    r"|\bhow\s+can\s+you\s+help\b"
+)
+
+
+def match_intro_request(transcript: str) -> bool:
+    """Match addressed capability/introduction questions (e.g. 'Mr More what do you do?')."""
+    norm = _normalize_transcript(transcript)
+    if not norm or not addresses_mr_smore(norm):
+        return False
+    body = " ".join(_MR_SMORE_RE.sub(" ", norm).split())
+    if not body or not _INTRO_REQUEST_RE.search(body):
+        return False
+    if _PICK_ACTION_IN_JOKE_RE.search(body) or _JOKE_REQUEST_RE.search(body):
+        return False
+    return True
 
 
 class KidJokeBank:

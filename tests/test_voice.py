@@ -2030,3 +2030,34 @@ def test_marshmallow_reach_block_speaks_out_of_reach_reply(tmp_path) -> None:
         "I do beg your pardon, but the marshmallows appear to be just beyond my reach. "
         "Might I trouble you to place them a little closer, and well clear of the cups?"
     )
+
+
+def test_intro_question_returns_verbose_british_butler_reply_without_gemma(monkeypatch) -> None:
+    """Addressed capability/intro questions reply in British butler style mentioning cup, marshmallows, and small toys."""
+    import httpx
+    from src.voice.prompts import _BUTLER_INTRO_REPLY, match_intro_request
+
+    assert match_intro_request("Mr More what do you do?") is True
+    assert match_intro_request("Mr. S'mores, what can you do?") is True
+    assert match_intro_request("Mr. S More, who are you?") is True
+    assert match_intro_request("Mr. S More, introduce yourself") is True
+    assert match_intro_request("What do you do?") is False
+    assert match_intro_request("Mr. S More, tell me a joke") is False
+
+    def _fail_http(*_args, **_kwargs):
+        raise AssertionError("Gemma HTTP client must not be called for intro questions")
+
+    monkeypatch.setattr(httpx, "Client", _fail_http)
+
+    gk = VoiceGatekeeper({
+        "gemma_api_url": "http://127.0.0.1:9/v1/chat/completions",
+        "gemma_model": "gemma-4-E2B_q4_0-it",
+        "tts_api_url": "http://127.0.0.1:9/speak",
+        "mute_padding_s": 0.0,
+    })
+    dec = gk.evaluate_transcript("Mr More what do you do?")
+    assert dec.dispatch is False
+    assert dec.request_text == ""
+    assert dec.reply == _BUTLER_INTRO_REPLY
+    low = dec.reply.lower()
+    assert "cup" in low and "marshmallow" in low and "small toys" in low

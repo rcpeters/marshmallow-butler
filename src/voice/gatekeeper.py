@@ -14,6 +14,7 @@ from typing import Any, Iterator
 import httpx
 
 from src.voice.prompts import (
+    _BUTLER_INTRO_REPLY,
     GatekeeperDecision,
     KidJokeBank,
     addresses_mr_smore,
@@ -21,6 +22,7 @@ from src.voice.prompts import (
     extract_joke_subject,
     fallback_item_joke,
     fast_match_transcript,
+    match_intro_request,
     match_joke_request,
     parse_gatekeeper_json,
     should_evaluate_transcript,
@@ -217,12 +219,18 @@ class VoiceGatekeeper:
                 reply=self.get_csv_joke(joke_category),
                 request_text="",
             )
+        if match_intro_request(text):
+            return GatekeeperDecision(
+                dispatch=False,
+                reply=_BUTLER_INTRO_REPLY,
+                request_text="",
+            )
 
         payload = {
             "model": self.gemma_model,
             "messages": build_gatekeeper_messages(text),
             "temperature": 0.25,
-            "max_tokens": 110,
+            "max_tokens": 160,
             "response_format": {"type": "json_object"},
         }
         with httpx.Client(timeout=timeout_s) as client:
