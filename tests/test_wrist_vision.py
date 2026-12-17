@@ -2974,7 +2974,8 @@ def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> N
     hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
     assert hw_wrist["verify_pocket_item_types"] == ["marshmallow"]
     assert hw_wrist["nudge_item_types"] == ["marshmallow"]
-    assert hw_wrist["pocket_uv"] == [312, 352]
+    assert hw_wrist["pocket_uv"] == [312, 356]
+    assert hw_wrist["pocket_half_size_px"] == [26, 36]
     assert hw_wrist["grip_check_logic"] == "wrist_only"
 
 

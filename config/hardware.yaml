@@ -214,8 +214,8 @@ workspace:
   wrist_servo:
     enabled: true             # Calibrated via `calibrate_mat.py --calibrate-wrist --pitch -90` at (0.200, 0) (dot=-0.05)
     pinch_uv: [352, 141]      # Closed-tip [~297,155] shifted +55px (~14.5mm) toward moving jaw & -14px (-4mm X) back
-    pocket_uv: [312, 352]     # Centered in held TPU jaw gap (+19px toward moving right jaw from 0%-closed seam u~293)
-    pocket_half_size_px: [28, 28]
+    pocket_uv: [312, 356]     # Centered in held TPU jaw gap (+19px toward moving right jaw from 0%-closed seam u~293)
+    pocket_half_size_px: [26, 36]
     roi_radius_px: [110, 95]
     mm_per_px: 0.2648         # Updated by `calibrate_mat.py --calibrate-wrist --pitch -90`
     u_axis_to_grip: [-0.007, -0.926]
