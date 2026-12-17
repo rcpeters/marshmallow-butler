@@ -473,7 +473,7 @@ def match_intro_request(transcript: str) -> bool:
 
 _BUTLER_HOW_TO_REPLY = (
     "Oh, do be a dear and place your cup upon the table, and I shall most "
-    "happily serve you marshmallows or play with small toys!"
+    "happily serve you marshmallows or play with small toys! Just ask for a portion when ready!"
 )
 
 _HOW_TO_REQUEST_RE = re.compile(

@@ -96,7 +96,7 @@ When a transcript is addressed to Mr. S More (`addresses_mr_smore`), contains a 
 
 ### 3.5 Capability, Intro & How-To Questions (`match_intro_request`, `match_how_to_request`)
 - **Capability & intro (`match_intro_request`)**: When addressed to Mr. S More without a pick verb or joke keyword (e.g. `"Mr More, what do you do?"`, `"Mr. S More, who are you?"`), `match_intro_request()` intercepts locally and returns `_BUTLER_INTRO_REPLY` (explaining in full British butler style that placing a cup on the table lets him serve marshmallows or neatly place small toys inside).
-- **User how-to (`match_how_to_request`)**: When asked what the user should do or how to start without a pick/joke intent (e.g. `"Mr More what do I do?"`, `"Mr. S More, where do I put my cup?"`), `match_how_to_request()` intercepts locally and returns `_BUTLER_HOW_TO_REPLY` (`"Oh, do be a dear and place your cup upon the table, and I shall most happily serve you marshmallows or play with small toys!"`).
+- **User how-to (`match_how_to_request`)**: When asked what the user should do or how to start without a pick/joke intent (e.g. `"Mr More what do I do?"`, `"Mr. S More, where do I put my cup?"`), `match_how_to_request()` intercepts locally and returns `_BUTLER_HOW_TO_REPLY` (`"Oh, do be a dear and place your cup upon the table, and I shall most happily serve you marshmallows or play with small toys! Just ask for a portion when ready!"`).
 
 ---
 
@@ -123,7 +123,7 @@ When a transcript is addressed to Mr. S More (`addresses_mr_smore`), contains a 
 | **Overhead capture / plan error** | `"Beg pardon, I had trouble checking the tabletop camera just now."` | `_handle_request_flow` ([src/main.py](src/main.py)) |
 | **Pick dispatch ack (voice)** | `"Right away!"` (fast path) or Gemma's 2–4 word `reply` (`"Certainly!"`) — spoken concurrently while `plan_task` runs | `fast_match_transcript` ([src/voice/prompts.py](src/voice/prompts.py)), `VoiceGatekeeper` |
 | **Addressed intro / capability question** | `"At your service! I am Mr. S More, your humble tabletop butler. Simply pop a cup onto the table, and I shall be most delighted to serve you marshmallows, or neatly place small toys right into your cup, perhaps with a cheeky joke along the way. Do ask for a portion when you are ready!"` | `_BUTLER_INTRO_REPLY` / `match_intro_request` ([src/voice/prompts.py](src/voice/prompts.py)) |
-| **Addressed user how-to question** | `"Oh, do be a dear and place your cup upon the table, and I shall most happily serve you marshmallows or play with small toys!"` | `_BUTLER_HOW_TO_REPLY` / `match_how_to_request` ([src/voice/prompts.py](src/voice/prompts.py)) |
+| **Addressed user how-to question** | `"Oh, do be a dear and place your cup upon the table, and I shall most happily serve you marshmallows or play with small toys! Just ask for a portion when ready!"` | `_BUTLER_HOW_TO_REPLY` / `match_how_to_request` ([src/voice/prompts.py](src/voice/prompts.py)) |
 | **Concurrent item joke (voice)** | Instant subject-matched or marshmallow pun from `data/kid_jokes.csv` (or fallback pun), queued right after ack while `plan_task` runs | `generate_item_joke` ([src/voice/gatekeeper.py](src/voice/gatekeeper.py)), `_handle_request_flow` |
 | **`> 5` marshmallows requested** | `"Sorry, the maximum is 5 marshmallows. I'm fetching five for you now."` | `_MAX_MARSHMALLOWS_REPLY` ([src/main.py](src/main.py)) |
 | **3 consecutive misses or shortfall replan** | `"Oh dear, please let me try again."` | `_RETRY_PLAN_REPLY` ([src/main.py](src/main.py)) |
