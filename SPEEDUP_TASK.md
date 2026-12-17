@@ -56,9 +56,9 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
   - **Where:** `PlanResponse` / `PickDropAction` / `GeminiHydrogenBrain` ([src/brain/gemini_hydrogen.py](src/brain/gemini_hydrogen.py)) and `brain` / `workspace` ([config/hardware.yaml](config/hardware.yaml))
   - **Change:**
     - [x] `2.1` Hoist shared scene fields (`cup_point`, `cup_box`, `cup_height_mm`, `bowl_box`, `bowl_rim_height_mm`, `item_center_z_mm`) to top-level defaults on `PlanResponse` (keeping optional per-action overrides) so `7` actions don't repeat identical cup/bowl JSON 7×.
-    - [x] `2.2` Make `grasp_p1`/`grasp_p2` optional for round symmetric `marshmallow` picks (already `roll=0.0deg` with width from `pick_box`).
+    - [x] `2.2` Make `grasp_p1`/`grasp_p2` optional for round symmetric `marshmallow` picks (already `roll=0.0deg` with width from `pick_box`). **Verified on `ventuno-1-rcpeters` (`scripts/bench_plan_thinking.py`, `data/ab_overhead.jpg`, `5` actions = `2` primary + `3` backups):** `plan_task` median dropped from `10.09 s` -> **`6.35 s`** (`6.29s / 6.35s / 7.90s`, **`-3.74 s` / `-37%`**, `3/3` `-90.0°` IK/fence OK).
     - [ ] `2.3` Trim `marshmallow_backup_candidates` (`3 -> 1` or `2`, especially on `3–5` marshmallow requests so asking for `4` emits `5` actions instead of `7`).
-    - [ ] `2.4` Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` (or `thinking_budget=0` if supported by `gemini-4-hydrogen`) on the robot.
+    - [x] `2.4` Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` / `thinking_budget=0` on `gemini-4-hydrogen`. **Benchmarked (`2026-12-17`):** `gemini-4-hydrogen` rejects `ThinkingLevel.MINIMAL` (`400 INVALID_ARGUMENT`); `thinking_budget=0` (`5.00 s`, `535` thought tokens) and `thinking_level=low` + `media_resolution=low` (`5.05 s`, `465` thought tokens) on 2-action plans still hit a `~465–535` thought-token floor. Keeping **`thinking_level: "low"`** and **`media_resolution: "medium"`** is optimal for pick accuracy.
 
 - [ ] **#3 — Idle overhead scene pre-plan cache with pixel-diff invalidation** *(est. `~8–10 s` saved when tabletop is stationary — `< 2 s` to first pick)*
   - **Where:** `DrinkAssistantOrchestrator` ([src/main.py](src/main.py)) & `DualCameraRig` ([src/hardware/cameras.py](src/hardware/cameras.py))
@@ -79,8 +79,9 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 ---
 
 ## Expected Impact Summary
-- **Current verified baseline (`#1 + #4 + #6`, warm cup/bowl):** **`12.49 s`** from transcript to `GRASP_MARSHMALLOW` (down from `17.67 s`).
-- **With `#2 + #5` (compact schema/thinking + adaptive move durations):** **`~6–8 s`** (`moved` or `warm` cup) from transcript to `GRASP_MARSHMALLOW`.
+- **Pre-`#2` baseline (`#1 + #4 + #6`, warm cup/bowl):** **`12.49 s`** from transcript to `GRASP_MARSHMALLOW` (down from `17.67 s`).
+- **Post-`#2.1/#2.2` verified `plan_task` median (`6.35 s` + `2.40 s` local work):** **`~8.75 s`** on warm cup/bowl (`-3.74 s`).
+- **With `#2.3 + #5` (fewer backups + lazy IK & adaptive move durations):** **`~7–8 s`** (`moved` or `warm` cup) from transcript to `GRASP_MARSHMALLOW`.
 - **With `#3` (stationary tabletop pre-plan cache hit):** **`~2.4 s`** (under `2.5 s`) from transcript to `GRASP_MARSHMALLOW`.
 
 ---
@@ -90,4 +91,5 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 - [x] **Startup ASR + cup/bowl pre-measure overlap (`workspace.startup_premeasure: true`):** Caches stationary cup and bowl dimensions silently in parallel with Whisper ASR initialization before voice listening starts.
 - [x] **Low-light wrist capture retry fix (`is_frame_blank_or_washed_out` `std_luma < 6.5`):** Eliminates unnecessary 1.5 s blank-frame retry stalls on dim shadowed wrist frames (paired with V4L2 `exposure_dynamic_framerate: 1`).
 - [x] **Overhead ArUco auto-calibration on clear lens checks (`aruco.auto_recalibrate: true`):** Solves 6/6 markers (`~0.14 s`, folded into `capture=0.15s`) so camera nudges stay calibrated (`drift=0.5mm`) with zero separate pre-run calibration command.
-- [x] **Recentered tall-rectangle wrist pocket ROI (`pocket_uv: [312, 356]`, `pocket_half_size_px: [26, 36]`):** Centers inside the held jaw gap, eliminating false-empty pocket retries (`fill=1.00` and `fill=0.59` on first try).
+- [x] **Recentered tall-rectangle wrist pocket ROI (`pocket_uv: [309, 356]`, `pocket_half_size_px: [26, 36]`):** Centers inside the held jaw gap, eliminating false-empty pocket retries (`fill=1.00` and `fill=0.59` on first try).
+- [x] **Daylight empty-gap rejection & 100-frame pocket history (`pocket_history_max: 100`):** Raises `min_fill_l` above unobstructed dark mat lightness (`mat_l + 24`, `chroma <= 14`) to eliminate daylight empty-gap false positives, and archives the last 100 checks to `data/pocket_history/`.
