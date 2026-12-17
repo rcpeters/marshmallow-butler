@@ -301,7 +301,22 @@ def check_pocket_occupied(
             )
         else:
             min_fill_l = base_min_fill_l
-        fill_ratio = float(np.mean(core_fg & (core_l >= min_fill_l) & (chroma_c <= 30.0)))
+        # Lift threshold above the surrounding dark mat in bright daylight so an empty jaw gap stays EMPTY
+        sy0 = max(0, y0 - 70)
+        sy1 = min(h_img, max(sy0 + 10, y0 - 20))
+        side_strips = (
+            full_lab[sy0:sy1, max(0, x0 - 120) : max(1, x0 - 40), 0],
+            full_lab[sy0:sy1, min(w_img - 1, x1 + 40) : min(w_img, x1 + 120), 0],
+        )
+        side_meds = [float(np.median(s)) for s in side_strips if s.size >= 30]
+        if side_meds:
+            mat_l = min(side_meds)
+            dark_mat_max_l = float(scfg.get("pocket_dark_mat_max_l", 115.0))
+            mat_l_margin = float(scfg.get("pocket_mat_l_margin", 24.0))
+            if mat_l < dark_mat_max_l:
+                min_fill_l = max(min_fill_l, mat_l + mat_l_margin)
+        chroma_max = float(scfg.get("pocket_chroma_max", 14.0))
+        fill_ratio = float(np.mean(core_fg & (core_l >= min_fill_l) & (chroma_c <= chroma_max)))
         thresh = max(thresh, 0.45)
     else:
         center_w = max(8, int(pocket.shape[1] * 0.55))

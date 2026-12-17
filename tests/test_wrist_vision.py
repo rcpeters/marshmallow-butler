@@ -455,6 +455,34 @@ def test_cocoa_pocket_check_adapts_threshold_only_in_low_light() -> None:
     assert res_dim_held.fill_ratio >= 0.45
 
 
+def test_cocoa_pocket_check_rejects_daylight_empty_mat_gap_between_jaws() -> None:
+    """In bright daylight, an empty jaw gap showing grey/reddish mat reports EMPTY even with a white mug beside the jaw."""
+    from src.skills.wrist_vision import check_pocket_occupied
+
+    cfg = _sample_wrist_cfg()
+    cfg["wrist_servo"]["pocket_uv"] = [309, 356]
+    cfg["wrist_servo"]["pocket_half_size_px"] = [26, 36]
+
+    # Daylight dark-grey mat (BGR (67,79,62), Lab L~74) with an empty open gap revealing grey+reddish mat
+    empty = np.full((480, 640, 3), (67, 79, 62), dtype=np.uint8)
+    empty[355:440, 260:370] = (84, 69, 95)  # reddish-grey inner mat arc (L~83, chroma~16)
+    cv2.rectangle(empty, (268, 318), (294, 396), (12, 12, 12), -1)  # fixed left TPU jaw
+    cv2.rectangle(empty, (324, 318), (350, 396), (16, 16, 16), -1)  # right closed TPU jaw leaving ~30px empty gap
+    # Simulate a bright white mug / marshmallow bowl occupying the left flank strip
+    empty[:, :260] = (245, 245, 245)
+
+    res_empty, _ = check_pocket_occupied(empty, cfg, prefer_bright=True)
+    assert res_empty.occupied is False
+    assert res_empty.fill_ratio < 0.20
+
+    # Held white/shaded marshmallow filling the same jaw gap passes cleanly
+    held = empty.copy()
+    cv2.rectangle(held, (296, 326), (322, 392), (125, 125, 128), -1)
+    res_held, _ = check_pocket_occupied(held, cfg, prefer_bright=True)
+    assert res_held.occupied is True
+    assert res_held.fill_ratio >= 0.60
+
+
 def test_orchestrator_retry_relocates_via_overhead_and_aborts_if_still_empty(tmp_path, monkeypatch) -> None:
     """On empty pocket, retry clears arm home, captures fresh overhead frame to locate moved marshmallow, and aborts instead of pretending to drop if retry still misses."""
     monkeypatch.setattr("src.main.save_debug_overlay", lambda *args, **kwargs: None)
@@ -2974,7 +3002,7 @@ def test_pocket_check_runs_only_for_marshmallows_with_bright_mode(tmp_path) -> N
     hw_wrist = load_hardware_config("config/hardware.yaml")["workspace"]["wrist_servo"]
     assert hw_wrist["verify_pocket_item_types"] == ["marshmallow"]
     assert hw_wrist["nudge_item_types"] == ["marshmallow"]
-    assert hw_wrist["pocket_uv"] == [312, 356]
+    assert hw_wrist["pocket_uv"] == [309, 356]
     assert hw_wrist["pocket_half_size_px"] == [26, 36]
     assert hw_wrist["grip_check_logic"] == "wrist_only"
 
