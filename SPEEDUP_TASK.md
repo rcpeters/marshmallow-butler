@@ -1,8 +1,31 @@
 # Speedup Task List — Transcript to First Grasp (`SO-101` / `Mr. S More`)
 
-Previous speedups (`#1–#6` in v1) eliminated the 10 s ASR flush stall, Gemma gatekeeper delay (`0 ms` fast-match), synchronous measurement speech (`"One moment..."` now concurrent), bowl re-measurement (`shift=1.9mm` cache hit), and the post-inspect `move_home()` fold. In the latest benchmark (`Four marshmallows please.`), getting from transcript (`00:57:21.18`) to `GRASP_MARSHMALLOW` (`00:57:38.85`) still takes **`17.67 s`**, with **77% (`13.71 s`)** spent waiting on Gemini (`plan_task` + `measure_cup`).
+Previous speedups (`#1–#6` in v1 plus startup cup/bowl pre-measurement, `#1` pipelined cup measure, `#4` low-res cup/bowl measure, `#6` `[TIMING]` logging, and tall-rectangle pocket ROI) eliminated the 10 s ASR flush stall, Gemma gatekeeper delay (`0 ms` fast-match), synchronous measurement speech, synchronous `CUP_INSPECT` wait (`3.41 s -> 0.00 s` warm cache hit), false-empty pocket retries, and the post-inspect `move_home()` fold. In the latest benchmark (`2 marshmallows` on `2026-12-17`), getting from transcript (`22:01:05.01`) to `GRASP_MARSHMALLOW` (`22:01:17.50`) dropped from **`17.67 s` -> `12.49 s`** (`-5.18 s` / `-29%`), with **`81%` (`10.09 s`)** now spent in Gemini `plan_task` alone.
 
-## Baseline Voice Benchmark (`2026-12-07 00:57:21.176 -> 00:57:38.847`)
+## Latest Voice Benchmark (`2026-12-17 22:01:05.009 -> 22:01:30.621`)
+
+Request: `"2 marshmallows"` -> fast-matched `'put 2 marshmallows in the cup'` (both cup & bowl cached; 5 planned actions = 2 primary + 3 backups; `-80.0°` pitched bowl picks -> `-20.0°` cup drops).
+
+| Phase | Timestamps | Duration | Share | What Happened |
+|---|---|---:|---:|---|
+| **1. Overhead capture + ArUco auto-cal (`capture=0.15s`)** | `22:01:05.009 -> 22:01:05.145` | **0.14 s** | **1.1%** | Fast-match (`0 ms`); `"Right away!"` + CSV joke overlapped concurrently; `6/6` ArUco markers solved (`drift=0.5mm`, `reproj=0.29mm`, `k1=-0.235`) |
+| **2. Gemini `plan_task` (`plan=10.09s`)** | `22:01:05.145 -> 22:01:15.249` | **10.10 s** | **80.9%** | `gemini-4-hydrogen` (`low` thinking, `800px` medium-res, `5` actions: 2 primary + 3 backups) |
+| **3. Cup & bowl cache hits (`measure=0.00s`)** | `22:01:15.249 -> 22:01:15.287` | **0.04 s** | **0.3%** | Cup cache hit (`height=95mm, diam=82mm, shift=7.7mm <= 45mm`), bowl cache hit (`rim=60mm, diam=155mm, shift=0.3mm <= 45mm`) |
+| **4. Phase A IK (Actions 1–2, `ik=0.18s`)** | `22:01:15.287 -> 22:01:15.470` | **0.18 s** | **1.4%** | Fence-checked IK solved upfront (`pick_pitch=-80.0°`, `cup_pitch=-20.0°`, `wrist_roll=0.0°`) |
+| **5. `PRE_GRASP` move (`move=1.42s`)** | `22:01:15.470 -> 22:01:16.888` | **1.42 s** | **11.4%** | Torque re-enable + `PRE_GRASP` (skipped wrist XY nudge for `-80.0°` pitched bowl pick) |
+| **6. `DESCEND` (`0.61 s`)** | `22:01:16.888 -> 22:01:17.495` | **0.61 s** | **4.9%** | Continuous 8-knot descent (`0.60 s`) to `GRASP_MARSHMALLOW` |
+
+Exact runtime telemetry:
+`[TIMING] total=11.88s | capture=0.15s plan=10.09s measure_move=0.00s measure_wait=0.00s ik=0.18s move=1.42s`
+
+### Key Totals & Diagnosis (`2026-12-17`)
+- **Transcript -> `PRE_GRASP`:** **`10.46 s`** (was `15.66 s`)
+- **Transcript -> `DESCEND_STEP_1`:** **`11.88 s`** (was `17.06 s`)
+- **Transcript -> `GRASP_MARSHMALLOW`:** **`12.49 s`** (was `17.67 s`)
+- **Full 2-marshmallow cycle (`Transcript` -> `RETURN_HOME` complete):** **`25.61 s`** (`Action 1` `6.54 s` with `POCKET_CHECK fill=1.00`; `Action 2` `6.79 s` with `POCKET_CHECK fill=0.59`; `RETURN_HOME` `1.82 s`; zero retries).
+- **Primary Bottleneck:** `plan_task` (`10.09 s`) is now **`81%`** of transcript-to-grasp time; all non-Gemini work before `GRASP_MARSHMALLOW` totals just **`2.40 s`**.
+
+## Previous Baseline Voice Benchmark (`2026-12-07 00:57:21.176 -> 00:57:38.847`)
 
 Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in the cup'` (bowl cached, cup measured on demand, 7 planned actions -> 4 primary + backups).
 
@@ -56,8 +79,9 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 ---
 
 ## Expected Impact Summary
-- **With `#1 + #2 + #4 + #5` (always-live planning, moved cup):** `17.7 s -> ~7–9 s` (warm cup: `~5–6 s`) from transcript to `GRASP_MARSHMALLOW`.
-- **With `#3` (stationary tabletop pre-plan cache hit):** `17.7 s -> ~1.5–2.5 s` from transcript to `GRASP_MARSHMALLOW`.
+- **Current verified baseline (`#1 + #4 + #6`, warm cup/bowl):** **`12.49 s`** from transcript to `GRASP_MARSHMALLOW` (down from `17.67 s`).
+- **With `#2 + #5` (compact schema/thinking + adaptive move durations):** **`~6–8 s`** (`moved` or `warm` cup) from transcript to `GRASP_MARSHMALLOW`.
+- **With `#3` (stationary tabletop pre-plan cache hit):** **`~2.4 s`** (under `2.5 s`) from transcript to `GRASP_MARSHMALLOW`.
 
 ---
 
@@ -65,3 +89,5 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 - [x] **Local CSV joke bank (`data/kid_jokes.csv`):** Instant category-matched direct jokes (zero Gemma latency) and immediate concurrent item jokes played right after `"Right away!"` while `plan_task` runs.
 - [x] **Startup ASR + cup/bowl pre-measure overlap (`workspace.startup_premeasure: true`):** Caches stationary cup and bowl dimensions silently in parallel with Whisper ASR initialization before voice listening starts.
 - [x] **Low-light wrist capture retry fix (`is_frame_blank_or_washed_out` `std_luma < 6.5`):** Eliminates unnecessary 1.5 s blank-frame retry stalls on dim shadowed wrist frames (paired with V4L2 `exposure_dynamic_framerate: 1`).
+- [x] **Overhead ArUco auto-calibration on clear lens checks (`aruco.auto_recalibrate: true`):** Solves 6/6 markers (`~0.14 s`, folded into `capture=0.15s`) so camera nudges stay calibrated (`drift=0.5mm`) with zero separate pre-run calibration command.
+- [x] **Recentered tall-rectangle wrist pocket ROI (`pocket_uv: [312, 356]`, `pocket_half_size_px: [26, 36]`):** Centers inside the held jaw gap, eliminating false-empty pocket retries (`fill=1.00` and `fill=0.59` on first try).
