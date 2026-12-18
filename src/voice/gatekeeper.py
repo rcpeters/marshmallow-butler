@@ -238,7 +238,7 @@ class VoiceGatekeeper:
             "model": self.gemma_model,
             "messages": build_gatekeeper_messages(text),
             "temperature": 0.25,
-            "max_tokens": 160,
+            "max_tokens": 90,
             "response_format": {"type": "json_object"},
         }
         with httpx.Client(timeout=timeout_s) as client:
@@ -254,10 +254,10 @@ class VoiceGatekeeper:
         return decision
 
     def warmup_llm(self, timeout_s: float = 60.0) -> None:
-        """Best-effort warmup call so llamacpp-npu-runner loads Gemma onto HTP0 before listening."""
+        """Best-effort warmup call so llamacpp-npu-runner loads Gemma and caches the system prompt onto HTP0."""
         payload = {
             "model": self.gemma_model,
-            "messages": [{"role": "user", "content": "ok"}],
+            "messages": build_gatekeeper_messages("ok"),
             "max_tokens": 1,
             "temperature": 0.25,
         }

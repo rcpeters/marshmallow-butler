@@ -67,6 +67,64 @@ def test_parse_gatekeeper_json_strips_fences() -> None:
     assert decision.reply == "On it!"
     assert decision.request_text == "put one marshmallow in the cup"
 
+    # Compact schema: d/r/q keys, default "Right away!" on dispatch without reply, and minimal chatter {"d":false}
+    compact_dispatch = parse_gatekeeper_json('{"d":true,"q":"7 marshmallows"}')
+    assert compact_dispatch == GatekeeperDecision(
+        dispatch=True,
+        reply="Right away!",
+        request_text="7 marshmallows",
+    )
+    compact_chatter = parse_gatekeeper_json('{"d":false}')
+    assert compact_chatter == GatekeeperDecision(dispatch=False, reply="", request_text="")
+    compact_chat = parse_gatekeeper_json('{"d":false,"r":"Splendid!"}')
+    assert compact_chat == GatekeeperDecision(dispatch=False, reply="Splendid!", request_text="")
+
+
+def test_warmup_llm_caches_system_prompt_and_uses_compact_token_cap(monkeypatch) -> None:
+    """warmup_llm pre-fills _GEMMA_SYSTEM_PROMPT and evaluate_transcript caps output at 90 tokens."""
+    import httpx
+    from src.voice.prompts import build_gatekeeper_messages
+
+    posted_payloads: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": '{"d":true,"q":"red lego"}'}}]}
+
+    class _FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def post(self, _url: str, json: dict):  # noqa: A002
+            posted_payloads.append(json)
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    gk = VoiceGatekeeper({
+        "gemma_api_url": "http://127.0.0.1:9/v1/chat/completions",
+        "gemma_model": "gemma-4-E2B_q4_0-it",
+        "tts_api_url": "http://127.0.0.1:9/speak",
+        "mute_padding_s": 0.0,
+    })
+    gk.warmup_llm()
+    dec = gk.evaluate_transcript("Mr More red lego please")
+
+    assert len(posted_payloads) == 2
+    assert posted_payloads[0]["messages"] == build_gatekeeper_messages("ok")
+    assert posted_payloads[1]["max_tokens"] == 90
+    assert dec == GatekeeperDecision(dispatch=True, reply="Right away!", request_text="red lego")
+
 
 def test_voice_pipeline_protocols_and_gatekeeper_helpers() -> None:
     thought_raw = '<think>considering request</think>\n{"dispatch": true, "reply": "On it!", "request_text": "put a marshmallow in the cup"}'
