@@ -58,7 +58,7 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
     - [x] `2.1` Hoist shared scene fields (`cup_point`, `cup_box`, `cup_height_mm`, `bowl_box`, `bowl_rim_height_mm`, `item_center_z_mm`) to top-level defaults on `PlanResponse` (keeping optional per-action overrides) so `7` actions don't repeat identical cup/bowl JSON 7×.
     - [x] `2.2` Make `grasp_p1`/`grasp_p2` optional for round symmetric `marshmallow` picks (already `roll=0.0deg` with width from `pick_box`). **Verified on `ventuno-1-rcpeters` (`scripts/bench_plan_thinking.py`, `data/ab_overhead.jpg`, `5` actions = `2` primary + `3` backups):** `plan_task` median dropped from `10.09 s` -> **`6.35 s`** (`6.29s / 6.35s / 7.90s`, **`-3.74 s` / `-37%`**, `3/3` `-90.0°` IK/fence OK).
     - [ ] `2.3` Trim `marshmallow_backup_candidates` (`3 -> 1` or `2`, especially on `3–5` marshmallow requests so asking for `4` emits `5` actions instead of `7`).
-    - [x] `2.4` Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` / `thinking_budget=0` on `gemini-4-hydrogen`. **Benchmarked (`2026-12-17`):** `gemini-4-hydrogen` rejects `ThinkingLevel.MINIMAL` (`400 INVALID_ARGUMENT`); `thinking_budget=0` (`5.00 s`, `535` thought tokens) and `thinking_level=low` + `media_resolution=low` (`5.05 s`, `465` thought tokens) on 2-action plans still hit a `~465–535` thought-token floor. Keeping **`thinking_level: "low"`** and **`media_resolution: "medium"`** is optimal for pick accuracy.
+    - [x] `2.4` Lower `plan_image_max_width` (`800 -> 640`), `plan_jpeg_quality` (`78 -> 72`), and benchmark `media_resolution: "low"` and `thinking_level: "minimal"` / `thinking_budget=0` on `gemini-4-hydrogen` / `gemini-4-helium`. **Benchmarked (`2026-12-17` & `2026-12-18`):** `gemini-4-hydrogen` rejects `ThinkingLevel.MINIMAL` (`400 INVALID_ARGUMENT`) and hits a `~465–535` thought-token floor. Switching `brain.model` to **`gemini-4-helium`** with **`thinking_level: "minimal"`** (and `verify_thinking_level: "minimal"`, keeping `media_resolution: "medium"`) cut `plan_task` median from **`6.30 s` -> `3.80 s`** (`2.73–4.17 s`, `3/3` `-90°` IK/fence OK, `3.9 mm` pick delta vs `gemini-4-hydrogen:low`).
 
 - [ ] **#3 — Idle overhead scene pre-plan cache with pixel-diff invalidation** *(est. `~8–10 s` saved when tabletop is stationary — `< 2 s` to first pick)*
   - **Where:** `DrinkAssistantOrchestrator` ([src/main.py](src/main.py)) & `DualCameraRig` ([src/hardware/cameras.py](src/hardware/cameras.py))
@@ -79,9 +79,10 @@ Request: `"Four marshmallows please."` -> fast-matched `'put 4 marshmallows in t
 ---
 
 ## Expected Impact Summary
-- **Pre-`#2` baseline (`#1 + #4 + #6`, warm cup/bowl):** **`12.49 s`** from transcript to `GRASP_MARSHMALLOW` (down from `17.67 s`).
-- **Post-`#2.1/#2.2` verified `plan_task` median (`6.35 s` + `2.40 s` local work):** **`~8.75 s`** on warm cup/bowl (`-3.74 s`).
-- **With `#2.3 + #5` (fewer backups + lazy IK & adaptive move durations):** **`~7–8 s`** (`moved` or `warm` cup) from transcript to `GRASP_MARSHMALLOW`.
+- **Pre-`#2` baseline (`#1 + #4 + #6`, `gemini-4-hydrogen:low`, warm cup/bowl):** **`12.49 s`** from transcript to `GRASP_MARSHMALLOW` (down from `17.67 s`).
+- **Post-`#2.1/#2.2` (`gemini-4-hydrogen:low`, `6.30–6.35 s` `plan_task`):** **`~8.75 s`** on warm cup/bowl (`-3.74 s`).
+- **Switched to `gemini-4-helium:minimal` (`3.80 s` median `plan_task` + `2.40 s` local work):** **`~6.2 s`** expected on warm cup/bowl (finishes right inside the concurrent marshmallow joke window).
+- **With `#2.3 + #5` (fewer backups + lazy IK & adaptive move durations):** **`~4.5–5.2 s`** (`moved` or `warm` cup) from transcript to `GRASP_MARSHMALLOW`.
 - **With `#3` (stationary tabletop pre-plan cache hit):** **`~2.4 s`** (under `2.5 s`) from transcript to `GRASP_MARSHMALLOW`.
 
 ---

@@ -288,9 +288,9 @@ aruco:
   camera_position_m: [0.03, 0.0, 0.57]   # Measured overhead camera [X, Y, Z] in meters (+x forward, +y left)
 
 brain:
-  model: "gemini-4-hydrogen"
-  thinking_level: "low"
-  verify_thinking_level: "low"
+  model: "gemini-4-helium"
+  thinking_level: "minimal"
+  verify_thinking_level: "minimal"
   media_resolution: "medium"
   verify_media_resolution: "low"
   plan_image_max_width: 800
