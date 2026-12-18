@@ -158,6 +158,29 @@ def _score_plan_action1(
     return status, t.pick_xyz, t.cup_xyz, pick_pitch, cup_pitch
 
 
+def _resolve_variant_specs(
+    models_arg: str | None,
+    levels_arg: str,
+    default_model: str,
+    default_level: str,
+) -> list[tuple[str, str, str]]:
+    """Build ordered `(label, model_name, thinking_level)` variants from CLI flags."""
+    if models_arg:
+        specs: list[tuple[str, str, str]] = []
+        for raw in models_arg.split(","):
+            tok = raw.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                model_name, lvl = [p.strip() for p in tok.split(":", 1)]
+            else:
+                model_name, lvl = tok, default_level
+            specs.append((f"{model_name}:{lvl}", model_name, lvl))
+        return specs
+
+    return [(lvl.strip(), default_model, lvl.strip()) for lvl in levels_arg.split(",") if lvl.strip()]
+
+
 def run_benchmark(
     image_paths: list[Path],
     requests: list[str],
@@ -166,8 +189,9 @@ def run_benchmark(
     cfg_path: str,
     cal_path: str,
     save_dir: Path,
-) -> list[TrialResult]:
-    """Run interleaved A/B benchmark across overhead snapshots, requests, and thinking levels."""
+    models: str | None = None,
+) -> tuple[list[TrialResult], list[str]]:
+    """Run interleaved A/B benchmark across overhead snapshots, requests, and (model, thinking_level) variants."""
     cfg = load_hardware_config(cfg_path)
     cal = MatCalibration.load(cal_path)
     ws = cfg["workspace"]
@@ -182,15 +206,24 @@ def run_benchmark(
     max_m = max(1, int(ws.get("max_marshmallows_per_request", 5)))
     backup_extra = max(0, int(ws.get("marshmallow_backup_candidates", 3)))
 
+    specs = _resolve_variant_specs(
+        models,
+        ",".join(levels),
+        default_model=brain_cfg["model"],
+        default_level=brain_cfg.get("thinking_level", "low"),
+    )
+    variant_labels = [label for label, _m, _l in specs]
+    label_w = max((len(lbl) for lbl in variant_labels), default=7)
+
     brains = {
-        lvl: GeminiHydrogenBrain(
-            model=brain_cfg["model"],
+        label: GeminiHydrogenBrain(
+            model=model_name,
             thinking_level=lvl,
             verify_thinking_level=brain_cfg.get("verify_thinking_level", "low"),
             media_resolution=brain_cfg.get("media_resolution", "medium"),
             verify_media_resolution=brain_cfg.get("verify_media_resolution", "low"),
         )
-        for lvl in levels
+        for label, model_name, lvl in specs
     }
 
     results: list[TrialResult] = []
@@ -210,15 +243,16 @@ def run_benchmark(
             )
             print(f"\n=== Scene: {img_path.name} | Request: {raw_req!r} (interleaved x{runs}) ===")
             for run_idx in range(1, runs + 1):
-                for lvl in levels:
-                    brain = brains[lvl]
+                for label in variant_labels:
+                    brain = brains[label]
                     t0 = time.perf_counter()
                     try:
                         plan = brain.plan_task(jpeg_bytes, plan_query, mode="toy")
                         dt = time.perf_counter() - t0
                         th_tok, out_tok = _extract_tokens(brain.last_usage_metadata)
+                        safe_lbl = label.replace(":", "_")
                         overlay_path = (
-                            save_dir / f"{img_path.stem}_{_slugify(raw_req)}_{lvl}_r1.png"
+                            save_dir / f"{img_path.stem}_{_slugify(raw_req)}_{safe_lbl}_r1.png"
                             if run_idx == 1
                             else None
                         )
@@ -229,7 +263,7 @@ def run_benchmark(
                         tr = TrialResult(
                             image_label=img_path.name,
                             request_text=raw_req,
-                            level=lvl,
+                            level=label,
                             run_idx=run_idx,
                             latency_s=dt,
                             thoughts_tokens=th_tok,
@@ -249,7 +283,7 @@ def run_benchmark(
                         tr = TrialResult(
                             image_label=img_path.name,
                             request_text=raw_req,
-                            level=lvl,
+                            level=label,
                             run_idx=run_idx,
                             latency_s=dt,
                             error=f"{type(exc).__name__}: {exc}",
@@ -257,7 +291,7 @@ def run_benchmark(
                         )
                     results.append(tr)
                     if tr.error:
-                        print(f"  r{run_idx} [{lvl:<7}] {tr.latency_s:5.2f}s | ERROR: {tr.error}")
+                        print(f"  r{run_idx} [{label:<{label_w}}] {tr.latency_s:5.2f}s | ERROR: {tr.error}")
                     else:
                         p_str = (
                             f"({tr.pick_xyz[0]:.3f},{tr.pick_xyz[1]:.3f},{tr.pick_xyz[2]:.3f})"
@@ -265,28 +299,29 @@ def run_benchmark(
                             else "none"
                         )
                         print(
-                            f"  r{run_idx} [{lvl:<7}] {tr.latency_s:5.2f}s | "
+                            f"  r{run_idx} [{label:<{label_w}}] {tr.latency_s:5.2f}s | "
                             f"tok(th={tr.thoughts_tokens},out={tr.output_tokens}) | "
                             f"feas={tr.feasible} acts={tr.num_actions} bowl={tr.num_in_bowl} fence={tr.has_bowl_fence} | "
                             f"a1={p_str} p={tr.pick_pitch_deg} {tr.ik_status}"
                         )
-    return results
+    return results, variant_labels
 
 
-def print_summary(results: list[TrialResult], levels: list[str]) -> None:
-    """Print per-level summary metrics and XYZ shift relative to the control level."""
+def print_summary(results: list[TrialResult], labels: list[str]) -> None:
+    """Print per-variant summary metrics and XYZ shift relative to the control variant."""
     if not results:
         return
-    control = levels[0]
-    print("\n=== Summary by Thinking Level ===")
+    control = labels[0]
+    label_w = max((len(lbl) for lbl in labels), default=8)
+    print("\n=== Summary by Variant ===")
     ctrl_picks: dict[tuple[str, str], tuple[float, float, float]] = {}
     ctrl_cups: dict[tuple[str, str], tuple[float, float, float]] = {}
-    for lvl in levels:
-        rows = [r for r in results if r.level == lvl]
+    for lbl in labels:
+        rows = [r for r in results if r.level == lbl]
         ok_rows = [r for r in rows if r.error is None]
         if not ok_rows:
             errs = "; ".join(sorted({r.error or "unknown" for r in rows}))
-            print(f"  {lvl:<8}: 0/{len(rows)} succeeded | errors={errs}")
+            print(f"  {lbl:<{label_w}}: 0/{len(rows)} succeeded | errors={errs}")
             continue
         lats = [r.latency_s for r in ok_rows]
         med = statistics.median(lats)
@@ -301,7 +336,7 @@ def print_summary(results: list[TrialResult], levels: list[str]) -> None:
         cup_deltas_mm: list[float] = []
         for r in ok_rows:
             key = (r.image_label, r.request_text)
-            if lvl == control:
+            if lbl == control:
                 if r.pick_xyz and key not in ctrl_picks:
                     ctrl_picks[key] = r.pick_xyz
                 if r.cup_xyz and key not in ctrl_cups:
@@ -315,39 +350,44 @@ def print_summary(results: list[TrialResult], levels: list[str]) -> None:
                     cup_deltas_mm.append(1000.0 * math.dist(r.cup_xyz, cc))
 
         delta_note = ""
-        if lvl != control and pick_deltas_mm:
+        if lbl != control and pick_deltas_mm:
             delta_note = (
                 f" | pick_delta_mean={statistics.mean(pick_deltas_mm):.1f}mm"
                 + (f", cup_delta_mean={statistics.mean(cup_deltas_mm):.1f}mm" if cup_deltas_mm else "")
             )
         print(
-            f"  {lvl:<8}: n={len(ok_rows)}/{len(rows)} | med={med:.2f}s p90={p90:.2f}s | "
+            f"  {lbl:<{label_w}}: n={len(ok_rows)}/{len(rows)} | med={med:.2f}s p90={p90:.2f}s | "
             f"mean_tok(th={th_mean}, out={out_mean}) | ik_ok={ik_ok_cnt}/{len(ok_rows)}{delta_note}"
         )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="A/B benchmark for Gemini plan_task thinking_level.")
+    parser = argparse.ArgumentParser(description="A/B benchmark for Gemini plan_task model and thinking_level.")
     parser.add_argument("--image", action="append", required=True, help="Overhead snapshot path (repeatable).")
     parser.add_argument("--config", default="config/hardware.yaml")
     parser.add_argument("--calibration", default="config/calibration.yaml")
     parser.add_argument("--levels", default="low,minimal", help="Comma-separated thinking levels (control first).")
+    parser.add_argument(
+        "--models",
+        default=None,
+        help="Optional comma-separated model or model:level variants (overrides --levels, control first).",
+    )
     parser.add_argument(
         "--requests",
         action="append",
         default=None,
         help="Request text to plan (repeatable; defaults to 'put 2 marshmallows in the cup').",
     )
-    parser.add_argument("--runs", type=int, default=3, help="Interleaved runs per level and request.")
+    parser.add_argument("--runs", type=int, default=3, help="Interleaved runs per variant and request.")
     parser.add_argument("--save-dir", default="data/ab_thinking", help="Directory for Run 1 overlay PNGs.")
     args = parser.parse_args()
 
     levels = [s.strip() for s in args.levels.split(",") if s.strip()]
-    if not levels:
-        raise SystemExit("At least one thinking level is required.")
+    if not args.models and not levels:
+        raise SystemExit("At least one thinking level or --models variant is required.")
     requests = args.requests or ["put 2 marshmallows in the cup"]
     images = [Path(p) for p in args.image]
-    results = run_benchmark(
+    results, variant_labels = run_benchmark(
         image_paths=images,
         requests=requests,
         levels=levels,
@@ -355,8 +395,9 @@ def main() -> None:
         cfg_path=args.config,
         cal_path=args.calibration,
         save_dir=Path(args.save_dir),
+        models=args.models,
     )
-    print_summary(results, levels)
+    print_summary(results, variant_labels)
 
 
 if __name__ == "__main__":

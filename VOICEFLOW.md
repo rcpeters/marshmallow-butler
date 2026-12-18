@@ -23,7 +23,7 @@ flowchart TD
     PRE -- "Yes" --> JOKE{"match_joke_request()\nAddressed Mr. S More\n+ joke keyword, no pick?"}
 
     JOKE -- "Yes" --> CSV_D["Serve random non-repeating joke\nfrom data/kid_jokes.csv\n(dispatch=False)"] --> SPEAK_OUT
-    JOKE -- "No" --> GEMMA["Local Gemma 4 E2B\n(llamacpp-models-runner :9999)\nJSON: dispatch, reply, request_text"]
+    JOKE -- "No" --> GEMMA["Local Gemma 4 E2B\n(llamacpp-models-runner :9999)\nJSON: d, r, q"]
 
     GEMMA --> GUARD{"dispatch=False AND\n!addresses_mr_smore(text)?"}
     GUARD -- "Yes (Unaddressed chatter)" --> SILENT
@@ -104,7 +104,8 @@ When a transcript is addressed to Mr. S More (`addresses_mr_smore`), contains a 
 
 1. **Local Gemma 4 E2B (`evaluate_transcript`, `_GEMMA_SYSTEM_PROMPT`):**
    - Receives transcripts that passed `should_evaluate_transcript()` and were not caught by Fast Path or CSV Jokes (for example: `"Put the red lego in the cup"`, `"Three sugar cubes please"`, `"Mr. S More, why is the sky blue?"`).
-   - Returns strict JSON: `{"dispatch": boolean, "reply": string, "request_text": string}`.
+   - Returns compact JSON: `{"d": boolean, "r": string, "q": string}` (also accepts legacy `dispatch`/`reply`/`request_text` keys). When `d=true` omits `"r"`, `parse_gatekeeper_json()` defaults `reply` to `"Right away!"`; unaddressed chatter returns just `{"d":false}`.
+   - Startup `warmup_llm()` pre-fills `_GEMMA_SYSTEM_PROMPT` into `llamacpp-models-runner`'s single KV-cached slot (`LLAMA_ARG_N_PARALLEL=1`, `LLAMA_ARG_CTX_SIZE=4096`) to eliminate cold system-prompt prefill latency on live voice turns.
    - **Code-enforced anti-chatter guard ([src/voice/gatekeeper.py](src/voice/gatekeeper.py)):** Even if Gemma emits a chat reply with `dispatch=false`, it is silently discarded unless `addresses_mr_smore(text)` is `True`.
 2. **Cloud Gemini 4 Hydrogen (`GeminiHydrogenBrain`):**
    - Called **only on dispatch** (`plan_task`), on uncached/moved/swapped cup & bowl side views (`measure_cup`, `measure_bowl`), and on optional drop verification (`verify_drop`, off by default via `brain.verify_drops: false`).
